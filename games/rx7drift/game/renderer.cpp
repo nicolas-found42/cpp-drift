@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <fstream>
+#include <vector>
 
 #include "shaders.hpp"
 
@@ -39,17 +41,41 @@ bool Renderer::init(CA::MetalLayer* layer, const drift::Garage& garage,
         return false;
     }
     layer_ = layer;
+    if (!init_device_and_resources(garage, car, error)) {
+        shutdown();
+        return false;
+    }
+    layer_->setDevice(device_);
+    layer_->setPixelFormat(kColorFormat);
+    layer_->setFramebufferOnly(true);
+    // CAMetalLayer defaults to three drawables and display synchronization.
+    return true;
+}
+
+bool Renderer::init_offscreen(const drift::Garage& garage, const drift::VehicleParams& car,
+                              std::string& error) {
+    layer_ = nullptr;
+    if (!init_device_and_resources(garage, car, error)) {
+        shutdown();
+        return false;
+    }
+    return true;
+}
+
+bool Renderer::init_device_and_resources(const drift::Garage& garage,
+                                         const drift::VehicleParams& car, std::string& error) {
     device_ = MTL::CreateSystemDefaultDevice();
     if (device_ == nullptr) {
         error = "no Metal device";
         return false;
     }
     queue_ = device_->newCommandQueue();
-
-    layer_->setDevice(device_);
-    layer_->setPixelFormat(kColorFormat);
-    layer_->setFramebufferOnly(true);
-    // CAMetalLayer defaults to three drawables and display synchronization.
+    if (queue_ == nullptr) {
+        error = "failed to create Metal command queue";
+        return false;
+    }
+    sample_count_ = device_->supportsTextureSampleCount(4) ? NS::UInteger(4) : NS::UInteger(1);
+    memoryless_ = device_->supportsFamily(MTL::GPUFamilyApple2);
 
     // ---- shaders: compiled at runtime from the embedded MSL string -------------------------
     NS::Error* err = nullptr;
@@ -100,7 +126,9 @@ void Renderer::shutdown() {
     release(wheel_left_buf_);
     release(wheel_right_buf_);
     release(shadow_buf_);
+    release(msaa_color_);
     release(depth_);
+    release(offscreen_color_);
     release(depth_write_);
     release(depth_test_only_);
     release(depth_off_);
@@ -110,6 +138,8 @@ void Renderer::shutdown() {
     release(queue_);
     release(device_);
     layer_ = nullptr;  // owned by SDL's metal view
+    width_ = 0;
+    height_ = 0;
 }
 
 MTL::Buffer* Renderer::upload_static(const std::vector<Vertex>& v, NS::UInteger& count) {
@@ -132,6 +162,7 @@ MTL::RenderPipelineState* Renderer::make_pipeline(MTL::Library* lib, const char*
     MTL::RenderPipelineDescriptor* d = MTL::RenderPipelineDescriptor::alloc()->init();
     d->setVertexFunction(vfn);
     d->setFragmentFunction(ffn);
+    d->setRasterSampleCount(sample_count_);
     MTL::RenderPipelineColorAttachmentDescriptor* ca = d->colorAttachments()->object(0);
     ca->setPixelFormat(kColorFormat);
     if (blend) {
@@ -153,20 +184,52 @@ MTL::RenderPipelineState* Renderer::make_pipeline(MTL::Library* lib, const char*
     return pso;
 }
 
-void Renderer::set_drawable_size(std::uint32_t w, std::uint32_t h) {
-    if (w == 0 || h == 0) return;  // minimised: keep the old buffers
-    if (w == width_ && h == height_ && depth_ != nullptr) return;
+void Renderer::allocate_targets(std::uint32_t w, std::uint32_t h) {
     width_ = w;
     height_ = h;
-    layer_->setDrawableSize(CGSize{static_cast<CGFloat>(w), static_cast<CGFloat>(h)});
-    // The old depth texture may still be referenced by in-flight frames; Metal retains it for
-    // them, so releasing our reference here is safe.
+    // Older textures stay retained by any in-flight command buffers until GPU completion.
     release(depth_);
-    MTL::TextureDescriptor* td =
-        MTL::TextureDescriptor::texture2DDescriptor(kDepthFormat, w, h, false);
+    release(msaa_color_);
+    release(offscreen_color_);
+
+    const MTL::StorageMode transient_mode =
+        memoryless_ ? MTL::StorageModeMemoryless : MTL::StorageModePrivate;
+    MTL::TextureDescriptor* td = MTL::TextureDescriptor::alloc()->init();
+    td->setTextureType(sample_count_ > 1 ? MTL::TextureType2DMultisample : MTL::TextureType2D);
+    td->setWidth(w);
+    td->setHeight(h);
+    td->setSampleCount(sample_count_);
     td->setUsage(MTL::TextureUsageRenderTarget);
-    td->setStorageMode(MTL::StorageModePrivate);
+    td->setStorageMode(transient_mode);
+    td->setPixelFormat(kDepthFormat);
     depth_ = device_->newTexture(td);
+
+    if (sample_count_ > 1) {
+        td->setPixelFormat(kColorFormat);
+        msaa_color_ = device_->newTexture(td);
+    }
+    td->release();
+
+    if (layer_ == nullptr) {
+        MTL::TextureDescriptor* od =
+            MTL::TextureDescriptor::texture2DDescriptor(kColorFormat, w, h, false);
+        od->setUsage(MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead);
+        od->setStorageMode(MTL::StorageModePrivate);
+        offscreen_color_ = device_->newTexture(od);
+    }
+}
+
+void Renderer::set_drawable_size(std::uint32_t w, std::uint32_t h) {
+    if (w == 0 || h == 0) return;  // minimised: keep the old buffers
+    if (w == width_ && h == height_ && depth_ != nullptr &&
+        (sample_count_ <= 1 || msaa_color_ != nullptr) &&
+        (layer_ != nullptr || offscreen_color_ != nullptr)) {
+        return;
+    }
+    if (layer_ != nullptr) {
+        layer_->setDrawableSize(CGSize{static_cast<CGFloat>(w), static_cast<CGFloat>(h)});
+    }
+    allocate_targets(w, h);
 }
 
 void Renderer::ensure_dynamic_capacity(int slot, std::size_t bytes) {
@@ -190,19 +253,9 @@ void Renderer::draw_mesh(MTL::RenderCommandEncoder* enc, MTL::Buffer* buf, NS::U
     enc->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(0), count);
 }
 
-bool Renderer::render(const RenderFrame& f) {
-    if (width_ == 0 || height_ == 0 || depth_ == nullptr) return false;
-
-    // Frame pacing: at most kFramesInFlight frames queued; the slot's dynamic buffer is only
-    // rewritten once the GPU has finished the frame that last used it.
-    const auto s = static_cast<std::size_t>(slot_);
-    if (in_flight_[s] != nullptr) {
-        in_flight_[s]->waitUntilCompleted();
-        release(in_flight_[s]);
-    }
-
-    CA::MetalDrawable* drawable = layer_->nextDrawable();  // autoreleased (per-frame pool)
-    if (drawable == nullptr) return false;
+void Renderer::encode_frame(MTL::CommandBuffer* cmd, MTL::Texture* resolve_target,
+                            const RenderFrame& f, int slot) {
+    const auto s = static_cast<std::size_t>(slot);
 
     // ---- upload per-frame geometry: skids | smoke | HUD -----------------------------------
     const std::size_t skid_bytes = f.skids ? f.skids->size() * sizeof(Vertex) : 0;
@@ -210,7 +263,7 @@ bool Renderer::render(const RenderFrame& f) {
     const std::size_t hud_bytes = f.hud ? f.hud->verts.size() * sizeof(HudVertex) : 0;
     const std::size_t off_smoke = align_up(skid_bytes, 256);
     const std::size_t off_hud = off_smoke + align_up(smoke_bytes, 256);
-    ensure_dynamic_capacity(slot_, off_hud + hud_bytes + 256);
+    ensure_dynamic_capacity(slot, off_hud + hud_bytes + 256);
     auto* base = static_cast<unsigned char*>(dynamic_[s]->contents());
     if (skid_bytes) std::memcpy(base, f.skids->data(), skid_bytes);
     if (smoke_bytes) std::memcpy(base + off_smoke, f.smoke->data(), smoke_bytes);
@@ -218,9 +271,15 @@ bool Renderer::render(const RenderFrame& f) {
 
     MTL::RenderPassDescriptor* rpd = MTL::RenderPassDescriptor::renderPassDescriptor();
     MTL::RenderPassColorAttachmentDescriptor* color = rpd->colorAttachments()->object(0);
-    color->setTexture(drawable->texture());
+    if (sample_count_ > 1 && msaa_color_ != nullptr) {
+        color->setTexture(msaa_color_);
+        color->setResolveTexture(resolve_target);
+        color->setStoreAction(MTL::StoreActionMultisampleResolve);
+    } else {
+        color->setTexture(resolve_target);
+        color->setStoreAction(MTL::StoreActionStore);
+    }
     color->setLoadAction(MTL::LoadActionClear);
-    color->setStoreAction(MTL::StoreActionStore);
     color->setClearColor(MTL::ClearColor::Make(f.clear_rgb[0], f.clear_rgb[1], f.clear_rgb[2], 1.0));
     MTL::RenderPassDepthAttachmentDescriptor* depth = rpd->depthAttachment();
     depth->setTexture(depth_);
@@ -228,7 +287,6 @@ bool Renderer::render(const RenderFrame& f) {
     depth->setStoreAction(MTL::StoreActionDontCare);
     depth->setClearDepth(0.0);  // reverse-Z: 0 is the far plane
 
-    MTL::CommandBuffer* cmd = queue_->commandBuffer();
     MTL::RenderCommandEncoder* enc = cmd->renderCommandEncoder(rpd);
     enc->setViewport(MTL::Viewport{0.0, 0.0, static_cast<double>(width_),
                                    static_cast<double>(height_), 0.0, 1.0});
@@ -272,10 +330,102 @@ bool Renderer::render(const RenderFrame& f) {
     }
 
     enc->endEncoding();
+}
+
+bool Renderer::render(const RenderFrame& f) {
+    if (layer_ == nullptr || width_ == 0 || height_ == 0 || depth_ == nullptr) return false;
+
+    // Frame pacing: at most kFramesInFlight frames queued; the slot's dynamic buffer is only
+    // rewritten once the GPU has finished the frame that last used it.
+    const auto s = static_cast<std::size_t>(slot_);
+    if (in_flight_[s] != nullptr) {
+        in_flight_[s]->waitUntilCompleted();
+        release(in_flight_[s]);
+    }
+
+    CA::MetalDrawable* drawable = layer_->nextDrawable();  // autoreleased (per-frame pool)
+    if (drawable == nullptr) return false;
+
+    MTL::CommandBuffer* cmd = queue_->commandBuffer();
+    if (cmd == nullptr) return false;
+    encode_frame(cmd, drawable->texture(), f, slot_);
     cmd->presentDrawable(drawable);
     cmd->commit();
     in_flight_[s] = cmd->retain();
     slot_ = (slot_ + 1) % kFramesInFlight;
+    return true;
+}
+
+bool Renderer::render_to_ppm(const RenderFrame& f, std::uint32_t w, std::uint32_t h,
+                             const std::string& path, std::string& error) {
+    if (device_ == nullptr || queue_ == nullptr) {
+        error = "renderer not initialized";
+        return false;
+    }
+    if (w == 0 || h == 0) {
+        error = "invalid capture dimensions";
+        return false;
+    }
+    set_drawable_size(w, h);
+    if (offscreen_color_ == nullptr || depth_ == nullptr) {
+        error = "failed to allocate offscreen render targets";
+        return false;
+    }
+
+    const std::size_t row_bytes = align_up(static_cast<std::size_t>(w) * 4u, 256u);
+    MTL::Buffer* readback = device_->newBuffer(
+        static_cast<NS::UInteger>(row_bytes * static_cast<std::size_t>(h)),
+        MTL::ResourceStorageModeShared);
+    if (readback == nullptr) {
+        error = "failed to allocate readback buffer";
+        return false;
+    }
+
+    MTL::CommandBuffer* cmd = queue_->commandBuffer();
+    if (cmd == nullptr) {
+        readback->release();
+        error = "failed to create Metal command buffer";
+        return false;
+    }
+    encode_frame(cmd, offscreen_color_, f, 0);
+
+    MTL::BlitCommandEncoder* blit = cmd->blitCommandEncoder();
+    blit->copyFromTexture(offscreen_color_, 0, 0, MTL::Origin{0, 0, 0}, MTL::Size{w, h, 1},
+                          readback, 0, static_cast<NS::UInteger>(row_bytes),
+                          static_cast<NS::UInteger>(row_bytes * static_cast<std::size_t>(h)));
+    blit->endEncoding();
+    cmd->commit();
+    cmd->waitUntilCompleted();
+    if (cmd->status() == MTL::CommandBufferStatusError) {
+        error = "Metal capture GPU error: " + describe(cmd->error());
+        readback->release();
+        return false;
+    }
+
+    std::ofstream out(path, std::ios::binary);
+    if (!out) {
+        error = "cannot open capture output: " + path;
+        readback->release();
+        return false;
+    }
+    out << "P6\n" << w << ' ' << h << "\n255\n";
+    const auto* bytes = static_cast<const std::uint8_t*>(readback->contents());
+    std::vector<char> row(static_cast<std::size_t>(w) * 3u);
+    for (std::uint32_t y = 0; y < h; ++y) {
+        const std::size_t off = static_cast<std::size_t>(y) * row_bytes;
+        for (std::uint32_t x = 0; x < w; ++x) {
+            const std::size_t px = static_cast<std::size_t>(x);
+            row[px * 3u + 0u] = static_cast<char>(bytes[off + px * 4u + 2u]);
+            row[px * 3u + 1u] = static_cast<char>(bytes[off + px * 4u + 1u]);
+            row[px * 3u + 2u] = static_cast<char>(bytes[off + px * 4u + 0u]);
+        }
+        out.write(row.data(), static_cast<std::streamsize>(row.size()));
+    }
+    readback->release();
+    if (!out) {
+        error = "failed writing capture output: " + path;
+        return false;
+    }
     return true;
 }
 

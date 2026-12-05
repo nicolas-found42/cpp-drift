@@ -67,6 +67,9 @@ public:
     /// procedural meshes. On failure returns false and fills `error`.
     bool init(CA::MetalLayer* layer, const drift::Garage& garage, const drift::VehicleParams& car,
               std::string& error);
+    /// Initializes Metal without a window/CAMetalLayer for headless offscreen captures.
+    bool init_offscreen(const drift::Garage& garage, const drift::VehicleParams& car,
+                        std::string& error);
     void shutdown();
 
     /// Keep the layer's drawable and the depth buffer at the window's pixel size (Retina-aware;
@@ -74,13 +77,22 @@ public:
     void set_drawable_size(std::uint32_t width, std::uint32_t height);
     std::uint32_t width() const { return width_; }
     std::uint32_t height() const { return height_; }
+    std::uint32_t sample_count() const { return static_cast<std::uint32_t>(sample_count_); }
 
     /// Encodes and presents one frame. Returns false when no drawable was available.
     bool render(const RenderFrame& f);
+    /// Encodes one frame into an offscreen resolve texture and writes a binary P6 PPM image.
+    bool render_to_ppm(const RenderFrame& f, std::uint32_t width, std::uint32_t height,
+                       const std::string& path, std::string& error);
 
 private:
     static constexpr int kFramesInFlight = 3;
 
+    bool init_device_and_resources(const drift::Garage& garage, const drift::VehicleParams& car,
+                                   std::string& error);
+    void allocate_targets(std::uint32_t width, std::uint32_t height);
+    void encode_frame(MTL::CommandBuffer* cmd, MTL::Texture* resolve_target, const RenderFrame& f,
+                      int slot);
     MTL::Buffer* upload_static(const std::vector<Vertex>& v, NS::UInteger& count);
     MTL::RenderPipelineState* make_pipeline(MTL::Library* lib, const char* vs, const char* fs,
                                             bool blend, std::string& error);
@@ -97,7 +109,11 @@ private:
     MTL::DepthStencilState* depth_write_{nullptr};
     MTL::DepthStencilState* depth_test_only_{nullptr};
     MTL::DepthStencilState* depth_off_{nullptr};
+    MTL::Texture* msaa_color_{nullptr};
     MTL::Texture* depth_{nullptr};
+    MTL::Texture* offscreen_color_{nullptr};
+    NS::UInteger sample_count_{1};
+    bool memoryless_{false};
 
     MTL::Buffer* garage_buf_{nullptr};
     MTL::Buffer* body_buf_{nullptr};
