@@ -637,7 +637,14 @@ int run_headless_capture(const std::string& out_dir) {
 
 int main(int argc, char** argv) {
     if (argc > 1) {
-        if (argc == 2 && (std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0)) {
+        if (std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0) {
+            if (argc != 2) {
+                std::fprintf(stderr,
+                             "unexpected argument '%s' after %s\n"
+                             "usage: %s [--capture <output-dir>] [--help]\n",
+                             argv[2], argv[1], argv[0]);
+                return 2;
+            }
             std::printf("usage: %s [--capture <output-dir>] [--help]\n", argv[0]);
             return 0;
         }

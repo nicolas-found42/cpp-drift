@@ -1,6 +1,6 @@
 // font5x7.hpp — embedded bitmap font (classic 5x7 LCD glyphs) for HUD and in-world signage.
-// Each row is a bitmask; bit (width-1) is the leftmost pixel. Two 7x7 kanji (出 口) are mapped
-// to control codes '\x01' and '\x02' for the EXIT sign.
+// Each row is a bitmask; bit (width-1) is the leftmost pixel. Three 7x7 icons (出, 口, and the
+// JIS running-man exit figure) are mapped to control codes '\x01', '\x02', and '\x03'.
 #pragma once
 
 #include <array>
