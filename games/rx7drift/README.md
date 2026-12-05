@@ -37,9 +37,11 @@ come in as SYSTEM includes.
 | W / Up | throttle | RT |
 | S / Down | brake (hold at a standstill to reverse) | LT |
 | A D / Left Right | steer | left stick |
-| Space | handbrake | A |
+| Space | handbrake (auto-declutches) | A |
+| Left / Right Shift | clutch kick | X |
 | Q / E | shift down / up (switches to manual) | LB / RB |
 | T | toggle auto / manual | |
+| V | cycle rear differential (2-Way LSD / 1.5-Way / OEM Torsen / Spool) | |
 | R | reset to spawn | B |
 | M | mute (click-free ramp) | Back |
 | C | camera: chase / bonnet / TV | Y |
@@ -50,22 +52,28 @@ come in as SYSTEM includes.
 | H | hide or show help | |
 | Esc | quit | |
 
-**Drifting:** in 1st or 2nd gear, turn in and flatten the throttle (or flick the handbrake) to
-step the tail out. Hold the angle by modulating throttle and counter-steering. A caster-like
-self-aligning assist (`VehicleParams::countersteer_assist`) makes keyboard catches possible.
+**Drifting:** in 1st or 2nd gear, initiate with power-over, a handbrake pull (auto-declutches so
+you can stay on throttle), a `Shift` clutch-kick, trail-braking, or a Scandinavian flick. Hold the
+angle by modulating throttle and counter-steering (41.3° drift lock with SAT/caster-weighted
+self-alignment `VehicleParams::countersteer_assist` and direct analog stick steering). Press `V`
+to compare the default 2-Way LSD against 1.5-Way LSD, OEM Torsen T-1, and welded spool.
 
 ## Layout
 
 ```
 physics/   drift_physics: a headless static library (links only the C++ runtime)
-  tire        regularized slip (finite through 0 m/s), combined-slip Pacejka, friction circle
-  vehicle     loads with weight transfer, implicit wheel spin, locked diff, 13B torque curve,
-              5-speed box, ideal ABS, semi-implicit rigid-body integration
-  collision   OBB-vs-OBB SAT with minimal MTV, half-plane walls, restitution + Coulomb impulses
-  garage      B2 level layout (pillars, angled jersey barriers, walls, paint, lights, spawn)
+  tire        regularized slip (v_low=0.6 m/s), combined-slip Pacejka with load sensitivity,
+              curvature factor E, anisotropic friction ellipse, and pneumatic trail SAT
+  vehicle     2nd-order sprung roll/pitch + roll-center split, SAE 950311 lateral carcass
+              relaxation, 2x2 stick-slip LSD (2-Way/1.5-Way/Torsen/Spool/Open), decoupled 13B-REW
+              sequential twin-turbo + flywheel/clutch kick, 5-speed box, mild Ackermann, 67/33 ABS
+  collision   OBB-vs-OBB SAT with 2D Sutherland-Hodgman contact clipping, half-plane walls,
+              velocity-thresholded restitution + Coulomb impulses
+  garage      B2 level layout (pillars, jersey barriers, walls, paint, lights, spawn) +
+              deterministic per-wheel surface_grip_at map matching concrete sheen & parking bays
   simulation  240 Hz step, anti-tunnelling sweep, contact resolution, drift scoring, input shaping
   timestep    integer-exact fixed-step accumulator (frame-delta clamp + step cap)
-tests/     zero-dependency harness, 45 cases in 7 CTest suites (including procedural geometry)
+tests/     zero-dependency harness, 64 cases in 7 CTest suites (including procedural geometry)
 game/      rx7drift executable
   metal_impl.cpp  the only TU defining NS_/CA_/MTL_PRIVATE_IMPLEMENTATION
   renderer        CAMetalLayer from SDL_Metal_GetLayer, 4x memoryless MSAA, reverse-Z Depth32Float,
@@ -112,8 +120,9 @@ shrinks in narrow windows.
 
 **Verified on Apple Silicon:** both Debug (ASan + UBSan) and Release (ThinLTO) builds compile with
 zero warnings under full `-Werror` and link against Metal, QuartzCore, Foundation, and SDL2; all
-**7 of 7 CTest suites (45 cases)** pass in Debug and Release; the embedded MSL shaders compile
+**7 of 7 CTest suites (64 cases)** pass in Debug and Release; the embedded MSL shaders compile
 cleanly on the local Metal device; and headless 4× memoryless MSAA Metal captures (`--capture`)
 render all 5 factory paints, pop-up states, reverse/brake lighting, and desktop/portrait/tiny HUD
-layouts cleanly. Live interactive keyboard/gamepad steering, audio playback, and windowed display
-presentation remain unverified in this headless pass.
+layouts (including boost bar and active differential readout) cleanly. Live interactive
+keyboard/gamepad steering, audio playback, and windowed display presentation remain unverified in
+this headless pass.

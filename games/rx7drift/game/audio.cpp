@@ -68,9 +68,11 @@ void EngineAudio::close() {
     }
 }
 
-void EngineAudio::set_engine(float rpm, float throttle, bool limiter) {
+void EngineAudio::set_engine(float rpm, float throttle, bool limiter, float boost) {
     rpm_.store(std::isfinite(rpm) ? rpm : 950.0f, std::memory_order_relaxed);
     throttle_.store(std::clamp(throttle, 0.0f, 1.0f), std::memory_order_relaxed);
+    boost_in_.store(std::isfinite(boost) ? std::clamp(boost, 0.0f, 1.0f) : 0.0f,
+                    std::memory_order_relaxed);
     limiter_.store(limiter, std::memory_order_relaxed);
 }
 
@@ -100,6 +102,7 @@ void SDLCALL EngineAudio::callback(void* user, Uint8* stream, int len) {
 void EngineAudio::render(float* out, int frames) {
     const float rpm_t = rpm_.load(std::memory_order_relaxed);
     const float thr_t = throttle_.load(std::memory_order_relaxed);
+    const float boost_t = boost_in_.load(std::memory_order_relaxed);
     const bool limiter = limiter_.load(std::memory_order_relaxed);
     const float scr_t = screech_.load(std::memory_order_relaxed);
     const float pitch_t = screech_pitch_.load(std::memory_order_relaxed);
@@ -116,7 +119,7 @@ void EngineAudio::render(float* out, int frames) {
     const float k_scr_up = one_pole(rate_, 0.03f);
     const float k_scr_dn = one_pole(rate_, 0.12f);
     const float k_gain = one_pole(rate_, 0.02f);
-    const float k_boost = one_pole(rate_, 0.6f);
+    const float k_boost = one_pole(rate_, 0.015f);
     const float dt = 1.0f / rate_;
     const float pop_decay = std::exp(-dt / 0.018f);
     const float bov_decay = std::exp(-dt / 0.30f);
@@ -181,13 +184,17 @@ void EngineAudio::render(float* out, int frames) {
         }
         engine *= 0.55f + 0.25f * std::clamp(rpm_s_ / 8000.0f, 0.0f, 1.0f);
 
-        // ---- sequential twin-turbo whistle + blow-off valve -------------------------------
-        const float boost_target = thr_s_ * std::clamp((rpm_s_ - 2500.0f) / 4000.0f, 0.0f, 1.0f);
-        boost_ += (boost_target - boost_) * k_boost;
-        whine_phase_ += (1800.0f + rpm_s_ * 0.55f) * dt;
+        // ---- sequential twin-turbo whistle + blow-off valve (driven by physical boost) ----
+        boost_ += (boost_t - boost_) * k_boost;
+        boost_peak_ = std::max(boost_, boost_peak_ * (1.0f - dt * 1.8f));
+        whine_phase_ += (1800.0f + rpm_s_ * 0.55f + boost_ * 900.0f) * dt;
         if (whine_phase_ >= 1.0f) whine_phase_ -= std::floor(whine_phase_);
-        float turbo = std::sin(kTwoPi * whine_phase_) * 0.025f * boost_;
-        if (prev_thr_ > 0.55f && thr_s_ < 0.25f && boost_ > 0.35f) bov_env_ = boost_;
+        float turbo = std::sin(kTwoPi * whine_phase_) * 0.028f * boost_;
+        if ((boost_peak_ - boost_ > 0.16f && boost_peak_ > 0.32f && thr_s_ < 0.30f) ||
+            (prev_thr_ > 0.55f && thr_s_ < 0.25f && boost_ > 0.30f)) {
+            bov_env_ = std::max(bov_env_, boost_peak_);
+            boost_peak_ = boost_;
+        }
         prev_thr_ = thr_s_;
         if (bov_env_ > 1e-4f) {
             bov_bp_.process(noise(), lp, bp, hp);

@@ -64,11 +64,18 @@ WheelSlide analyse_slide(const drift::CarState& c, const drift::VehicleParams& p
     for (std::size_t w = 0; w < 4; ++w) {
         const drift::Vec2 r = p.wheel_offset(w);
         drift::Vec2 vw = vl + drift::cross(c.yaw_rate, r);
-        if (w < 2) vw = drift::rotate(vw, -c.steer_angle);
+        if (w < 2) {
+            const double fs = (std::abs(c.front_steer[0]) > 1e-9 || std::abs(c.front_steer[1]) > 1e-9)
+                                  ? c.front_steer[w]
+                                  : c.steer_angle;
+            vw = drift::rotate(vw, -fs);
+        }
         const double slide = std::hypot(c.wheel_omega[w] * p.wheel_radius - vw.x, vw.y);
-        const float util = static_cast<float>(c.utilization[w]);
-        const float k = std::clamp((util - 0.80f) / 0.15f, 0.0f, 1.0f) *
-                        std::clamp(static_cast<float>(slide - 1.0) / 4.0f, 0.0f, 1.0f);
+        // Combined slip grows monotonically past peak grip (1.0), unlike utilization which falls
+        // toward sliding_ratio, so deep slides keep proportional smoke, skids, and screech.
+        const float comb = static_cast<float>(c.combined_slip[w]);
+        const float k = std::clamp((comb - 1.05f) / 1.25f, 0.0f, 1.0f) *
+                        std::clamp(static_cast<float>(slide - 1.5) / 5.5f, 0.0f, 1.0f);
         out.intensity[w] = k;
         const drift::Vec2 wp = c.pos + drift::rotate(r, c.yaw);
         out.contact[w] = gfx::from_plan(wp.x, wp.y, 0.0f);
@@ -140,24 +147,24 @@ public:
     void update(float dt, const WheelSlide& ws, const drift::CarState& c, float ceiling) {
         const V3 car_vel{static_cast<float>(c.vel.x), 0.0f, static_cast<float>(-c.vel.y)};
         for (std::size_t w = 2; w < 4; ++w) {  // driven (rear) wheels
-            spawn_acc_[w] += dt * 70.0f * ws.intensity[w] * ws.intensity[w];
+            spawn_acc_[w] += dt * 28.0f * ws.intensity[w] * ws.intensity[w];
             while (spawn_acc_[w] >= 1.0f) {
                 spawn_acc_[w] -= 1.0f;
                 if (puffs_.size() >= kMax) puffs_.erase(puffs_.begin());
                 Puff p{};
-                p.pos = ws.contact[w] + V3{rng_.range(-0.15f, 0.15f), 0.2f, rng_.range(-0.15f, 0.15f)};
-                p.vel = car_vel * 0.25f + V3{rng_.range(-0.6f, 0.6f), rng_.range(0.3f, 0.9f),
-                                             rng_.range(-0.6f, 0.6f)};
-                p.life = rng_.range(1.6f, 2.6f);
-                p.size0 = rng_.range(0.35f, 0.55f);
-                p.alpha = 0.22f + 0.35f * ws.intensity[w];
+                p.pos = ws.contact[w] + V3{rng_.range(-0.14f, 0.14f), 0.16f, rng_.range(-0.14f, 0.14f)};
+                p.vel = car_vel * 0.20f + V3{rng_.range(-0.45f, 0.45f), rng_.range(0.14f, 0.42f),
+                                             rng_.range(-0.45f, 0.45f)};
+                p.life = rng_.range(1.05f, 1.65f);
+                p.size0 = rng_.range(0.24f, 0.38f);
+                p.alpha = 0.09f + 0.16f * ws.intensity[w];
                 puffs_.push_back(p);
             }
         }
-        const float drag = std::exp(-1.6f * dt);
+        const float drag = std::exp(-2.0f * dt);
         for (Puff& p : puffs_) {
             p.age += dt;
-            p.vel = p.vel * drag + V3{0, 0.25f * dt, 0};
+            p.vel = p.vel * drag + V3{0, 0.08f * dt, 0};
             p.pos += p.vel * dt;
             p.pos.y = std::min(p.pos.y, ceiling - 0.4f);
         }
@@ -173,8 +180,12 @@ public:
         });
         for (const Puff& p : puffs_) {
             const float t = p.age / p.life;
-            const float size = p.size0 + 2.2f * std::sqrt(t);
-            const float a = p.alpha * std::min(1.0f, t * 8.0f) * (1.0f - t);
+            const float size = p.size0 + 1.15f * std::sqrt(t);
+            const float dist = gfx::length(p.pos - cam_pos);
+            const float cam_fade = std::clamp((dist - 1.2f) / 1.8f, 0.0f, 1.0f);
+            const float fade = (1.0f - t) * (1.0f - t);
+            const float a = p.alpha * std::min(1.0f, t * 7.0f) * fade * cam_fade;
+            if (a < 0.003f) continue;
             const V3 r = right * size;
             const V3 u = up * size;
             const V3 c0 = p.pos - r - u, c1 = p.pos + r - u, c2 = p.pos + r + u, c3 = p.pos - r + u;
@@ -193,9 +204,9 @@ public:
 private:
     struct Puff {
         V3 pos, vel;
-        float age{0}, life{2}, size0{0.4f}, alpha{0.3f};
+        float age{0}, life{1.3f}, size0{0.25f}, alpha{0.12f};
     };
-    static constexpr std::size_t kMax = 700;
+    static constexpr std::size_t kMax = 260;
     std::vector<Puff> puffs_;
     std::vector<gfx::Vertex> verts_;
     std::array<float, 4> spawn_acc_{};
@@ -342,15 +353,20 @@ drift::ControlInput sample_input(const PadState& pad) {
     const double right = (k[SDL_SCANCODE_D] || k[SDL_SCANCODE_RIGHT]) ? 1.0 : 0.0;
     in.steer = left - right;
     in.handbrake = k[SDL_SCANCODE_SPACE] ? 1.0 : 0.0;
+    in.clutch = (k[SDL_SCANCODE_LSHIFT] || k[SDL_SCANCODE_RSHIFT]) ? 1.0 : 0.0;
     if (pad.pad != nullptr) {
         auto axis = [&](SDL_GameControllerAxis a) {
             return static_cast<float>(SDL_GameControllerGetAxis(pad.pad, a)) / 32767.0f;
         };
         const float sx = deadzone(axis(SDL_CONTROLLER_AXIS_LEFTX), 0.12f);
-        if (std::abs(sx) > 0.0f) in.steer = std::clamp(-static_cast<double>(sx), -1.0, 1.0);
+        if (std::abs(sx) > 0.0f) {
+            in.steer = std::clamp(-static_cast<double>(sx), -1.0, 1.0);
+            in.analog_steer = true;
+        }
         in.throttle = std::max(in.throttle, static_cast<double>(deadzone(axis(SDL_CONTROLLER_AXIS_TRIGGERRIGHT), 0.05f)));
         in.brake = std::max(in.brake, static_cast<double>(deadzone(axis(SDL_CONTROLLER_AXIS_TRIGGERLEFT), 0.05f)));
         if (SDL_GameControllerGetButton(pad.pad, SDL_CONTROLLER_BUTTON_A) != 0) in.handbrake = 1.0;
+        if (SDL_GameControllerGetButton(pad.pad, SDL_CONTROLLER_BUTTON_X) != 0) in.clutch = 1.0;
     }
     return in;
 }
@@ -457,7 +473,10 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
         const drift::Vec2 o = vp.wheel_offset(w);
         const V3 wp{static_cast<float>(o.x), static_cast<float>(vp.wheel_radius),
                     static_cast<float>(-o.y)};
-        const float steer = w < 2 ? static_cast<float>(car.steer_angle) : 0.0f;
+        const double fs = (std::abs(car.front_steer[0]) > 1e-9 || std::abs(car.front_steer[1]) > 1e-9)
+                              ? car.front_steer[w]
+                              : car.steer_angle;
+        const float steer = w < 2 ? static_cast<float>(fs) : 0.0f;
         const M4 hub = rf.car_ground * gfx::translate(wp) * gfx::rotate_y(steer);
         rf.calipers[w] = hub;
         rf.wheels[w] = hub * gfx::rotate_z(-static_cast<float>(car.wheel_angle[w]));
@@ -514,12 +533,14 @@ int run_headless_capture(const std::string& out_dir) {
     gfx::HudBatch hud;
     gfx::HudState hs{};
     hs.rpm = spawn_car.engine_rpm;
+    hs.boost = spawn_car.boost;
     hs.redline = sim.params().engine.redline_rpm;
     hs.gear = spawn_car.gear;
     hs.fps = 120.0;
     hs.physics_hz = static_cast<int>(drift::Simulation::kHz);
     hs.camera_name = "CHASE";
     hs.paint_name = kFactoryPaints[0].name;
+    hs.diff_name = drift::diff_name(sim.params().diff.type);
     gfx::build_hud(hud, hs, 1280, 720);
 
     bool ok = true;
@@ -528,6 +549,7 @@ int run_headless_capture(const std::string& out_dir) {
 
     drift::CarState hero = drift::make_rest_state(sim.params(), {-12.0, -9.25}, 0.0);
     hero.steer_angle = 0.35;
+    hero.front_steer = {0.35, 0.35};
     hero.brake = 1.0;
     const V3 hp = gfx::from_plan(hero.pos.x, hero.pos.y, 0.0f);
 
@@ -567,6 +589,7 @@ int run_headless_capture(const std::string& out_dir) {
     // and 400x300 tiny viewport HUD stress check (all 5 factory paints exercised).
     drift::CarState full_lock = hero;
     full_lock.steer_angle = sim.params().max_steer;
+    full_lock.front_steer = {sim.params().max_steer, sim.params().max_steer};
     ok = ok && capture("12_paint_white_full_lock.ppm", 1280, 720, full_lock,
                        hp + V3{3.6f, 0.95f, 2.3f}, hp + V3{0.55f, 0.48f, 0.1f}, 0.82f, 0.5f, 3,
                        1.5f, nullptr, nullptr, nullptr);
@@ -716,6 +739,10 @@ int main(int argc, char** argv) {
     bool headlights = true;
     float headlight_open = 1.0f;
     std::size_t paint_index = 0;
+    std::size_t diff_index = 0;
+    constexpr std::array<drift::DiffType, 4> kDiffCycle{
+        drift::DiffType::TwoWayLsd, drift::DiffType::OnePointFiveWayLsd, drift::DiffType::Torsen,
+        drift::DiffType::Spool};
     int pending_shift = 0;
     bool pending_toggle_auto = false;
     float impact_flash = 0.0f;
@@ -724,9 +751,9 @@ int main(int argc, char** argv) {
     const Uint64 freq = SDL_GetPerformanceFrequency();
     Uint64 last = SDL_GetPerformanceCounter();
 
-    std::printf("RX-7 garage drift — W/S throttle/brake, A/D steer, SPACE handbrake, R reset, "
-                "M mute, C camera, L lights, K paint, Q/E shift, T auto/manual, P pause, "
-                "F fullscreen, H help\n");
+    std::printf("RX-7 garage drift — W/S throttle/brake, A/D steer, SPACE handbrake, SHIFT clutch, "
+                "R reset, M mute, C camera, L lights, K paint, V diff, Q/E shift, T auto/manual, "
+                "P pause, F fullscreen, H help\n");
 
     while (running) {
         // One autorelease pool per frame: drawables, render pass descriptors and command
@@ -780,6 +807,10 @@ int main(int argc, char** argv) {
                         case SDLK_h: hud_state.show_help = !hud_state.show_help; break;
                         case SDLK_l: headlights = !headlights; break;
                         case SDLK_k: paint_index = (paint_index + 1) % kFactoryPaints.size(); break;
+                        case SDLK_v:
+                            diff_index = (diff_index + 1) % kDiffCycle.size();
+                            sim.set_diff(drift::make_diff_preset(kDiffCycle[diff_index]));
+                            break;
                         case SDLK_f: {
                             const bool fs = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0;
                             SDL_SetWindowFullscreen(window, fs ? 0u : static_cast<Uint32>(SDL_WINDOW_FULLSCREEN_DESKTOP));
@@ -838,8 +869,11 @@ int main(int argc, char** argv) {
         impact_flash *= std::exp(-3.0f * frame_dt);
 
         // ---- audio --------------------------------------------------------------------------
+        const bool on_limiter =
+            (car.limiter_cut_timer > 0.0 || car.engine_rpm >= vp.engine.limiter_rpm - 60.0) &&
+            car.throttle > 0.1;
         audio.set_engine(static_cast<float>(car.engine_rpm), static_cast<float>(car.throttle),
-                         car.engine_rpm >= vp.engine.limiter_rpm - 60.0 && car.throttle > 0.1);
+                         on_limiter, static_cast<float>(car.boost));
         audio.set_tires(paused ? 0.0f : slide.screech, slide.pitch);
 
         // ---- camera & frame uniforms ------------------------------------------------------
@@ -861,6 +895,7 @@ int main(int argc, char** argv) {
             const drift::DriftScore& sc = sim.score();
             hud_state.speed_kmh = drift::length(car.vel) * 3.6;
             hud_state.rpm = car.engine_rpm;
+            hud_state.boost = car.boost;
             hud_state.redline = vp.engine.redline_rpm;
             hud_state.gear = car.gear;
             hud_state.manual = car.manual;
@@ -878,6 +913,7 @@ int main(int argc, char** argv) {
             hud_state.impact_flash = impact_flash;
             hud_state.camera_name = camera.name();
             hud_state.paint_name = kFactoryPaints[paint_index].name;
+            hud_state.diff_name = drift::diff_name(vp.diff.type);
             gfx::build_hud(hud, hud_state, static_cast<std::uint32_t>(dw), static_cast<std::uint32_t>(dh));
 
             const float time_s = static_cast<float>(std::fmod(elapsed, 3600.0));

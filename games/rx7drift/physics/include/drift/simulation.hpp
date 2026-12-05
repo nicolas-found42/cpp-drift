@@ -62,6 +62,7 @@ public:
 
     const Garage& garage() const noexcept { return garage_; }
     const VehicleParams& params() const noexcept { return params_; }
+    void set_diff(const DiffParams& diff) noexcept { params_.diff = diff; }
     const DriftScore& score() const noexcept { return score_; }
     const ControlInput& shaped_input() const noexcept { return shaped_; }
     double last_impact_impulse() const noexcept { return last_impact_; }

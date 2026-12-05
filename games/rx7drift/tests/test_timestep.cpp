@@ -83,9 +83,28 @@ TEST_CASE(timestep, interpolation_is_exact_at_endpoints_and_wraps_yaw_shortest_w
     CHECK_NEAR(m.pos.x, 2.0, 1e-12);
     CHECK_NEAR(m.pos.y, 0.0, 1e-12);
     CHECK(std::abs(m.yaw) > 3.1);  // near +-pi, not swinging through 0
-    CHECK(interpolate(a, b, 0.0).pos == a.pos);
-    CHECK(interpolate(a, b, 1.0).pos == b.pos);
-    CHECK(interpolate(a, b, std::nan("")).pos == b.pos);
+    CHECK(interpolate(a, b, 0.0) == a);
+    CHECK(interpolate(a, b, 1.0) == b);
+    CHECK(interpolate(a, b, std::nan("")) == b);
+}
+
+TEST_CASE(timestep, interpolation_blends_wheel_omega_slip_and_controls) {
+    CarState a{};
+    CarState b{};
+    a.wheel_omega = {10.0, 12.0, 20.0, 22.0};
+    b.wheel_omega = {30.0, 32.0, 60.0, 62.0};
+    a.combined_slip = {0.4, 0.5, 1.0, 1.2};
+    b.combined_slip = {0.8, 0.9, 3.0, 3.2};
+    a.throttle = 0.2;
+    b.throttle = 1.0;
+    a.brake = 0.0;
+    b.brake = 0.8;
+    const CarState m = interpolate(a, b, 0.25);
+    CHECK_NEAR(m.wheel_omega[FL], 15.0, 1e-12);
+    CHECK_NEAR(m.wheel_omega[RL], 30.0, 1e-12);
+    CHECK_NEAR(m.combined_slip[RL], 1.5, 1e-12);
+    CHECK_NEAR(m.throttle, 0.4, 1e-12);
+    CHECK_NEAR(m.brake, 0.2, 1e-12);
 }
 
 TEST_CASE(determinism, identical_inputs_replay_bit_identically) {

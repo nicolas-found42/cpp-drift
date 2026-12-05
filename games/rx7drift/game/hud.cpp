@@ -153,6 +153,11 @@ void build_hud(HudBatch& b, const HudState& s, std::uint32_t w, std::uint32_t h)
             b.text(pt, W - m - HudBatch::text_width(pt, u), y, u, kDim);
             y += 10.0f * u;
         }
+        if (s.diff_name != nullptr && s.diff_name[0] != '\0') {
+            const std::string df = s.diff_name;
+            b.text(df, W - m - HudBatch::text_width(df, u), y, u, kDim);
+            y += 10.0f * u;
+        }
         if (s.muted) {
             const std::string t = "MUTED (M)";
             b.text(t, W - m - HudBatch::text_width(t, u), y, u, kRed);
@@ -167,7 +172,7 @@ void build_hud(HudBatch& b, const HudState& s, std::uint32_t w, std::uint32_t h)
     // ---- tachometer + speed + gear (bottom-right) -----------------------------------------
     // Panel stacks: arc (radius R) with gear + rpm inside, then speed and mode underneath.
     const float R = 40.0f * u;
-    const float panel_h = R + 54.0f * u;
+    const float panel_h = R + 62.0f * u;
     const float panel_top = H - m - panel_h;
     const float tcx = W - m - R - 4.0f * u;
     const float tcy = panel_top + 4.0f * u + R;
@@ -211,14 +216,21 @@ void build_hud(HudBatch& b, const HudState& s, std::uint32_t w, std::uint32_t h)
         b.text("KM/H", sx + sw + 3.0f * u, tcy + 29.0f * u, u, kDim);
         const std::string mode = s.manual ? "MANUAL" : "AUTO";
         b.text(mode, tcx - 0.5f * HudBatch::text_width(mode, u), tcy + 40.0f * u, u, kDim);
+        // Sequential twin-turbo boost bar.
+        const float bw = 2.0f * R - 4.0f * u;
+        const float bx = tcx - 0.5f * bw;
+        const float by = tcy + 51.0f * u;
+        const float bfill = static_cast<float>(std::clamp(s.boost, 0.0, 1.0));
+        b.rect(bx, by, bw, 3.0f * u, {1, 1, 1, 0.15f});
+        b.rect(bx, by, bw * bfill, 3.0f * u, bfill > 0.80f ? kAmber : kCyan);
     }
 
     // ---- help (bottom-left), word-wrapped to the room left of the tachometer --------------
     if (s.show_help) {
         static const char* lines[] = {
             "W/UP THROTTLE  S/DOWN BRAKE (HOLD TO REVERSE)",
-            "A D / LEFT RIGHT STEER  SPACE HANDBRAKE",
-            "Q E SHIFT  T AUTO/MANUAL  C CAMERA  L LIGHTS  K PAINT",
+            "A D / LEFT RIGHT STEER  SPACE HANDBRAKE  SHIFT CLUTCH",
+            "Q E SHIFT  T AUTO/MANUAL  V DIFF  C CAMERA  L LIGHTS  K PAINT",
             "R RESET  M MUTE  P PAUSE  F FULLSCREEN  H HIDE HELP",
         };
         const float avail = std::max(40.0f * u, tcx - R - 4.0f * u - 2.0f * m);
