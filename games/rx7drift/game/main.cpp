@@ -344,6 +344,7 @@ drift::ControlInput sample_input(const PadState& pad) {
     const double right = (k[SDL_SCANCODE_D] || k[SDL_SCANCODE_RIGHT]) ? 1.0 : 0.0;
     in.steer = left - right;
     in.handbrake = k[SDL_SCANCODE_SPACE] ? 1.0 : 0.0;
+    in.clutch = (k[SDL_SCANCODE_LSHIFT] || k[SDL_SCANCODE_RSHIFT]) ? 1.0 : 0.0;
     if (pad.pad != nullptr) {
         auto axis = [&](SDL_GameControllerAxis a) {
             return static_cast<float>(SDL_GameControllerGetAxis(pad.pad, a)) / 32767.0f;
@@ -353,6 +354,7 @@ drift::ControlInput sample_input(const PadState& pad) {
         in.throttle = std::max(in.throttle, static_cast<double>(deadzone(axis(SDL_CONTROLLER_AXIS_TRIGGERRIGHT), 0.05f)));
         in.brake = std::max(in.brake, static_cast<double>(deadzone(axis(SDL_CONTROLLER_AXIS_TRIGGERLEFT), 0.05f)));
         if (SDL_GameControllerGetButton(pad.pad, SDL_CONTROLLER_BUTTON_A) != 0) in.handbrake = 1.0;
+        if (SDL_GameControllerGetButton(pad.pad, SDL_CONTROLLER_BUTTON_X) != 0) in.clutch = 1.0;
     }
     return in;
 }
@@ -516,12 +518,14 @@ int run_headless_capture(const std::string& out_dir) {
     gfx::HudBatch hud;
     gfx::HudState hs{};
     hs.rpm = spawn_car.engine_rpm;
+    hs.boost = spawn_car.boost;
     hs.redline = sim.params().engine.redline_rpm;
     hs.gear = spawn_car.gear;
     hs.fps = 120.0;
     hs.physics_hz = static_cast<int>(drift::Simulation::kHz);
     hs.camera_name = "CHASE";
     hs.paint_name = kFactoryPaints[0].name;
+    hs.diff_name = drift::diff_name(sim.params().diff.type);
     gfx::build_hud(hud, hs, 1280, 720);
 
     bool ok = true;
@@ -718,6 +722,10 @@ int main(int argc, char** argv) {
     bool headlights = true;
     float headlight_open = 1.0f;
     std::size_t paint_index = 0;
+    std::size_t diff_index = 0;
+    constexpr std::array<drift::DiffType, 4> kDiffCycle{
+        drift::DiffType::TwoWayLsd, drift::DiffType::OnePointFiveWayLsd, drift::DiffType::Torsen,
+        drift::DiffType::Spool};
     int pending_shift = 0;
     bool pending_toggle_auto = false;
     float impact_flash = 0.0f;
@@ -726,9 +734,9 @@ int main(int argc, char** argv) {
     const Uint64 freq = SDL_GetPerformanceFrequency();
     Uint64 last = SDL_GetPerformanceCounter();
 
-    std::printf("RX-7 garage drift — W/S throttle/brake, A/D steer, SPACE handbrake, R reset, "
-                "M mute, C camera, L lights, K paint, Q/E shift, T auto/manual, P pause, "
-                "F fullscreen, H help\n");
+    std::printf("RX-7 garage drift — W/S throttle/brake, A/D steer, SPACE handbrake, SHIFT clutch, "
+                "R reset, M mute, C camera, L lights, K paint, V diff, Q/E shift, T auto/manual, "
+                "P pause, F fullscreen, H help\n");
 
     while (running) {
         // One autorelease pool per frame: drawables, render pass descriptors and command
@@ -782,6 +790,10 @@ int main(int argc, char** argv) {
                         case SDLK_h: hud_state.show_help = !hud_state.show_help; break;
                         case SDLK_l: headlights = !headlights; break;
                         case SDLK_k: paint_index = (paint_index + 1) % kFactoryPaints.size(); break;
+                        case SDLK_v:
+                            diff_index = (diff_index + 1) % kDiffCycle.size();
+                            sim.set_diff(drift::make_diff_preset(kDiffCycle[diff_index]));
+                            break;
                         case SDLK_f: {
                             const bool fs = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0;
                             SDL_SetWindowFullscreen(window, fs ? 0u : static_cast<Uint32>(SDL_WINDOW_FULLSCREEN_DESKTOP));
@@ -844,7 +856,7 @@ int main(int argc, char** argv) {
             (car.limiter_cut_timer > 0.0 || car.engine_rpm >= vp.engine.limiter_rpm - 60.0) &&
             car.throttle > 0.1;
         audio.set_engine(static_cast<float>(car.engine_rpm), static_cast<float>(car.throttle),
-                         on_limiter);
+                         on_limiter, static_cast<float>(car.boost));
         audio.set_tires(paused ? 0.0f : slide.screech, slide.pitch);
 
         // ---- camera & frame uniforms ------------------------------------------------------
@@ -866,6 +878,7 @@ int main(int argc, char** argv) {
             const drift::DriftScore& sc = sim.score();
             hud_state.speed_kmh = drift::length(car.vel) * 3.6;
             hud_state.rpm = car.engine_rpm;
+            hud_state.boost = car.boost;
             hud_state.redline = vp.engine.redline_rpm;
             hud_state.gear = car.gear;
             hud_state.manual = car.manual;
@@ -883,6 +896,7 @@ int main(int argc, char** argv) {
             hud_state.impact_flash = impact_flash;
             hud_state.camera_name = camera.name();
             hud_state.paint_name = kFactoryPaints[paint_index].name;
+            hud_state.diff_name = drift::diff_name(vp.diff.type);
             gfx::build_hud(hud, hud_state, static_cast<std::uint32_t>(dw), static_cast<std::uint32_t>(dh));
 
             const float time_s = static_cast<float>(std::fmod(elapsed, 3600.0));

@@ -14,23 +14,43 @@ inline constexpr std::size_t kWheelCount = 4;
 
 struct EngineParams {
     double idle_rpm{950.0};
-    double launch_rpm{4800.0};     ///< clutch-slip rpm at full throttle from standstill
+    double launch_rpm{4600.0};        ///< clutch-slip rpm at full throttle from standstill
     double redline_rpm{8000.0};
     double limiter_rpm{8400.0};
     double limiter_cut_time{0.025};   ///< s of soft-cut limiter pulse (~16-24 Hz cadence)
     double limiter_cut_scale{0.25};   ///< residual torque fraction during rotary cut (1-rotor cut)
     double upshift_rpm{7700.0};
     double downshift_rpm{3300.0};
-    double shift_time{0.16};       ///< s of torque cut per shift
-    double engine_brake_nm{45.0};
+    double shift_time{0.16};          ///< s of torque cut per shift
+    double engine_inertia{0.095};     ///< kg m^2, lightweight 13B-REW rotating assembly + flywheel
+    double clutch_torque_nm{520.0};   ///< Nm, friction clutch torque capacity (~1.5x peak)
+    double engine_brake_nm{28.0};     ///< Nm, authentic 1.3L Wankel low closed-throttle pumping drag
     double drivetrain_efficiency{0.86};
-    std::array<double, 5> gears{3.483, 2.015, 1.391, 1.000, 0.762};  // FD3S 5-speed
+    double boost_spool_low{0.16};     ///< s, primary turbo spool time constant at low rpm
+    double boost_spool_high{0.075};   ///< s, twin-turbo re-spool time constant above 5,000 rpm
+    double boost_bov_tau{0.050};      ///< s, blow-off valve plenum dump time constant on lift
+    std::array<double, 5> gears{3.483, 2.015, 1.391, 1.000, 0.762};  // FD3S Series 8 5-speed
     double reverse_gear{3.288};
-    double final_drive{4.300};
-    // Torque curve of a lightly built 13B-REW (rpm, Nm), linearly interpolated.
+    double final_drive{4.300};        // FD3S Type RS / Spirit R final drive
+    // Lightly street-tuned Series 8 13B-REW (~325 PS @ 6800 rpm, 348 Nm @ 5000 rpm):
+    // full-boost WOT curve and off-boost atmospheric base curve (linearly interpolated).
     std::array<double, 10> curve_rpm{0, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000};
-    std::array<double, 10> curve_nm{150, 185, 235, 290, 340, 375, 380, 360, 315, 260};
+    std::array<double, 10> curve_nm{115, 155, 225, 290, 330, 348, 342, 326, 285, 235};
+    std::array<double, 10> curve_na_nm{95, 115, 138, 155, 168, 175, 172, 162, 142, 115};
 };
+
+enum class DiffType : std::uint8_t { TwoWayLsd = 0, OnePointFiveWayLsd, Torsen, Spool, Open };
+
+struct DiffParams {
+    DiffType type{DiffType::TwoWayLsd};
+    double preload_nm{75.0};   ///< static clutch-pack preload (Nm)
+    double accel_lock{0.55};   ///< locking torque factor under positive drive torque
+    double decel_lock{0.45};   ///< locking torque factor under overrun/engine braking
+    double torsen_tbr{3.0};    ///< torque bias ratio for OEM FD3S Torsen T-1
+};
+
+DiffParams make_diff_preset(DiffType type) noexcept;
+const char* diff_name(DiffType type) noexcept;
 
 struct VehicleParams {
     double mass{1300.0};              ///< kg (FD3S ~1280 kg + driver)
@@ -44,11 +64,11 @@ struct VehicleParams {
     double load_lag{0.06};            ///< s, suspension time constant for load transfer
     double wheel_radius{0.32};
     double front_wheel_inertia{1.1};  ///< per wheel, kg m^2
-    double rear_axle_inertia{3.2};    ///< both rear wheels + reflected driveline (locked diff)
-    double max_steer{0.64};           ///< rad (~37 deg, drift lock)
-    double steer_rate{3.4};           ///< rad/s road-wheel slew rate
+    double rear_wheel_inertia{1.05};  ///< per forged 17" rear wheel + halfshaft, kg m^2
+    double max_steer{0.72};           ///< rad (~41.3 deg, drift lock; >20 mm front liner clearance)
+    double steer_rate{3.8};           ///< rad/s road-wheel slew rate (preserves ~0.19 s center-to-lock)
     double high_speed_steer_scale{0.55}; ///< lock fraction available at 35+ m/s (keyboard aid)
-    double countersteer_assist{0.55}; ///< 0..1 caster-like self-alignment toward travel direction
+    double countersteer_assist{0.48}; ///< 0..1 caster-like self-alignment toward travel direction
     double brake_front_nm{2400.0};    ///< per wheel
     double brake_rear_nm{1500.0};     ///< per wheel
     double handbrake_nm{3200.0};      ///< total, rear axle
@@ -72,6 +92,7 @@ struct VehicleParams {
                          .relax_length_y = 0.18,
                          .v_low = 0.6};
     EngineParams engine{};
+    DiffParams diff{};
 
     double cg_to_rear() const noexcept { return wheelbase - cg_to_front; }
     /// Wheel contact position in body frame (x forward, y left), relative to the CG.
@@ -89,6 +110,7 @@ struct ControlInput {
     double brake{0.0};      ///< 0..1 (also selects reverse at a standstill)
     double steer{0.0};      ///< -1 (right) .. +1 (left)
     double handbrake{0.0};  ///< 0..1
+    double clutch{0.0};     ///< 0..1 (1 = pedal depressed / disengaged for clutch kicks)
     int shift{0};           ///< +1 up / -1 down request (switches to manual)
     bool toggle_auto{false};
     bool operator==(const ControlInput&) const noexcept = default;
@@ -112,8 +134,11 @@ struct CarState {
     double accel_lat{0.0};
     double engine_rpm{950.0};
     double clutch_rpm{950.0};
+    double boost{0.0};              ///< 0..1 sequential twin-turbo boost pressure
+    double clutch_engage{1.0};      ///< 0..1 current clutch plate engagement
+    double diff_lock_nm{0.0};       ///< Nm internal differential locking torque transfer
     double limiter_cut_timer{0.0};  ///< remaining fuel-cut window when rev limiter triggers
-    double throttle{0.0};        ///< applied (shaped) controls, kept for audio/HUD
+    double throttle{0.0};           ///< applied (shaped) controls, kept for audio/HUD
     double brake{0.0};
     double handbrake{0.0};
     int gear{1};                 ///< -1 reverse, 1..5

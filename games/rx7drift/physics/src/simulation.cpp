@@ -56,6 +56,7 @@ ControlInput shape_input(const ControlInput& prev, const ControlInput& raw, doub
     out.throttle = approach(prev.throttle, sanitize(raw.throttle, 0.0, 1.0), 7.0 * dt);
     out.brake = approach(prev.brake, sanitize(raw.brake, 0.0, 1.0), 9.0 * dt);
     out.handbrake = approach(prev.handbrake, sanitize(raw.handbrake, 0.0, 1.0), 20.0 * dt);
+    out.clutch = approach(prev.clutch, sanitize(raw.clutch, 0.0, 1.0), 25.0 * dt);
     const double target = sanitize(raw.steer, -1.0, 1.0);
     // Returning toward centre (or crossing it for a counter-steer) is faster than winding on.
     const bool returning = std::abs(target) < std::abs(prev.steer) || target * prev.steer < 0.0;

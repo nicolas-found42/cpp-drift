@@ -13,6 +13,7 @@ constexpr double kRadPerSecToRpm = 60.0 / kTau;
 bool state_is_finite(const CarState& s) noexcept {
     if (!is_finite(s.pos) || !is_finite(s.vel) || !is_finite(s.yaw) || !is_finite(s.yaw_rate) ||
         !is_finite(s.steer_angle) || !is_finite(s.engine_rpm) || !is_finite(s.clutch_rpm) ||
+        !is_finite(s.boost) || !is_finite(s.clutch_engage) || !is_finite(s.diff_lock_nm) ||
         !is_finite(s.accel_long) || !is_finite(s.accel_lat)) {
         return false;
     }
@@ -65,7 +66,84 @@ double solve_wheel_speed(double omega0, double inertia, double radius, double dr
     return std::isfinite(omega) ? omega : 0.0;
 }
 
+double interp_curve(const std::array<double, 10>& xs, const std::array<double, 10>& ys,
+                    double rpm) noexcept {
+    if (!std::isfinite(rpm)) return 0.0;
+    if (rpm <= xs.front()) return ys.front();
+    if (rpm >= xs.back()) return ys.back();
+    for (std::size_t i = 1; i < xs.size(); ++i) {
+        if (rpm <= xs[i]) {
+            const double t = (rpm - xs[i - 1]) / (xs[i] - xs[i - 1]);
+            return lerp(ys[i - 1], ys[i], t);
+        }
+    }
+    return ys.back();
+}
+
+/// Exact SPD 2x2 implicit solve for slipping rear wheels coupled through reflected engine inertia
+/// I_ref at the crown wheel (M_ii = I_w + 0.25*I_ref, M_12 = 0.25*I_ref), with brake clamp.
+std::pair<double, double> solve_rear_pair_slip(double w_l0, double w_r0, double i_w, double i_ref,
+                                               double radius, double t_l, double t_r,
+                                               double brake_per_wheel, const WheelContact& c_l,
+                                               const WheelContact& c_r, double dt) noexcept {
+    const double m_diag = i_w + 0.25 * i_ref;
+    const double m_off = 0.25 * i_ref;
+    const double h_l = dt * radius * radius * c_l.k / c_l.denom;
+    const double h_r = dt * radius * radius * c_r.k / c_r.denom;
+    const double a = m_diag + h_l;
+    const double d = m_diag + h_r;
+    const double b = m_off;
+    const double det = a * d - b * b;
+    if (!(det > 1e-12)) return {0.0, 0.0};
+
+    const double rhs_l = m_diag * w_l0 + m_off * w_r0 +
+                         dt * (t_l + radius * c_l.k * c_l.vx / c_l.denom);
+    const double rhs_r = m_off * w_l0 + m_diag * w_r0 +
+                         dt * (t_r + radius * c_r.k * c_r.vx / c_r.denom);
+    double w_l = (d * rhs_l - b * rhs_r) / det;
+    double w_r = (-b * rhs_l + a * rhs_r) / det;
+
+    // Brakes oppose rotation toward zero without reversing spin.
+    const double brk = std::max(brake_per_wheel, 0.0);
+    if (brk > 0.0) {
+        const double dw_l = dt * brk / a;
+        const double dw_r = dt * brk / d;
+        if (w_l > 0.0) w_l = std::max(0.0, w_l - dw_l);
+        else if (w_l < 0.0) w_l = std::min(0.0, w_l + dw_l);
+        if (w_r > 0.0) w_r = std::max(0.0, w_r - dw_r);
+        else if (w_r < 0.0) w_r = std::min(0.0, w_r + dw_r);
+    }
+    return {std::isfinite(w_l) ? w_l : 0.0, std::isfinite(w_r) ? w_r : 0.0};
+}
+
 }  // namespace
+
+DiffParams make_diff_preset(DiffType type) noexcept {
+    switch (type) {
+        case DiffType::TwoWayLsd:
+            return {DiffType::TwoWayLsd, 75.0, 0.55, 0.45, 3.0};
+        case DiffType::OnePointFiveWayLsd:
+            return {DiffType::OnePointFiveWayLsd, 50.0, 0.50, 0.18, 3.0};
+        case DiffType::Torsen:
+            return {DiffType::Torsen, 0.0, 0.25, 0.25, 3.0};
+        case DiffType::Spool:
+            return {DiffType::Spool, 1e9, 1.0, 1.0, 1.0};
+        case DiffType::Open:
+            return {DiffType::Open, 0.0, 0.0, 0.0, 1.0};
+    }
+    return {};
+}
+
+const char* diff_name(DiffType type) noexcept {
+    switch (type) {
+        case DiffType::TwoWayLsd: return "2-WAY LSD";
+        case DiffType::OnePointFiveWayLsd: return "1.5-WAY LSD";
+        case DiffType::Torsen: return "OEM TORSEN";
+        case DiffType::Spool: return "WELDED SPOOL";
+        case DiffType::Open: return "OPEN DIFF";
+    }
+    return "2-WAY LSD";
+}
 
 std::array<double, kWheelCount> compute_wheel_loads(const VehicleParams& p, double a_long,
                                                     double a_lat) noexcept {
@@ -115,18 +193,7 @@ std::array<double, kWheelCount> compute_wheel_loads(const VehicleParams& p, doub
 }
 
 double engine_torque_curve(const EngineParams& e, double rpm) noexcept {
-    if (!std::isfinite(rpm)) return 0.0;
-    const auto& xs = e.curve_rpm;
-    const auto& ys = e.curve_nm;
-    if (rpm <= xs.front()) return ys.front();
-    if (rpm >= xs.back()) return ys.back();
-    for (std::size_t i = 1; i < xs.size(); ++i) {
-        if (rpm <= xs[i]) {
-            const double t = (rpm - xs[i - 1]) / (xs[i] - xs[i - 1]);
-            return lerp(ys[i - 1], ys[i], t);
-        }
-    }
-    return ys.back();
+    return interp_curve(e.curve_rpm, e.curve_nm, rpm);
 }
 
 CarState make_rest_state(const VehicleParams& p, Vec2 pos, double yaw) noexcept {
@@ -155,6 +222,7 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
     double throttle = clamp01(std::isfinite(raw.throttle) ? raw.throttle : 0.0);
     double brake = clamp01(std::isfinite(raw.brake) ? raw.brake : 0.0);
     const double handbrake = clamp01(std::isfinite(raw.handbrake) ? raw.handbrake : 0.0);
+    const double clutch_in = clamp01(std::isfinite(raw.clutch) ? raw.clutch : 0.0);
     const double steer_in = std::clamp(std::isfinite(raw.steer) ? raw.steer : 0.0, -1.0, 1.0);
 
     const Vec2 v_local = local_velocity(s);
@@ -205,18 +273,45 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
         }
     }
 
-    // ---------------------------------------------------------------- engine
+    // ---------------------------------------------------------------- engine & sequential twin-turbo
     const double ratio = gear_ratio(e, s.gear);
     const double shaft_rpm = omega_axle * ratio * kRadPerSecToRpm;
-    // Pulling the handbrake depresses the clutch so the engine does not fight rear lockup
-    // and stays spooled on throttle for re-engagement on release.
     const double hb_t = clamp01((handbrake - 0.10) / 0.20);
-    const double clutch_engage = 1.0 - hb_t * hb_t * (3.0 - 2.0 * hb_t);
-    const double free_rpm_cap = lerp(e.launch_rpm, e.redline_rpm - 800.0, 1.0 - clutch_engage);
-    const double clutch_target = lerp(e.idle_rpm, free_rpm_cap, throttle);
-    s.clutch_rpm += (clutch_target - s.clutch_rpm) * (1.0 - std::exp(-dt / 0.12));
-    s.engine_rpm =
-        std::clamp(std::max(shaft_rpm * clutch_engage, s.clutch_rpm), e.idle_rpm, e.limiter_rpm + 250.0);
+    const double hb_engage = 1.0 - hb_t * hb_t * (3.0 - 2.0 * hb_t);
+    const double pedal_engage = (s.shift_timer > 0.0) ? 0.0 : hb_engage * (1.0 - clutch_in);
+
+    // Auto anti-stall / launch slip: only slips near standstill (< 2,200 shaft rpm) so a rolling
+    // car stays fully locked in gear on throttle without unwanted mid-drift clutch slip.
+    double auto_engage = 1.0;
+    if (throttle <= 0.05) {
+        auto_engage = clamp01((shaft_rpm - (e.idle_rpm - 150.0)) / 500.0);
+    } else if (shaft_rpm < 2200.0) {
+        const double rpm_t =
+            clamp01((s.engine_rpm - 1500.0) / std::max(e.launch_rpm - 1500.0, 500.0));
+        const double rpm_frac = rpm_t * rpm_t;
+        const double shaft_frac = clamp01((shaft_rpm - 600.0) / 1600.0);
+        auto_engage = std::max(rpm_frac, shaft_frac);
+    }
+    const double target_engage = pedal_engage * auto_engage;
+    // Fast pedal release (~60 ms) for crisp clutch kicks, instant depress.
+    s.clutch_engage = (target_engage < s.clutch_engage)
+                          ? target_engage
+                          : approach(s.clutch_engage, target_engage, 16.0 * dt);
+
+    // Sequential twin Hitachi HT-12 boost envelope (SAE 941030): tiny primary turbo spools from
+    // 1,200..2,600 rpm, brief ~13% transition dip around 4,500 rpm, full twin surge above 5,000.
+    // Wastegate-limited boost saturates near ~65% throttle so partial-throttle drift modulation
+    // remains crisp rather than quadratically sluggish.
+    const double spool_rise = clamp01((s.engine_rpm - 1200.0) / 1400.0);
+    const double base_env = spool_rise * spool_rise * (3.0 - 2.0 * spool_rise);
+    const double d4500 = (s.engine_rpm - 4500.0) / 360.0;
+    const double seq_dip = 1.0 - 0.13 * std::exp(-d4500 * d4500);
+    const double thr_drive = clamp01(throttle / 0.65);
+    const double boost_target = (s.shift_timer > 0.0) ? 0.0 : thr_drive * base_env * seq_dip;
+    const double tau_spool = lerp(e.boost_spool_low, e.boost_spool_high,
+                                  clamp01((s.engine_rpm - 2200.0) / 3000.0));
+    const double tau_b = (boost_target > s.boost) ? tau_spool : e.boost_bov_tau;
+    s.boost = clamp01(boost_target + (s.boost - boost_target) * std::exp(-dt / std::max(tau_b, 1e-4)));
 
     if (s.limiter_cut_timer > 0.0) {
         s.limiter_cut_timer = std::max(0.0, s.limiter_cut_timer - dt);
@@ -224,17 +319,20 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
         s.limiter_cut_timer = std::max(e.limiter_cut_time, dt);
     }
 
+    const double t_na = interp_curve(e.curve_rpm, e.curve_na_nm, s.engine_rpm);
+    const double t_wot = interp_curve(e.curve_rpm, e.curve_nm, s.engine_rpm);
+    const double t_full = t_na + s.boost * std::max(0.0, t_wot - t_na);
     double engine_torque = 0.0;
     if (s.shift_timer > 0.0) {
         s.shift_timer = std::max(0.0, s.shift_timer - dt);
+        engine_torque = -0.45 * e.engine_brake_nm * (s.engine_rpm / e.redline_rpm);
     } else {
         const double cut_scale = (s.limiter_cut_timer > 0.0) ? e.limiter_cut_scale : 1.0;
-        engine_torque = engine_torque_curve(e, s.engine_rpm) * throttle * cut_scale;
-        if (shaft_rpm > e.idle_rpm + 300.0) {
+        engine_torque = t_full * throttle * cut_scale;
+        if (s.engine_rpm > e.idle_rpm + 250.0) {
             engine_torque -= e.engine_brake_nm * (1.0 - throttle) * (s.engine_rpm / e.redline_rpm);
         }
     }
-    const double axle_torque = engine_torque * ratio * e.drivetrain_efficiency * clutch_engage;
 
     // ---------------------------------------------------------------- steering
     const double steer_scale =
@@ -300,22 +398,132 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
                                                 p.brake_front_nm * brake, &contact[w], 1, dt);
         s.wheel_omega[w] = abs_floor(braked, free, contact[w], p.tire_front);
     }
+    // ---------------------------------------------------------------- coupled clutch + 2x2 LSD
     {
-        const double w0 = s.wheel_omega[RL];
-        const double foot = 2.0 * p.brake_rear_nm * brake;
-        const double hand = p.handbrake_nm * handbrake;
-        const double free = solve_wheel_speed(w0, p.rear_axle_inertia, p.wheel_radius,
-                                              axle_torque, 0.0, &contact[RL], 2, dt);
-        double w_axle = solve_wheel_speed(w0, p.rear_axle_inertia, p.wheel_radius, axle_torque,
-                                          foot + hand, &contact[RL], 2, dt);
-        if (handbrake < 0.05) {
-            const WheelContact mid{0.5 * (contact[RL].k + contact[RR].k),
-                                   0.5 * (contact[RL].vx + contact[RR].vx),
-                                   0.5 * (contact[RL].denom + contact[RR].denom)};
-            w_axle = abs_floor(w_axle, free, mid, p.tire_rear);
+        const double w_l0 = s.wheel_omega[RL];
+        const double w_r0 = s.wheel_omega[RR];
+        const double w_c0 = 0.5 * (w_l0 + w_r0);
+        const double i_w = std::max(p.rear_wheel_inertia, 0.2);
+        const double i_e = std::max(e.engine_inertia, 0.02);
+        const double eta = e.drivetrain_efficiency;
+        const double foot_per_wheel = p.brake_rear_nm * brake;
+        const double hand_total = p.handbrake_nm * handbrake;
+        const double brk_per_wheel = foot_per_wheel + 0.5 * hand_total;
+        const double brk_total = 2.0 * brk_per_wheel;
+
+        const double omega_e0 = s.engine_rpm / kRadPerSecToRpm;
+        const double idle_omega = e.idle_rpm / kRadPerSecToRpm;
+        const double max_omega = (e.limiter_rpm + 250.0) / kRadPerSecToRpm;
+        const double t_cl_cap = s.clutch_engage * e.clutch_torque_nm;
+
+        bool clutch_stuck = false;
+        double axle_torque = 0.0;
+        double i_ref = 0.0;
+        double w_lock = w_c0;
+        double omega_e1 = omega_e0;
+
+        if (t_cl_cap > 1e-6 && std::abs(ratio) > 1e-6) {
+            const double i_ref_full = eta * i_e * ratio * ratio;
+            const double t_eff = eta * ratio * (engine_torque + i_e * (omega_e0 - ratio * w_c0) / dt);
+            const double w_coupled = solve_wheel_speed(w_c0, 2.0 * i_w + i_ref_full, p.wheel_radius,
+                                                       t_eff, brk_total, &contact[RL], 2, dt);
+            const double t_cl_req = engine_torque - i_e * (ratio * w_coupled - omega_e0) / dt;
+            if (std::abs(t_cl_req) <= t_cl_cap && ratio * w_coupled >= idle_omega * 0.9) {
+                clutch_stuck = true;
+                i_ref = i_ref_full;
+                axle_torque = t_cl_req * ratio * eta;
+                w_lock = w_coupled;
+                omega_e1 = ratio * w_coupled;
+            } else {
+                const double t_cl = std::clamp(t_cl_req, -t_cl_cap, t_cl_cap);
+                axle_torque = t_cl * ratio * eta;
+                w_lock = solve_wheel_speed(w_c0, 2.0 * i_w, p.wheel_radius, axle_torque, brk_total,
+                                           &contact[RL], 2, dt);
+                omega_e1 = omega_e0 + (dt / i_e) * (engine_torque - t_cl);
+            }
+        } else {
+            w_lock = solve_wheel_speed(w_c0, 2.0 * i_w, p.wheel_radius, 0.0, brk_total,
+                                       &contact[RL], 2, dt);
+            // Smooth idle governor keeps free-revving engine settled at idle without creeping wheels.
+            const double t_idle = (omega_e0 < idle_omega && throttle <= 0.05)
+                                      ? (idle_omega - omega_e0) * (i_e * 8.0)
+                                      : 0.0;
+            const double free_drag = (throttle <= 0.05 && omega_e0 > idle_omega)
+                                         ? -e.engine_brake_nm * 0.6 * (s.engine_rpm / e.redline_rpm)
+                                         : 0.0;
+            omega_e1 = omega_e0 + (dt / i_e) * (engine_torque + t_idle + free_drag);
         }
-        s.wheel_omega[RL] = w_axle;  // locked differential (spool): both rear wheels share omega
-        s.wheel_omega[RR] = w_axle;
+
+        // Compute differential locking torque capacity T_lock_cap for the active DiffType.
+        double t_lock_cap = 0.0;
+        switch (p.diff.type) {
+            case DiffType::Open: t_lock_cap = 0.0; break;
+            case DiffType::Spool: t_lock_cap = 1e9; break;
+            case DiffType::TwoWayLsd:
+            case DiffType::OnePointFiveWayLsd: {
+                const double ramp = (axle_torque >= 0.0) ? p.diff.accel_lock : p.diff.decel_lock;
+                t_lock_cap = std::max(0.0, p.diff.preload_nm) + std::max(0.0, ramp) * std::abs(axle_torque);
+                break;
+            }
+            case DiffType::Torsen: {
+                const double tbr = std::max(p.diff.torsen_tbr, 1.0);
+                const double k_t = (tbr - 1.0) / (2.0 * (tbr + 1.0));
+                const double fx_l = effective_mu(s.load[RL], p.tire_rear) * p.tire_rear.mu_long_scale *
+                                    std::max(0.0, surface_grip[RL]) * s.load[RL];
+                const double fx_r = effective_mu(s.load[RR], p.tire_rear) * p.tire_rear.mu_long_scale *
+                                    std::max(0.0, surface_grip[RR]) * s.load[RR];
+                const double traction_cap = 0.5 * (tbr - 1.0) * std::min(fx_l, fx_r) * p.wheel_radius;
+                t_lock_cap = std::min(k_t * std::abs(axle_torque), traction_cap);
+                break;
+            }
+        }
+
+        // Stick-slip 2x2 rear differential solve (exact closed form, unconditionally stable).
+        const double t_tire_l =
+            p.wheel_radius * contact[RL].k * (w_lock * p.wheel_radius - contact[RL].vx) / contact[RL].denom;
+        const double t_tire_r =
+            p.wheel_radius * contact[RR].k * (w_lock * p.wheel_radius - contact[RR].vx) / contact[RR].denom;
+        const double t_lock_req = 0.5 * ((t_tire_r - t_tire_l) + (i_w / dt) * (w_l0 - w_r0));
+
+        double w_l = w_lock;
+        double w_r = w_lock;
+        if (std::abs(t_lock_req) <= t_lock_cap) {
+            s.diff_lock_nm = t_lock_req;
+        } else {
+            const double t_lock = std::clamp(t_lock_req, -t_lock_cap, t_lock_cap);
+            s.diff_lock_nm = t_lock;
+            // Drive torque split: 0.5*T_in - T_lock on RL, 0.5*T_in + T_lock on RR.
+            const double t_drv_eff = clutch_stuck
+                                         ? eta * ratio * (engine_torque + i_e * (omega_e0 - ratio * w_c0) / dt)
+                                         : axle_torque;
+            auto [wl_s, wr_s] =
+                solve_rear_pair_slip(w_l0, w_r0, i_w, i_ref, p.wheel_radius,
+                                     0.5 * t_drv_eff - t_lock, 0.5 * t_drv_eff + t_lock,
+                                     brk_per_wheel, contact[RL], contact[RR], dt);
+            w_l = wl_s;
+            w_r = wr_s;
+            if (clutch_stuck) omega_e1 = ratio * 0.5 * (w_l + w_r);
+        }
+
+        // Per-wheel rear ABS floor on foot brake (handbrake bypasses ABS to lock both rears).
+        if (handbrake < 0.05 && brake > 0.0) {
+            const double t_drv_eff = clutch_stuck
+                                         ? eta * ratio * (engine_torque + i_e * (omega_e0 - ratio * w_c0) / dt)
+                                         : axle_torque;
+            const double t_l_free = 0.5 * t_drv_eff - s.diff_lock_nm;
+            const double t_r_free = 0.5 * t_drv_eff + s.diff_lock_nm;
+            auto [wl_free, wr_free] =
+                solve_rear_pair_slip(w_l0, w_r0, i_w, i_ref, p.wheel_radius, t_l_free, t_r_free,
+                                     0.0, contact[RL], contact[RR], dt);
+            w_l = abs_floor(w_l, wl_free, contact[RL], p.tire_rear);
+            w_r = abs_floor(w_r, wr_free, contact[RR], p.tire_rear);
+            if (clutch_stuck) omega_e1 = ratio * 0.5 * (w_l + w_r);
+        }
+
+        s.wheel_omega[RL] = w_l;
+        s.wheel_omega[RR] = w_r;
+        s.engine_rpm = std::clamp(omega_e1, idle_omega, max_omega) * kRadPerSecToRpm;
+        s.clutch_rpm = s.engine_rpm;
     }
 
     // ---------------------------------------------------------------- tire forces
@@ -388,6 +596,9 @@ CarState interpolate(const CarState& a, const CarState& b, double alpha) noexcep
     out.accel_long = lerp(a.accel_long, b.accel_long, t);
     out.accel_lat = lerp(a.accel_lat, b.accel_lat, t);
     out.engine_rpm = lerp(a.engine_rpm, b.engine_rpm, t);
+    out.boost = lerp(a.boost, b.boost, t);
+    out.clutch_engage = lerp(a.clutch_engage, b.clutch_engage, t);
+    out.diff_lock_nm = lerp(a.diff_lock_nm, b.diff_lock_nm, t);
     out.throttle = lerp(a.throttle, b.throttle, t);
     out.brake = lerp(a.brake, b.brake, t);
     out.handbrake = lerp(a.handbrake, b.handbrake, t);

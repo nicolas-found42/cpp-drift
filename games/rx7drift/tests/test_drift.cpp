@@ -127,7 +127,8 @@ TEST_CASE(drift, abs_braking_keeps_fronts_rolling_and_steerable) {
 
 TEST_CASE(drift, handbrake_under_full_throttle_declutches_and_locks_rears) {
     Simulation s(VehicleParams{}, scen::skidpad());
-    scen::cruise_to(s, 12.0, 5.0);
+    scen::cruise_to(s, 13.0, 5.0);
+    scen::run(s, {.throttle = 1.0, .steer = 0.6}, 0.15);
     scen::run(s, {.throttle = 1.0, .steer = 0.6, .handbrake = 1.0}, 0.5);
     CHECK_MSG(std::abs(s.state().wheel_omega[RL]) < 1.0,
               "rear wheel failed to lock under WOT+handbrake: omega=%.2f",
@@ -237,4 +238,90 @@ TEST_CASE(drift, scoring_preserves_multiplier_across_s_turn_and_scores_high_angl
     spun.vel = {-10.0, -5.8};
     update_drift_score(entry, spun, Simulation::kDt, false);
     CHECK(!entry.drifting);
+}
+
+TEST_CASE(drift, two_way_lsd_differentiates_in_tight_turns_and_locks_under_power) {
+    auto tight_turn = [](DiffType dt) {
+        VehicleParams p{};
+        p.diff = make_diff_preset(dt);
+        Simulation s(p, scen::skidpad());
+        scen::cruise_to(s, 5.0, 4.0);
+        // Coasting tight left turn: outer wheel RR travels a wider arc than inner wheel RL.
+        scen::run(s, {.throttle = 0.0, .steer = 1.0}, 1.0);
+        return s.state();
+    };
+    const CarState lsd = tight_turn(DiffType::TwoWayLsd);
+    const CarState torsen = tight_turn(DiffType::Torsen);
+    const CarState spool = tight_turn(DiffType::Spool);
+
+    // 2-Way LSD and OEM Torsen allow RR > RL off-throttle and turn tighter than a welded spool.
+    CHECK(lsd.wheel_omega[RR] > lsd.wheel_omega[RL] + 0.5);
+    CHECK(torsen.wheel_omega[RR] > torsen.wheel_omega[RL] + 0.8);
+    CHECK_NEAR(spool.wheel_omega[RR], spool.wheel_omega[RL], 1e-6);
+    CHECK(lsd.yaw_rate > spool.yaw_rate + 0.05);
+    CHECK(torsen.yaw_rate > spool.yaw_rate + 0.08);
+
+    // Under full-throttle power-over, 2-Way LSD locks both rears tightly (unlike Open diff).
+    auto power_turn = [](DiffType dt) {
+        VehicleParams p{};
+        p.diff = make_diff_preset(dt);
+        Simulation s(p, scen::skidpad());
+        scen::cruise_to(s, 12.0, 5.0);
+        scen::run(s, {.throttle = 1.0, .steer = 0.75}, 0.8);
+        return s.state();
+    };
+    const CarState lsd_pow = power_turn(DiffType::TwoWayLsd);
+    const CarState open_pow = power_turn(DiffType::Open);
+    CHECK(std::abs(lsd_pow.wheel_omega[RL] - lsd_pow.wheel_omega[RR]) < 1.5);
+    CHECK(std::abs(open_pow.wheel_omega[RL] - open_pow.wheel_omega[RR]) > 5.0);
+}
+
+TEST_CASE(drift, sequential_twin_turbo_boost_spools_and_dumps_on_lift) {
+    Simulation s(VehicleParams{}, scen::skidpad());
+    CHECK_NEAR(s.state().boost, 0.0, 1e-9);
+    // Cruise up in 2nd gear manually to ~5,500 rpm, verify boost spools progressively (not 1-tick).
+    s.step({.toggle_auto = true});
+    s.step({.shift = 1});
+    CarState c = s.state();
+    c.vel = {20.0, 0.0};
+    for (double& w : c.wheel_omega) w = 20.0 / s.params().wheel_radius;
+    c.engine_rpm = 5200.0;
+    c.boost = 0.0;
+    c.shift_timer = 0.0;
+    s.set_state(c);
+
+    s.step({.throttle = 1.0});
+    const double b_1tick = s.state().boost;
+    scen::run(s, {.throttle = 1.0}, 0.40);
+    const double b_spooled = s.state().boost;
+    CHECK(b_1tick < 0.15);      // real spool lag: not instantaneous
+    CHECK(b_spooled > 0.80);    // full twin-turbo boost built cleanly
+
+    // Lift off throttle: blow-off valve drops boost rapidly.
+    scen::run(s, {.throttle = 0.0}, 0.25);
+    CHECK(s.state().boost < 0.20);
+}
+
+TEST_CASE(drift, clutch_kick_revs_flywheel_and_breaks_rear_traction_on_release) {
+    Simulation s(VehicleParams{}, scen::skidpad());
+    s.step({.toggle_auto = true});
+    s.step({.shift = 1});  // 2nd gear
+    CarState c = s.state();
+    c.vel = {13.0, 0.0};
+    for (double& w : c.wheel_omega) w = 13.0 / s.params().wheel_radius;
+    c.engine_rpm = 3400.0;
+    c.shift_timer = 0.0;
+    s.set_state(c);
+
+    // Depress clutch + WOT + turn in: low-inertia 13B-REW revs freely above 6,000 rpm.
+    scen::run(s, {.throttle = 1.0, .steer = 0.7, .clutch = 1.0}, 0.22);
+    const double rpm_kicked = s.state().engine_rpm;
+    const double omega_before = 0.5 * (s.state().wheel_omega[RL] + s.state().wheel_omega[RR]);
+    CHECK(rpm_kicked > 5800.0);
+
+    // Dump clutch: flywheel angular momentum spikes rear wheelspin and initiates drift rotation.
+    scen::run(s, {.throttle = 1.0, .steer = 0.7, .clutch = 0.0}, 0.45);
+    const double omega_after = 0.5 * (s.state().wheel_omega[RL] + s.state().wheel_omega[RR]);
+    CHECK(omega_after > omega_before + 10.0);
+    CHECK(deg(body_slip_angle(s.state())) < -12.0);
 }

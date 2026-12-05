@@ -21,6 +21,7 @@ struct Rgba {
 struct HudState {
     double speed_kmh{0};
     double rpm{0};
+    double boost{0};  ///< 0..1 sequential twin-turbo boost
     double redline{8000};
     double rpm_max{9000};
     int gear{1};
@@ -40,6 +41,7 @@ struct HudState {
     double impact_flash{0};  ///< 0..1
     const char* camera_name{"CHASE"};
     const char* paint_name{"VINTAGE RED"};
+    const char* diff_name{"2-WAY LSD"};
 };
 
 class HudBatch {
