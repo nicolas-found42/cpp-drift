@@ -82,11 +82,22 @@ TEST_CASE(geometry, all_procedural_meshes_are_valid_and_non_degenerate) {
     check_mesh_validity(gfx::build_headlight_pod(false), "headlight_pod_left");
     check_mesh_validity(gfx::build_headlight_pod(true), "headlight_pod_right");
 
-    const Bounds wf = check_mesh_validity(gfx::build_wheel(r, 0.235f, true), "wheel_front");
-    const Bounds wr = check_mesh_validity(gfx::build_wheel(r, 0.255f, true), "wheel_rear");
+    const std::vector<gfx::Vertex> wf_mesh = gfx::build_wheel(r, 0.235f, true);
+    const std::vector<gfx::Vertex> wr_mesh = gfx::build_wheel(r, 0.255f, true);
+    const Bounds wf = check_mesh_validity(wf_mesh, "wheel_front");
+    const Bounds wr = check_mesh_validity(wr_mesh, "wheel_rear");
     CHECK_NEAR(wf.max_x, r, 0.005f);
     CHECK_NEAR(wr.max_x, r, 0.005f);
     CHECK(wr.max_z - wr.min_z > wf.max_z - wf.min_z + 0.015f);  // staggered 255 vs 235 mm
+    int rotor_verts = 0;
+    int chrome_verts = 0;
+    for (const gfx::Vertex& v : wf_mesh) {
+        const int m = static_cast<int>(v.mat + 0.5f);
+        if (m == static_cast<int>(gfx::mat::BrakeRotor)) ++rotor_verts;
+        if (m == static_cast<int>(gfx::mat::Chrome)) ++chrome_verts;
+    }
+    CHECK(rotor_verts > 0);
+    CHECK(chrome_verts > 0);
 
     for (const bool outer_pos : {false, true}) {
         for (const bool front : {false, true}) {
