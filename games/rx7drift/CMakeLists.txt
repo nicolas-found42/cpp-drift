@@ -90,14 +90,22 @@ if(DRIFT_BUILD_TESTS)
         tests/test_collision.cpp
         tests/test_timestep.cpp
         tests/test_meshgen.cpp
-        game/meshgen.cpp)
+        tests/test_hud.cpp
+        game/meshgen.cpp
+        game/hud.cpp)
     target_include_directories(drift_tests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/tests
         ${CMAKE_CURRENT_SOURCE_DIR}/game)
     target_link_libraries(drift_tests PRIVATE drift_physics)
     drift_strict(drift_tests)
 
-    foreach(suite IN ITEMS weight_transfer tire_slip drift collision timestep determinism geometry)
+    # Tuning bench (not a test): prints handling figures for every engine map and diff preset.
+    add_executable(drift_bench tools/drift_bench.cpp)
+    target_include_directories(drift_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_link_libraries(drift_bench PRIVATE drift_physics)
+    drift_strict(drift_bench)
+
+    foreach(suite IN ITEMS weight_transfer tire_slip drift collision timestep determinism geometry hud)
         add_test(NAME ${suite} COMMAND drift_tests ${suite})
         set_tests_properties(${suite} PROPERTIES
             TIMEOUT 120

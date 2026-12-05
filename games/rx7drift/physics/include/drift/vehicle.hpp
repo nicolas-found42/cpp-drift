@@ -12,6 +12,9 @@ namespace drift {
 enum Wheel : std::size_t { FL = 0, FR = 1, RL = 2, RR = 3 };
 inline constexpr std::size_t kWheelCount = 4;
 
+/// Full-boost engine calibration: the default light street tune or the factory Series 8 map.
+enum class EngineMap : std::uint8_t { StreetTune = 0, Stock };
+
 struct EngineParams {
     double idle_rpm{950.0};
     double launch_rpm{4600.0};        ///< clutch-slip rpm at full throttle from standstill
@@ -19,12 +22,15 @@ struct EngineParams {
     double limiter_rpm{8400.0};
     double limiter_cut_time{0.025};   ///< s of soft-cut limiter pulse (~16-24 Hz cadence)
     double limiter_cut_scale{0.25};   ///< residual torque fraction during rotary cut (1-rotor cut)
+    double limiter_full_cut_rpm{100.0};  ///< overshoot past limiter_rpm where all fuel is cut
     double upshift_rpm{7700.0};
     double downshift_rpm{3300.0};
     double shift_time{0.16};          ///< s of torque cut per shift
     double engine_inertia{0.095};     ///< kg m^2, lightweight 13B-REW rotating assembly + flywheel
     double clutch_torque_nm{520.0};   ///< Nm, friction clutch torque capacity (~1.5x peak)
     double engine_brake_nm{28.0};     ///< Nm, authentic 1.3L Wankel low closed-throttle pumping drag
+    double free_rev_drag_nm{23.5};    ///< Nm, closed-throttle friction + pumping at 0 rpm, clutch in
+    double free_rev_drag_per_rpm{0.00296};  ///< Nm/rpm slope (docs/rotary-free-rev-research.md §4.4)
     double drivetrain_efficiency{0.86};
     double boost_spool_low{0.16};     ///< s, primary turbo spool time constant at low rpm
     double boost_spool_high{0.075};   ///< s, twin-turbo re-spool time constant above 5,000 rpm
@@ -37,9 +43,14 @@ struct EngineParams {
     std::array<double, 10> curve_rpm{0, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000};
     std::array<double, 10> curve_nm{115, 155, 225, 290, 330, 348, 342, 326, 285, 235};
     std::array<double, 10> curve_na_nm{95, 115, 138, 155, 168, 175, 172, 162, 142, 115};
+    EngineMap map{EngineMap::StreetTune};  ///< which calibration curve_nm holds
 };
 
 enum class DiffType : std::uint8_t { TwoWayLsd = 0, OnePointFiveWayLsd, Torsen, Spool, Open };
+
+/// WOT torque on EngineParams::curve_rpm (the off-boost curve is the same for both maps).
+std::array<double, 10> engine_map_curve(EngineMap map) noexcept;
+const char* engine_map_name(EngineMap map) noexcept;
 
 struct DiffParams {
     DiffType type{DiffType::TwoWayLsd};

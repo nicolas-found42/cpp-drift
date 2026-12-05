@@ -214,6 +214,97 @@ private:
 };
 
 // --------------------------------------------------------------------------------------------
+// Exhaust flames: short pops at the twin tips on a high-rpm lift, on overrun and at each limiter
+// cut, the visual half of the audio overrun crackle. Kept in car space so they stay on the tips.
+// --------------------------------------------------------------------------------------------
+class ExhaustFlames {
+public:
+    void update(float dt, const drift::CarState& c) {
+        const float rpm = static_cast<float>(c.engine_rpm);
+        const float thr = static_cast<float>(c.throttle);
+        if (thr > 0.6f && rpm > 4500.0f) armed_ = true;
+        if (thr < 0.08f) {
+            if (armed_) {
+                burst_ = 0.35f;
+                pop(1.0f);
+            }
+            armed_ = false;
+        }
+        const bool cut = c.limiter_cut_timer > 0.0;
+        if (cut && !was_cut_) pop(0.8f);
+        was_cut_ = cut;
+
+        float rate = 0.0f;
+        if (thr < 0.08f && rpm > 3200.0f) {
+            rate = burst_ > 0.0f ? 16.0f : 2.0f * std::clamp((rpm - 3200.0f) / 3000.0f, 0.0f, 1.0f);
+        }
+        burst_ = std::max(0.0f, burst_ - dt);
+        pop_acc_ += dt * rate;
+        while (pop_acc_ >= 1.0f) {
+            pop_acc_ -= 1.0f;
+            pop(rng_.range(0.45f, 0.9f));
+        }
+        for (Flame& f : flames_) f.age += dt;
+        flames_.erase(std::remove_if(flames_.begin(), flames_.end(),
+                                     [](const Flame& f) { return f.age >= f.life; }),
+                      flames_.end());
+    }
+
+    void build(const M4& body, V3 right, V3 up) {
+        verts_.clear();
+        for (const Flame& f : flames_) {
+            const float t = f.age / f.life;
+            for (const float s : {0.15f, 0.5f, 0.85f}) {
+                const V3 p = body.transform_point({-2.165f - s * f.len, 0.222f, f.z});
+                const float size = (0.035f + 0.075f * s) * (1.0f - 0.4f * t);
+                const float heat = f.heat * (1.0f - t) * (1.0f - 0.5f * s);
+                const V3 r = right * size;
+                const V3 u = up * size;
+                const V3 c0 = p - r - u, c1 = p + r - u, c2 = p + r + u, c3 = p - r + u;
+                const float m = gfx::mat::Flame;
+                const gfx::Vertex q[6] = {
+                    {c0.x, c0.y, c0.z, 0, 1, 0, -1, -1, heat, m},
+                    {c1.x, c1.y, c1.z, 0, 1, 0, 1, -1, heat, m},
+                    {c2.x, c2.y, c2.z, 0, 1, 0, 1, 1, heat, m},
+                    {c0.x, c0.y, c0.z, 0, 1, 0, -1, -1, heat, m},
+                    {c2.x, c2.y, c2.z, 0, 1, 0, 1, 1, heat, m},
+                    {c3.x, c3.y, c3.z, 0, 1, 0, -1, 1, heat, m},
+                };
+                verts_.insert(verts_.end(), q, q + 6);
+            }
+        }
+    }
+    void clear() {
+        flames_.clear();
+        armed_ = false;
+        burst_ = 0.0f;
+        pop_acc_ = 0.0f;
+    }
+    bool active() const { return !flames_.empty(); }
+    const std::vector<gfx::Vertex>& vertices() const { return verts_; }
+
+private:
+    struct Flame {
+        float z{0}, age{0}, life{0.07f}, len{0.3f}, heat{1};
+    };
+    void pop(float heat) {
+        for (const float tz : {0.44f, 0.54f}) {  // twin tips, meshgen.cpp rear exhaust
+            if (flames_.size() >= kMax) flames_.erase(flames_.begin());
+            flames_.push_back({tz, 0.0f, rng_.range(0.05f, 0.09f), rng_.range(0.18f, 0.38f) * heat,
+                               heat});
+        }
+    }
+    static constexpr std::size_t kMax = 48;
+    std::vector<Flame> flames_;
+    std::vector<gfx::Vertex> verts_;
+    bool armed_{false};
+    bool was_cut_{false};
+    float burst_{0.0f};
+    float pop_acc_{0.0f};
+    FxRng rng_{};
+};
+
+// --------------------------------------------------------------------------------------------
 // Camera rig: chase (follows travel direction so drift angle reads), bonnet, and TV cameras.
 // Constrained under the beams, inside the walls and out of pillars.
 // --------------------------------------------------------------------------------------------
@@ -387,6 +478,19 @@ constexpr std::array<PaintPreset, 5> kFactoryPaints{{
     {"BRILLIANT BLK", 0.018f, 0.020f, 0.024f, 0.12f},
 }};
 
+M4 car_ground_matrix(const drift::CarState& car) {
+    return gfx::translate(gfx::from_plan(car.pos.x, car.pos.y, 0.0f)) *
+           gfx::rotate_y(static_cast<float>(car.yaw));
+}
+
+// Ground frame plus the cosmetic pitch and roll the body shell is drawn with.
+M4 car_body_matrix(const drift::CarState& car) {
+    const float pitch = std::clamp(static_cast<float>(car.accel_long) * 0.0045f, -0.05f, 0.05f);
+    const float roll = std::clamp(static_cast<float>(car.accel_lat) * 0.0065f, -0.07f, 0.07f);
+    return car_ground_matrix(car) * gfx::translate({0, 0.45f, 0}) * gfx::rotate_x(roll) *
+           gfx::rotate_z(pitch) * gfx::translate({0, -0.45f, 0});
+}
+
 gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift::VehicleParams& vp,
                                        const drift::CarState& car, V3 eye, V3 look, float fov,
                                        std::uint32_t dw, std::uint32_t dh, float time_s,
@@ -458,11 +562,8 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
     rf.frame.paint_color[2] = pp.b;
     rf.frame.paint_color[3] = pp.metallic;
 
-    rf.car_ground = gfx::translate(car_pos) * gfx::rotate_y(yaw);
-    const float pitch = std::clamp(static_cast<float>(car.accel_long) * 0.0045f, -0.05f, 0.05f);
-    const float roll = std::clamp(static_cast<float>(car.accel_lat) * 0.0065f, -0.07f, 0.07f);
-    rf.car_body = rf.car_ground * gfx::translate({0, 0.45f, 0}) * gfx::rotate_x(roll) *
-                  gfx::rotate_z(pitch) * gfx::translate({0, -0.45f, 0});
+    rf.car_ground = car_ground_matrix(car);
+    rf.car_body = car_body_matrix(car);
     // Articulated pop-up headlight pods hinged on the sloping front fenders.
     const float pod_angle = std::clamp(headlight_open, 0.0f, 1.0f) * 0.62f;
     rf.headlight_pods[0] =
@@ -485,6 +586,16 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
     rf.smoke = smoke;
     rf.hud = hud;
     return rf;
+}
+
+void fill_telemetry(gfx::HudState& hs, const drift::CarState& car) {
+    for (std::size_t i = 0; i < drift::kWheelCount; ++i) {
+        hs.wheels[i] = {car.load[i], car.utilization[i], car.combined_slip[i], car.slip_angle[i]};
+    }
+    hs.diff_lock_nm = car.diff_lock_nm;
+    hs.steer_angle = car.steer_angle;
+    hs.yaw_rate = car.yaw_rate;
+    hs.forward_speed = car.vel.x * std::cos(car.yaw) + car.vel.y * std::sin(car.yaw);
 }
 
 int run_headless_capture(const std::string& out_dir) {
@@ -541,6 +652,7 @@ int run_headless_capture(const std::string& out_dir) {
     hs.camera_name = "CHASE";
     hs.paint_name = kFactoryPaints[0].name;
     hs.diff_name = drift::diff_name(sim.params().diff.type);
+    hs.engine_map_name = drift::engine_map_name(sim.params().engine.map);
     gfx::build_hud(hud, hs, 1280, 720);
 
     bool ok = true;
@@ -644,6 +756,44 @@ int run_headless_capture(const std::string& out_dir) {
     ok = ok && capture("09_drift_chase.ppm", 1280, 720, dc, deye, dlook, 1.14f, 1.0f, 0, 3.0f,
                        &dskids.vertices(), &dsmoke.vertices(), nullptr);
 
+    gfx::HudBatch hud_tele;
+    gfx::HudState hdt = hs;
+    hdt.speed_kmh = drift::length(dc.vel) * 3.6;
+    hdt.rpm = dc.engine_rpm;
+    hdt.boost = dc.boost;
+    hdt.gear = dc.gear;
+    hdt.drift_angle = sim.score().angle_deg;
+    hdt.drifting = sim.score().drifting;
+    hdt.combo = sim.score().combo;
+    hdt.show_telemetry = true;
+    fill_telemetry(hdt, dc);
+    gfx::build_hud(hud_tele, hdt, 1280, 720);
+    ok = ok && capture("15_drift_telemetry.ppm", 1280, 720, dc, deye, dlook, 1.14f, 1.0f, 0, 3.0f,
+                       &dskids.vertices(), &dsmoke.vertices(), &hud_tele);
+
+    // Full throttle from the spawn, then a lift at high revs: overrun flames at the twin tips.
+    sim.reset();
+    ExhaustFlames dflames;
+    const float step_dt = 1.0f / static_cast<float>(drift::Simulation::kHz);
+    for (int step = 0; step < 240 * 2; ++step) {
+        sim.step({.throttle = 1.0});
+        dflames.update(step_dt, sim.state());
+    }
+    for (int step = 0, lit = 0; step < 240 && lit < 3; ++step) {
+        sim.step({});
+        dflames.update(step_dt, sim.state());
+        if (dflames.active()) ++lit;
+    }
+    const drift::CarState fc = sim.state();
+    const M4 fground = car_ground_matrix(fc);
+    const V3 feye = fground.transform_point({-4.2f, 0.95f, 2.4f});
+    const V3 flook = fground.transform_point({-1.9f, 0.40f, 0.35f});
+    const M4 fview = gfx::look_at(feye, flook, {0, 1, 0});
+    dflames.build(car_body_matrix(fc), {fview.at(0, 0), fview.at(0, 1), fview.at(0, 2)},
+                  {fview.at(1, 0), fview.at(1, 1), fview.at(1, 2)});
+    ok = ok && capture("16_overrun_flames.ppm", 1280, 720, fc, feye, flook, 0.85f, 1.0f, 0, 3.0f,
+                       nullptr, &dflames.vertices(), nullptr);
+
     {
         NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
         renderer.shutdown();
@@ -732,6 +882,8 @@ int main(int argc, char** argv) {
     CameraRig camera;
     SkidMarks skids;
     Smoke smoke;
+    ExhaustFlames flames;
+    std::vector<gfx::Vertex> fx_verts;
     gfx::HudBatch hud;
     gfx::HudState hud_state{};
     bool running = true;
@@ -780,7 +932,13 @@ int main(int argc, char** argv) {
                 case SDL_CONTROLLERBUTTONDOWN:
                     switch (e.cbutton.button) {
                         case SDL_CONTROLLER_BUTTON_Y: camera.cycle(); break;
-                        case SDL_CONTROLLER_BUTTON_B: sim.reset(); skids.reset_tracking(); smoke.clear(); camera.snap(); break;
+                        case SDL_CONTROLLER_BUTTON_B:
+                            sim.reset();
+                            skids.reset_tracking();
+                            smoke.clear();
+                            flames.clear();
+                            camera.snap();
+                            break;
                         case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: pending_shift = -1; break;
                         case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: pending_shift = 1; break;
                         case SDL_CONTROLLER_BUTTON_BACK: audio.toggle_mute(); break;
@@ -796,6 +954,7 @@ int main(int argc, char** argv) {
                             sim.reset();
                             skids.reset_tracking();
                             smoke.clear();
+                            flames.clear();
                             camera.snap();
                             break;
                         case SDLK_m: audio.toggle_mute(); break;
@@ -805,8 +964,14 @@ int main(int argc, char** argv) {
                         case SDLK_t: pending_toggle_auto = true; break;
                         case SDLK_p: paused = !paused; break;
                         case SDLK_h: hud_state.show_help = !hud_state.show_help; break;
+                        case SDLK_g: hud_state.show_telemetry = !hud_state.show_telemetry; break;
                         case SDLK_l: headlights = !headlights; break;
                         case SDLK_k: paint_index = (paint_index + 1) % kFactoryPaints.size(); break;
+                        case SDLK_b:
+                            sim.set_engine_map(sim.params().engine.map == drift::EngineMap::Stock
+                                                   ? drift::EngineMap::StreetTune
+                                                   : drift::EngineMap::Stock);
+                            break;
                         case SDLK_v:
                             diff_index = (diff_index + 1) % kDiffCycle.size();
                             sim.set_diff(drift::make_diff_preset(kDiffCycle[diff_index]));
@@ -848,6 +1013,10 @@ int main(int argc, char** argv) {
                 max_impact = std::max(max_impact, sim.last_impact_impulse());
             }
             elapsed += static_cast<double>(frame_dt);
+        } else {
+            // A shift pressed on the pause screen must not fire the moment play resumes.
+            pending_shift = 0;
+            pending_toggle_auto = false;
         }
         const drift::CarState car = sim.interpolated(paused ? 1.0 : clock.alpha());
         const drift::VehicleParams& vp = sim.params();
@@ -860,6 +1029,7 @@ int main(int argc, char** argv) {
         const WheelSlide slide = analyse_slide(car, vp);
         if (!paused) skids.update(slide);
         smoke.update(fx_dt, slide, car, static_cast<float>(sim.garage().ceiling_height));
+        flames.update(fx_dt, car);
         if (max_impact > 0.5 * vp.mass) {
             const float strength = static_cast<float>(std::min(1.0, max_impact / (vp.mass * 10.0)));
             audio.trigger_impact(strength);
@@ -890,6 +1060,9 @@ int main(int argc, char** argv) {
             const V3 cam_right{viewm.at(0, 0), viewm.at(0, 1), viewm.at(0, 2)};
             const V3 cam_up{viewm.at(1, 0), viewm.at(1, 1), viewm.at(1, 2)};
             smoke.build(eye, cam_right, cam_up);
+            flames.build(car_body_matrix(car), cam_right, cam_up);
+            fx_verts = smoke.vertices();
+            fx_verts.insert(fx_verts.end(), flames.vertices().begin(), flames.vertices().end());
 
             // HUD.
             const drift::DriftScore& sc = sim.score();
@@ -911,16 +1084,19 @@ int main(int argc, char** argv) {
             hud_state.paused = paused;
             hud_state.controller = pad.pad != nullptr;
             hud_state.impact_flash = impact_flash;
+            hud_state.time_s = elapsed;
+            fill_telemetry(hud_state, car);
             hud_state.camera_name = camera.name();
             hud_state.paint_name = kFactoryPaints[paint_index].name;
             hud_state.diff_name = drift::diff_name(vp.diff.type);
+            hud_state.engine_map_name = drift::engine_map_name(vp.engine.map);
             gfx::build_hud(hud, hud_state, static_cast<std::uint32_t>(dw), static_cast<std::uint32_t>(dh));
 
             const float time_s = static_cast<float>(std::fmod(elapsed, 3600.0));
             const gfx::RenderFrame rf = populate_render_frame(
                 sim.garage(), vp, car, eye, camera.look(), camera.fov(),
                 static_cast<std::uint32_t>(dw), static_cast<std::uint32_t>(dh), time_s,
-                headlight_open, paint_index, &skids.vertices(), &smoke.vertices(), &hud);
+                headlight_open, paint_index, &skids.vertices(), &fx_verts, &hud);
             renderer.render(rf);
         } else {
             SDL_Delay(16);  // minimised: no drawable to present
