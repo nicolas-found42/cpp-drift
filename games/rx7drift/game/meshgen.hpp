@@ -71,9 +71,15 @@ public:
 
 std::vector<Vertex> build_garage(const drift::Garage& g);
 std::vector<Vertex> build_car_body(const drift::VehicleParams& p);
+/// Translucent Fresnel-tinted windshield, side windows, and sweeping fastback rear hatch.
+std::vector<Vertex> build_car_glass(const drift::VehicleParams& p);
+/// Retractable pop-up headlight pod in hinge-local space (hinge at origin, rotates around +Z).
+std::vector<Vertex> build_headlight_pod(bool right_side);
 /// Wheel centred at the origin, axle along Z; the rim face points to +Z if outer_positive_z.
 std::vector<Vertex> build_wheel(float radius, float width, bool outer_positive_z);
-/// Soft rounded-rectangle contact shadow (uv packed into vertex colour).
+/// Non-spinning Spirit R brake caliper in hub-local space (steers with wheel, does not spin).
+std::vector<Vertex> build_brake_caliper(bool outer_positive_z, bool front);
+/// Soft multi-lobe underbody + 4-tire contact shadow (uv packed into vertex colour).
 std::vector<Vertex> build_shadow_quad(float half_len, float half_wid);
 
 }  // namespace gfx

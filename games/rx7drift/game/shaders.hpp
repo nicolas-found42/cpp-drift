@@ -468,12 +468,12 @@ fragment float4 scene_fs(VOut in [[stage_in]],
         cc_roughness = 0.07;
         env_scale = 1.25;
     } else if (m == 5) {  // Fresnel-tinted automotive glass
-        base = float3(0.012, 0.018, 0.024);
-        roughness = 0.055;
+        base = float3(0.010, 0.016, 0.022);
+        roughness = 0.05;
         clearcoat = 0.0;
-        env_scale = 1.35;
-        const float f_glass = f_schlick_scalar(ndv, 0.05);
-        out_alpha = clamp(mix(0.42, 0.92, f_glass) * in.alpha_scale, 0.35, 0.96);
+        env_scale = 1.45;
+        const float f_glass = f_schlick_scalar(ndv, 0.06);
+        out_alpha = clamp(mix(0.64, 0.95, f_glass) * in.alpha_scale, 0.58, 0.96);
     } else if (m == 6) {  // vulcanized rubber (tires, pillar corner guards)
         roughness = 0.84;
         env_scale = 0.18;

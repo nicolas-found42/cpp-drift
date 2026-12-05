@@ -52,6 +52,8 @@ struct RenderFrame {
     M4 car_body{};                        ///< body transform (includes pitch/roll)
     M4 car_ground{};                      ///< ground-plane transform (shadow)
     std::array<M4, 4> wheels{};           ///< per-wheel transforms (steer + spin)
+    std::array<M4, 4> calipers{};         ///< non-spinning brake caliper transforms (steer only)
+    std::array<M4, 2> headlight_pods{};   ///< articulated left/right pop-up headlight pods
     const std::vector<Vertex>* skids{nullptr};
     const std::vector<Vertex>* smoke{nullptr};
     const HudBatch* hud{nullptr};
@@ -119,11 +121,15 @@ private:
 
     MTL::Buffer* garage_buf_{nullptr};
     MTL::Buffer* body_buf_{nullptr};
-    MTL::Buffer* wheel_left_buf_{nullptr};
-    MTL::Buffer* wheel_right_buf_{nullptr};
+    MTL::Buffer* glass_buf_{nullptr};
+    std::array<MTL::Buffer*, 2> pod_buf_{};
+    std::array<MTL::Buffer*, 4> wheel_buf_{};
+    std::array<MTL::Buffer*, 4> caliper_buf_{};
     MTL::Buffer* shadow_buf_{nullptr};
-    NS::UInteger garage_count_{0}, body_count_{0}, wheel_left_count_{0}, wheel_right_count_{0},
-        shadow_count_{0};
+    NS::UInteger garage_count_{0}, body_count_{0}, glass_count_{0}, shadow_count_{0};
+    std::array<NS::UInteger, 2> pod_count_{};
+    std::array<NS::UInteger, 4> wheel_count_{};
+    std::array<NS::UInteger, 4> caliper_count_{};
 
     std::array<MTL::Buffer*, kFramesInFlight> dynamic_{};
     std::array<std::size_t, kFramesInFlight> dynamic_capacity_{};

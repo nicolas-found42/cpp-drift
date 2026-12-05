@@ -106,9 +106,19 @@ bool Renderer::init_device_and_resources(const drift::Garage& garage,
     // ---- procedural geometry ---------------------------------------------------------------
     garage_buf_ = upload_static(build_garage(garage), garage_count_);
     body_buf_ = upload_static(build_car_body(car), body_count_);
+    glass_buf_ = upload_static(build_car_glass(car), glass_count_);
+    pod_buf_[0] = upload_static(build_headlight_pod(false), pod_count_[0]);
+    pod_buf_[1] = upload_static(build_headlight_pod(true), pod_count_[1]);
     const float r = static_cast<float>(car.wheel_radius);
-    wheel_left_buf_ = upload_static(build_wheel(r, 0.235f, false), wheel_left_count_);
-    wheel_right_buf_ = upload_static(build_wheel(r, 0.235f, true), wheel_right_count_);
+    // Cosmetic staggered 17" Type RS / Spirit R widths: 235 mm front, 255 mm rear.
+    wheel_buf_[0] = upload_static(build_wheel(r, 0.235f, false), wheel_count_[0]);
+    wheel_buf_[1] = upload_static(build_wheel(r, 0.235f, true), wheel_count_[1]);
+    wheel_buf_[2] = upload_static(build_wheel(r, 0.255f, false), wheel_count_[2]);
+    wheel_buf_[3] = upload_static(build_wheel(r, 0.255f, true), wheel_count_[3]);
+    caliper_buf_[0] = upload_static(build_brake_caliper(false, true), caliper_count_[0]);
+    caliper_buf_[1] = upload_static(build_brake_caliper(true, true), caliper_count_[1]);
+    caliper_buf_[2] = upload_static(build_brake_caliper(false, false), caliper_count_[2]);
+    caliper_buf_[3] = upload_static(build_brake_caliper(true, false), caliper_count_[3]);
     shadow_buf_ = upload_static(build_shadow_quad(2.50f, 1.30f), shadow_count_);
     return garage_buf_ != nullptr && body_buf_ != nullptr;
 }
@@ -123,8 +133,10 @@ void Renderer::shutdown() {
     for (MTL::Buffer*& b : dynamic_) release(b);
     release(garage_buf_);
     release(body_buf_);
-    release(wheel_left_buf_);
-    release(wheel_right_buf_);
+    release(glass_buf_);
+    for (MTL::Buffer*& b : pod_buf_) release(b);
+    for (MTL::Buffer*& b : wheel_buf_) release(b);
+    for (MTL::Buffer*& b : caliper_buf_) release(b);
     release(shadow_buf_);
     release(msaa_color_);
     release(depth_);
@@ -300,19 +312,22 @@ void Renderer::encode_frame(MTL::CommandBuffer* cmd, MTL::Texture* resolve_targe
     enc->setDepthStencilState(depth_write_);
     draw_mesh(enc, garage_buf_, 0, garage_count_, M4{});
     draw_mesh(enc, body_buf_, 0, body_count_, f.car_body);
+    for (std::size_t p = 0; p < 2; ++p) {
+        draw_mesh(enc, pod_buf_[p], 0, pod_count_[p], f.headlight_pods[p]);
+    }
     for (std::size_t w = 0; w < 4; ++w) {
-        const bool left = (w % 2) == 0;  // FL, RL sit on the car's left (render -Z)
-        draw_mesh(enc, left ? wheel_left_buf_ : wheel_right_buf_, 0,
-                  left ? wheel_left_count_ : wheel_right_count_, f.wheels[w]);
+        draw_mesh(enc, wheel_buf_[w], 0, wheel_count_[w], f.wheels[w]);
+        draw_mesh(enc, caliper_buf_[w], 0, caliper_count_[w], f.calipers[w]);
     }
 
-    // ---- translucent decals: depth-tested, not written ---------------------------------------
+    // ---- translucent decals & tinted glass: depth-tested, not written ------------------------
     enc->setRenderPipelineState(scene_blend_);
     enc->setDepthStencilState(depth_test_only_);
     if (skid_bytes) {
         draw_mesh(enc, dynamic_[s], 0, static_cast<NS::UInteger>(f.skids->size()), M4{});
     }
     draw_mesh(enc, shadow_buf_, 0, shadow_count_, f.car_ground);
+    draw_mesh(enc, glass_buf_, 0, glass_count_, f.car_body);
     if (smoke_bytes) {
         draw_mesh(enc, dynamic_[s], static_cast<NS::UInteger>(off_smoke),
                   static_cast<NS::UInteger>(f.smoke->size()), M4{});

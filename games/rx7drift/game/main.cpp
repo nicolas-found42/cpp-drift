@@ -360,7 +360,7 @@ void copy_matrix(float dst[16], const M4& m) { std::memcpy(dst, m.m, sizeof(floa
 gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift::VehicleParams& vp,
                                        const drift::CarState& car, V3 eye, V3 look, float fov,
                                        std::uint32_t dw, std::uint32_t dh, float time_s,
-                                       bool headlights, const std::vector<gfx::Vertex>* skids,
+                                       float headlight_open, const std::vector<gfx::Vertex>* skids,
                                        const std::vector<gfx::Vertex>* smoke,
                                        const gfx::HudBatch* hud) {
     gfx::RenderFrame rf{};
@@ -384,7 +384,7 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
     rf.frame.head_pos[0] = nose.x;
     rf.frame.head_pos[1] = nose.y;
     rf.frame.head_pos[2] = nose.z;
-    rf.frame.head_pos[3] = headlights ? 1.0f : 0.0f;
+    rf.frame.head_pos[3] = std::clamp(headlight_open, 0.0f, 1.0f);
     const V3 hd = gfx::normalize(fwd + V3{0, -0.13f, 0});
     rf.frame.head_dir[0] = hd.x;
     rf.frame.head_dir[1] = hd.y;
@@ -432,13 +432,20 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
     const float roll = std::clamp(static_cast<float>(car.accel_lat) * 0.0065f, -0.07f, 0.07f);
     rf.car_body = rf.car_ground * gfx::translate({0, 0.45f, 0}) * gfx::rotate_x(roll) *
                   gfx::rotate_z(pitch) * gfx::translate({0, -0.45f, 0});
+    // Articulated pop-up headlight pods hinged on the sloping front fenders.
+    const float pod_angle = std::clamp(headlight_open, 0.0f, 1.0f) * 0.62f;
+    rf.headlight_pods[0] =
+        rf.car_body * gfx::translate({1.44f, 0.758f, -0.56f}) * gfx::rotate_z(pod_angle);
+    rf.headlight_pods[1] =
+        rf.car_body * gfx::translate({1.44f, 0.758f, 0.56f}) * gfx::rotate_z(pod_angle);
     for (std::size_t w = 0; w < 4; ++w) {
         const drift::Vec2 o = vp.wheel_offset(w);
         const V3 wp{static_cast<float>(o.x), static_cast<float>(vp.wheel_radius),
                     static_cast<float>(-o.y)};
         const float steer = w < 2 ? static_cast<float>(car.steer_angle) : 0.0f;
-        rf.wheels[w] = rf.car_ground * gfx::translate(wp) * gfx::rotate_y(steer) *
-                       gfx::rotate_z(-static_cast<float>(car.wheel_angle[w]));
+        const M4 hub = rf.car_ground * gfx::translate(wp) * gfx::rotate_y(steer);
+        rf.calipers[w] = hub;
+        rf.wheels[w] = hub * gfx::rotate_z(-static_cast<float>(car.wheel_angle[w]));
     }
     rf.skids = skids;
     rf.smoke = smoke;
@@ -469,12 +476,12 @@ int run_headless_capture(const std::string& out_dir) {
     }
 
     auto capture = [&](const std::string& name, std::uint32_t w, std::uint32_t h,
-                       const drift::CarState& car, V3 eye, V3 look, float fov, bool headlights,
+                       const drift::CarState& car, V3 eye, V3 look, float fov, float headlight_open,
                        float time_s, const std::vector<gfx::Vertex>* skids,
                        const std::vector<gfx::Vertex>* smoke, const gfx::HudBatch* hud) -> bool {
         NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
         const gfx::RenderFrame rf = populate_render_frame(sim.garage(), sim.params(), car, eye,
-                                                          look, fov, w, h, time_s, headlights,
+                                                          look, fov, w, h, time_s, headlight_open,
                                                           skids, smoke, hud);
         const bool ok = renderer.render_to_ppm(rf, w, h, out_dir + "/" + name, err);
         pool->release();
@@ -496,7 +503,7 @@ int run_headless_capture(const std::string& out_dir) {
 
     bool ok = true;
     ok = ok && capture("01_chase_spawn.ppm", 1280, 720, spawn_car, sp + V3{-6.0f, 2.0f, 0.0f},
-                       sp + V3{1.2f, 0.8f, 0.0f}, 1.08f, true, 1.5f, nullptr, nullptr, &hud);
+                       sp + V3{1.2f, 0.8f, 0.0f}, 1.08f, 1.0f, 1.5f, nullptr, nullptr, &hud);
 
     drift::CarState hero = drift::make_rest_state(sim.params(), {-12.0, -9.25}, 0.0);
     hero.steer_angle = 0.35;
@@ -504,20 +511,22 @@ int run_headless_capture(const std::string& out_dir) {
     const V3 hp = gfx::from_plan(hero.pos.x, hero.pos.y, 0.0f);
 
     ok = ok && capture("02_car_rear34_brake.ppm", 1280, 720, hero, hp + V3{-4.4f, 1.45f, 2.5f},
-                       hp + V3{0.0f, 0.62f, 0.0f}, 0.85f, true, 1.5f, nullptr, nullptr, nullptr);
+                       hp + V3{0.0f, 0.62f, 0.0f}, 0.85f, 1.0f, 1.5f, nullptr, nullptr, nullptr);
     hero.brake = 0.0;
     ok = ok && capture("03_car_front34_lights.ppm", 1280, 720, hero, hp + V3{4.4f, 1.35f, 2.4f},
-                       hp + V3{0.2f, 0.58f, 0.0f}, 0.85f, true, 1.5f, nullptr, nullptr, nullptr);
+                       hp + V3{0.2f, 0.58f, 0.0f}, 0.85f, 1.0f, 1.5f, nullptr, nullptr, nullptr);
+    ok = ok && capture("03b_car_front34_closed.ppm", 1280, 720, hero, hp + V3{4.4f, 1.35f, 2.4f},
+                       hp + V3{0.2f, 0.58f, 0.0f}, 0.85f, 0.0f, 1.5f, nullptr, nullptr, nullptr);
     ok = ok && capture("04_car_side.ppm", 1280, 720, hero, hp + V3{0.0f, 0.95f, 4.7f},
-                       hp + V3{0.0f, 0.62f, 0.0f}, 0.72f, true, 1.5f, nullptr, nullptr, nullptr);
+                       hp + V3{0.0f, 0.62f, 0.0f}, 0.72f, 1.0f, 1.5f, nullptr, nullptr, nullptr);
     ok = ok && capture("05_garage_wide_west.ppm", 1280, 720, hero, {-14.0f, 1.85f, 13.5f},
-                       {-42.0f, 1.25f, 2.0f}, 1.12f, true, 1.5f, nullptr, nullptr, nullptr);
+                       {-42.0f, 1.25f, 2.0f}, 1.12f, 1.0f, 1.5f, nullptr, nullptr, nullptr);
     ok = ok && capture("06_garage_wide_east.ppm", 1280, 720, hero, {-26.0f, 1.95f, 18.0f},
-                       {10.0f, 1.15f, 6.0f}, 1.12f, true, 1.5f, nullptr, nullptr, nullptr);
+                       {10.0f, 1.15f, 6.0f}, 1.12f, 1.0f, 1.5f, nullptr, nullptr, nullptr);
     ok = ok && capture("07_wheel_arch_closeup.ppm", 1280, 720, hero, hp + V3{1.55f, 0.52f, 2.05f},
-                       hp + V3{1.05f, 0.42f, 0.65f}, 0.75f, true, 1.5f, nullptr, nullptr, nullptr);
+                       hp + V3{1.05f, 0.42f, 0.65f}, 0.75f, 1.0f, 1.5f, nullptr, nullptr, nullptr);
     ok = ok && capture("08_bonnet_cam.ppm", 1280, 720, hero, hp + V3{0.35f, 1.12f, 0.0f},
-                       hp + V3{12.0f, 0.85f, 0.0f}, 1.20f, true, 1.5f, nullptr, nullptr, nullptr);
+                       hp + V3{12.0f, 0.85f, 0.0f}, 1.20f, 1.0f, 1.5f, nullptr, nullptr, nullptr);
 
     // Scripted drift with real skids and tire smoke.
     SkidMarks dskids;
@@ -555,7 +564,7 @@ int run_headless_capture(const std::string& out_dir) {
     const M4 dview = gfx::look_at(deye, dlook, {0, 1, 0});
     dsmoke.build(deye, {dview.at(0, 0), dview.at(0, 1), dview.at(0, 2)},
                  {dview.at(1, 0), dview.at(1, 1), dview.at(1, 2)});
-    ok = ok && capture("09_drift_chase.ppm", 1280, 720, dc, deye, dlook, 1.14f, true, 3.0f,
+    ok = ok && capture("09_drift_chase.ppm", 1280, 720, dc, deye, dlook, 1.14f, 1.0f, 3.0f,
                        &dskids.vertices(), &dsmoke.vertices(), nullptr);
 
     {
@@ -564,7 +573,7 @@ int run_headless_capture(const std::string& out_dir) {
         pool->release();
     }
     if (ok) {
-        std::printf("Captured 9 headless Metal frames (%ux MSAA) to %s\n",
+        std::printf("Captured 10 headless Metal frames (%ux MSAA) to %s\n",
                     renderer.sample_count(), out_dir.c_str());
     }
     return ok ? 0 : 1;
@@ -637,6 +646,7 @@ int main(int argc, char** argv) {
     bool running = true;
     bool paused = false;
     bool headlights = true;
+    float headlight_open = 1.0f;
     int pending_shift = 0;
     bool pending_toggle_auto = false;
     float impact_flash = 0.0f;
@@ -742,6 +752,9 @@ int main(int argc, char** argv) {
 
         // ---- effects ------------------------------------------------------------------------
         const float fx_dt = paused ? 0.0f : frame_dt;
+        const float target_hl = headlights ? 1.0f : 0.0f;
+        const float max_step = 4.2f * frame_dt;
+        headlight_open += std::clamp(target_hl - headlight_open, -max_step, max_step);
         const WheelSlide slide = analyse_slide(car, vp);
         if (!paused) skids.update(slide);
         smoke.update(fx_dt, slide, car, static_cast<float>(sim.garage().ceiling_height));
@@ -798,8 +811,8 @@ int main(int argc, char** argv) {
             const float time_s = static_cast<float>(std::fmod(elapsed, 3600.0));
             const gfx::RenderFrame rf = populate_render_frame(
                 sim.garage(), vp, car, eye, camera.look(), camera.fov(),
-                static_cast<std::uint32_t>(dw), static_cast<std::uint32_t>(dh), time_s, headlights,
-                &skids.vertices(), &smoke.vertices(), &hud);
+                static_cast<std::uint32_t>(dw), static_cast<std::uint32_t>(dh), time_s,
+                headlight_open, &skids.vertices(), &smoke.vertices(), &hud);
             renderer.render(rf);
         } else {
             SDL_Delay(16);  // minimised: no drawable to present
