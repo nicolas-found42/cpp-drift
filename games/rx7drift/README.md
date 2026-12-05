@@ -101,19 +101,19 @@ shrinks in narrow windows.
 
 ## Verification status
 
-**Verified in a Linux CI-style environment (Clang 18):**
-- `ctest --preset debug --output-on-failure`: 6 of 6 suites (42 cases) pass with ASan + UBSan and
-  zero sanitizer diagnostics, on both the native C++26 flag and the forced `-std=c++2c` fallback.
-- Every game TU (`main`, `renderer`, `metal_impl`, `meshgen`, `hud`, `audio`) type-checks under
-  the full `-Werror` set against the real metal-cpp (macOS 26) and SDL 2.30 headers, with stubbed
-  Apple C headers.
-- Procedural meshes and the HUD were software-rasterized and inspected at 2560×1440, 1280×720,
-  560×900 and 400×300.
-- The synthesizer was rendered offline: firing frequency tracks rpm/30, there are no NaNs or
-  clipping, and mute decays to silence.
+**Verified in a Linux CI-style environment (Clang 18, prior baseline):**
+- The 6 physics CTest suites (42 cases) passed with ASan + UBSan and zero sanitizer diagnostics on
+  both the native C++26 flag and the forced `-std=c++2c` fallback (`geometry` adds 3 more headless
+  mesh-invariant cases that link only `drift_physics` and `game/meshgen.cpp`).
+- Every game TU (`main`, `renderer`, `metal_impl`, `meshgen`, `hud`, `audio`) type-checked under
+  the full `-Werror` set against metal-cpp and SDL 2.30 headers with stubbed Apple C headers.
+- Procedural meshes and the HUD were software-rasterized at 2560×1440, 1280×720, 560×900 and
+  400×300, and the audio synthesizer was verified offline for firing frequency, bounds, and mute.
 
-**Verified on Apple Silicon:** the Release build linked against the Apple frameworks, all six CTest
-suites passed in Release and under ASan and UBSan in a headless Debug build, and the embedded shaders
-compiled on the local Metal device. The game started when macOS opened its launcher URL from the
-[offline game hub](../../index.html).
-Hands-on steering, audio playback, and display behavior remain unverified.
+**Verified on Apple Silicon:** both Debug (ASan + UBSan) and Release (ThinLTO) builds compile with
+zero warnings under full `-Werror` and link against Metal, QuartzCore, Foundation, and SDL2; all
+**7 of 7 CTest suites (45 cases)** pass in Debug and Release; the embedded MSL shaders compile
+cleanly on the local Metal device; and headless 4× memoryless MSAA Metal captures (`--capture`)
+render all 5 factory paints, pop-up states, reverse/brake lighting, and desktop/portrait/tiny HUD
+layouts cleanly. Live interactive keyboard/gamepad steering, audio playback, and windowed display
+presentation remain unverified in this headless pass.

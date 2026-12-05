@@ -151,6 +151,46 @@ TEST_CASE(geometry, fd3s_kouki_taillights_exhaust_and_popups_match_spec) {
     CHECK(closed_min_y > 0.45f);     // closed housing stays inside nose above bumper floor
     CHECK(closed_max_y < 0.78f);     // closed lid sits flush with sloping front fender
     CHECK(open_lens_max_y > 0.78f);  // raised headlamp lens clears fender crest cleanly
+
+    // Full-lock (+/-0.64 rad) steered front 235 mm tire must clear the recessed inner wheel-well wall.
+    const std::vector<gfx::Vertex> front_wheel =
+        gfx::build_wheel(static_cast<float>(vp.wheel_radius), 0.235f, true);
+    const drift::Vec2 fr_off = vp.wheel_offset(drift::FR);
+    const float fr_x = static_cast<float>(fr_off.x);
+    const float fr_z = static_cast<float>(-fr_off.y);  // +0.73 m
+    float min_steered_z = 10.0f;
+    for (const float steer : {-static_cast<float>(vp.max_steer), 0.0f,
+                              static_cast<float>(vp.max_steer)}) {
+        const gfx::M4 hub =
+            gfx::translate({fr_x, static_cast<float>(vp.wheel_radius), fr_z}) * gfx::rotate_y(steer);
+        for (const gfx::Vertex& v : front_wheel) {
+            const gfx::V3 wp = hub.transform_point({v.px, v.py, v.pz});
+            min_steered_z = std::min(min_steered_z, wp.z);
+        }
+    }
+    // Check inner wheel-well wall vertices in the front axle longitudinal band (x in fr_x +/- 0.35).
+    float max_front_well_inner_z = 0.0f;
+    for (const gfx::Vertex& v : body) {
+        if (std::abs(v.px - fr_x) < 0.35f && v.py > 0.16f && v.py < 0.65f && v.pz > 0.20f &&
+            v.pz < 0.60f && static_cast<int>(v.mat + 0.5f) == static_cast<int>(gfx::mat::Trim)) {
+            max_front_well_inner_z = std::max(max_front_well_inner_z, v.pz);
+        }
+    }
+    CHECK_MSG(max_front_well_inner_z > 0.35f && max_front_well_inner_z + 0.015f < min_steered_z,
+              "front inner liner z=%.3f intrudes on full-lock tire min_z=%.3f",
+              max_front_well_inner_z, min_steered_z);
+
+    // Rear license plate "FD3S" text vertices must be symmetrically centered around z = 0.
+    float plate_min_z = 10.0f, plate_max_z = -10.0f;
+    for (const gfx::Vertex& v : body) {
+        if (v.px < -2.155f && v.py > 0.42f && v.py < 0.52f && std::abs(v.pz) < 0.16f &&
+            v.g > 0.18f && v.r < 0.08f) {
+            plate_min_z = std::min(plate_min_z, v.pz);
+            plate_max_z = std::max(plate_max_z, v.pz);
+        }
+    }
+    CHECK(plate_min_z < 0.0f && plate_max_z > 0.0f);
+    CHECK_NEAR(plate_min_z + plate_max_z, 0.0f, 0.002f);
 }
 
 TEST_CASE(geometry, garage_overhead_signs_and_grates_respect_clearances) {
@@ -159,6 +199,8 @@ TEST_CASE(geometry, garage_overhead_signs_and_grates_respect_clearances) {
 
     int grate_verts = 0;
     int flicker_verts = 0;
+    int mep_below_cam = 0;
+    int mep_hits_cross_beam = 0;
     for (const gfx::Vertex& v : garage) {
         const int m = static_cast<int>(v.mat + 0.5f);
         if (m == static_cast<int>(gfx::mat::TrenchGrate)) {
@@ -166,11 +208,28 @@ TEST_CASE(geometry, garage_overhead_signs_and_grates_respect_clearances) {
             CHECK_NEAR(v.py, 0.004f, 0.002f);  // strictly flush below paint/skid layers
         }
         if (m == static_cast<int>(gfx::mat::Flicker)) ++flicker_verts;
+        // Overhead metallic pipes/ducts/trays (excluding wall/pillar hardware below 2.55 m and
+        // ceiling hanger rods above 2.81 m) must stay above the 2.60 m chase-camera clamp and
+        // never pierce the 2.81 m concrete cross-beams at x = 6k.
+        if (m == static_cast<int>(gfx::mat::Metal) && v.py > 2.55f && v.py < 2.81f) {
+            if (v.py < 2.60f) ++mep_below_cam;
+        }
+        if (m == static_cast<int>(gfx::mat::Metal) && v.py > 2.815f && v.py < 3.18f &&
+            std::abs(v.px) <= 30.5f) {
+            const float nearest_beam = std::round(v.px / 6.0f) * 6.0f;
+            // Exclude fixture hanger rods (+/-0.50 m from light x = -36 + 8k) and check cross-beam clash.
+            if (std::abs(v.px - nearest_beam) < 0.21f) ++mep_hits_cross_beam;
+        }
     }
     CHECK(grate_verts > 0);
     CHECK(flicker_verts > 0);
+    CHECK_MSG(mep_below_cam == 0, "%d overhead MEP vertices dropped below 2.60 m camera clamp",
+              mep_below_cam);
+    CHECK_MSG(mep_hits_cross_beam == 0, "%d overhead MEP vertices intersected concrete cross-beams",
+              mep_hits_cross_beam);
 
-    // Verify hanging aisle exit signs at x = +/-15, z = +/-9.25 stay clear of all light fixtures.
+    // Verify hanging aisle exit signs at x = +/-15, z = +/-9.25 stay clear of all light fixtures
+    // and all cross-sprinkler branches (x in {-27, -9, +9, +27}).
     for (const float sx : {-15.0f, 15.0f}) {
         for (const float sz : {-9.25f, 9.25f}) {
             for (const drift::Vec2& l : g.lights) {
@@ -179,6 +238,10 @@ TEST_CASE(geometry, garage_overhead_signs_and_grates_respect_clearances) {
                 const float dist = std::hypot(sx - lx, sz - lz);
                 CHECK_MSG(dist > 2.0f, "hanging sign (%.1f, %.2f) overlaps light (%.1f, %.2f)", sx,
                           sz, lx, lz);
+            }
+            for (const float spx : {-27.0f, -9.0f, 9.0f, 27.0f}) {
+                CHECK_MSG(std::abs(sx - spx) > 3.0f,
+                          "hanging sign x=%.1f too close to cross-sprinkler x=%.1f", sx, spx);
             }
         }
     }

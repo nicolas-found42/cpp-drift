@@ -255,19 +255,19 @@ std::vector<Vertex> build_garage(const drift::Garage& g) {
         mb.text(label, {x0 + 0.112f, 2.28f - 3.5f * px, zc + 0.5f * wtext}, {0, 0, -1}, {0, 1, 0},
                 px, {0.96f, 1.0f, 0.96f}, mat::Emissive);
     }
-    // High-contrast level zone signplate on the east wall.
+    // High-contrast level zone signplate on the east wall (spaced cleanly inside backing plate).
     {
         mb.box({x1 - 0.04f, 2.02f, 0.0f}, {0.025f, 0.52f, 2.35f}, dark_plate, mat::Trim);
-        mb.box({x1 - 0.068f, 2.50f, 0.0f}, {0.008f, 0.045f, 2.30f}, yellow, mat::Matte);
-        const float w_b2 = static_cast<float>(font::text_width("B2F")) * 0.12f;
-        mb.text("B2F", {x1 - 0.072f, 1.72f, -0.5f * w_b2}, {0, 0, 1}, {0, 1, 0}, 0.12f, yellow,
+        mb.box({x1 - 0.068f, 2.495f, 0.0f}, {0.008f, 0.035f, 2.30f}, yellow, mat::Matte);
+        const float w_b2 = static_cast<float>(font::text_width("B2F")) * 0.085f;
+        mb.text("B2F", {x1 - 0.072f, 1.81f, -0.5f * w_b2}, {0, 0, 1}, {0, 1, 0}, 0.085f, yellow,
                 mat::Matte);
-        const float w_sub = static_cast<float>(font::text_width("TOKYO PARKING")) * 0.036f;
-        mb.text("TOKYO PARKING", {x1 - 0.072f, 1.54f, -0.5f * w_sub}, {0, 0, 1}, {0, 1, 0}, 0.036f,
+        const float w_sub = static_cast<float>(font::text_width("TOKYO PARKING")) * 0.032f;
+        mb.text("TOKYO PARKING", {x1 - 0.072f, 1.545f, -0.5f * w_sub}, {0, 0, 1}, {0, 1, 0}, 0.032f,
                 white, mat::Matte);
     }
 
-    // Ceiling beams: longitudinal over the pillar rows, shallower cross beams.
+    // Ceiling beams: longitudinal over the pillar rows (soffit 2.75 m), shallower cross beams (2.81 m).
     const Color beam{0.24f, 0.25f, 0.265f};
     for (const float py : {-13.5f, 0.0f, 13.5f}) {
         mb.box({0.5f * (x0 + x1), 2.97f, -py}, {0.5f * (x1 - x0), 0.22f, 0.25f}, beam, mat::Matte);
@@ -276,47 +276,50 @@ std::vector<Vertex> build_garage(const drift::Garage& g) {
         const float x = 6.0f * static_cast<float>(i);
         mb.box({x, 3.0f, 0.5f * (zN + zS)}, {0.22f, 0.19f, 0.5f * (zS - zN)}, beam, mat::Matte);
     }
-    // Overhead MEP (strictly y >= 2.62 m, clear above the 2.60 m chase-camera ceiling clamp):
+    // Overhead MEP: strictly y >= 2.62 m (clear above 2.60 m camera clamp) and routed cleanly below
+    // concrete beam soffits (2.75 m longitudinal / 2.81 m cross) so pipes & ducts never pierce beams.
     // 1. JIS Z 9102 red fire-suppression mains with white ID collar bands + cross sprinkler branches.
     const Color fire_red{0.58f, 0.075f, 0.055f};
     const Color galv{0.46f, 0.49f, 0.52f};
     const Color dark_steel{0.18f, 0.19f, 0.21f};
     for (const float z : {zN + 0.55f, zS - 0.55f}) {
-        mb.tube({0.5f * (x0 + x1), 2.64f, z}, {1, 0, 0}, {0, 1, 0}, 0.055f, 0.5f * (x1 - x0), 10,
+        mb.tube({0.5f * (x0 + x1), 2.695f, z}, {1, 0, 0}, {0, 1, 0}, 0.050f, 0.5f * (x1 - x0), 10,
                 fire_red, mat::Metal);
-        for (float bx = -36.0f; bx <= 36.0f; bx += 6.0f) {
-            mb.tube({bx, 2.64f, z}, {1, 0, 0}, {0, 1, 0}, 0.060f, 0.14f, 10, white, mat::Matte);
+        for (float bx = -33.0f; bx <= 33.0f; bx += 6.0f) {
+            mb.tube({bx, 2.695f, z}, {1, 0, 0}, {0, 1, 0}, 0.055f, 0.14f, 10, white, mat::Matte);
         }
-        mb.tube({0.5f * (x0 + x1), 2.86f, z + (z < 0 ? 0.26f : -0.26f)}, {1, 0, 0}, {0, 1, 0},
-                0.085f, 0.5f * (x1 - x0), 10, galv, mat::Metal);
+        mb.tube({0.5f * (x0 + x1), 2.740f, z + (z < 0 ? 0.26f : -0.26f)}, {1, 0, 0}, {0, 1, 0},
+                0.055f, 0.5f * (x1 - x0), 10, galv, mat::Metal);
     }
-    for (float sx = -30.0f; sx <= 30.0f; sx += 12.0f) {
-        // Cross sprinkler pipe tucked high near ceiling slab + downward sprinkler rosettes.
-        mb.tube({sx + 3.0f, 2.98f, 0.0f}, {0, 0, 1}, {1, 0, 0}, 0.032f, 24.5f, 8, fire_red,
-                mat::Metal);
+    // Cross-sprinkler branches at x in {-27, -9, +9, +27}: 3 m clear of cross-beams (6k),
+    // >= 1 m clear of light fixtures (-36+8k), and 6 m clear of hanging aisle exit signs (+/-15).
+    for (const float sx : {-27.0f, -9.0f, 9.0f, 27.0f}) {
+        mb.tube({sx, 2.710f, 0.0f}, {0, 0, 1}, {1, 0, 0}, 0.025f, 24.5f, 8, fire_red, mat::Metal);
         for (const float sz : {-18.0f, -9.25f, 9.25f, 18.0f}) {
-            mb.box({sx + 3.0f, 2.90f, sz}, {0.015f, 0.06f, 0.015f}, galv, mat::Metal);
-            mb.disc({sx + 3.0f, 2.84f, sz}, {0, -1, 0}, {1, 0, 0}, 0.035f, 8,
-                    {0.68f, 0.58f, 0.30f}, mat::Metal);
+            mb.box({sx, 2.670f, sz}, {0.014f, 0.025f, 0.014f}, galv, mat::Metal);
+            mb.disc({sx, 2.644f, sz}, {0, -1, 0}, {1, 0, 0}, 0.032f, 8, {0.68f, 0.58f, 0.30f},
+                    mat::Metal);
         }
     }
-    // 2. Galvanized rectangular HVAC exhaust ducts (駐車場法施行令 Art. 12) + flange collars + louvers.
+    // 2. Galvanized rectangular HVAC exhaust ducts (駐車場法施行令 Art. 12) hung below 2.81 m cross-beams,
+    // with flange collars and ceiling hanger rods placed midway between cross-beams (x = 6k + 3).
     for (const float dz : {-16.6f, 16.6f}) {
-        mb.box({0.0f, 2.90f, dz}, {39.5f, 0.13f, 0.26f}, galv, mat::Metal);
-        for (float fx = -36.0f; fx <= 36.0f; fx += 4.0f) {
-            mb.box({fx, 2.90f, dz}, {0.025f, 0.155f, 0.285f}, dark_steel, mat::Metal);
-            mb.box({fx, 3.09f, dz - 0.27f}, {0.015f, 0.10f, 0.010f}, dark_steel, mat::Metal);
-            mb.box({fx, 3.09f, dz + 0.27f}, {0.015f, 0.10f, 0.010f}, dark_steel, mat::Metal);
+        mb.box({0.0f, 2.715f, dz}, {39.5f, 0.075f, 0.24f}, galv, mat::Metal);
+        for (float fx = -33.0f; fx <= 33.0f; fx += 6.0f) {
+            mb.box({fx, 2.715f, dz}, {0.024f, 0.088f, 0.262f}, dark_steel, mat::Metal);
+            mb.box({fx, 2.995f, dz - 0.25f}, {0.014f, 0.195f, 0.010f}, dark_steel, mat::Metal);
+            mb.box({fx, 2.995f, dz + 0.25f}, {0.014f, 0.195f, 0.010f}, dark_steel, mat::Metal);
         }
-        for (float lx = -32.0f; lx <= 32.0f; lx += 8.0f) {
-            const float face_z = dz < 0.0f ? dz + 0.265f : dz - 0.265f;
-            mb.box({lx, 2.90f, face_z}, {0.42f, 0.085f, 0.012f}, {0.03f, 0.035f, 0.04f}, mat::Trim);
+        for (float lx = -30.0f; lx <= 30.0f; lx += 12.0f) {
+            const float face_z = dz < 0.0f ? dz + 0.245f : dz - 0.245f;
+            mb.box({lx, 2.715f, face_z}, {0.40f, 0.048f, 0.010f}, {0.03f, 0.035f, 0.04f},
+                   mat::Trim);
         }
     }
-    // 3. Overhead galvanized cable trays parallel to longitudinal pillar beams.
+    // 3. Overhead galvanized cable trays routed below 2.81 m cross-beams parallel to pillar rows.
     for (const float cz : {-12.75f, 12.75f}) {
-        mb.box({0.0f, 2.86f, cz}, {39.0f, 0.025f, 0.16f}, dark_steel, mat::Metal);
-        mb.box({0.0f, 2.895f, cz}, {39.0f, 0.020f, 0.11f}, {0.04f, 0.045f, 0.05f}, mat::Trim);
+        mb.box({0.0f, 2.730f, cz}, {39.0f, 0.018f, 0.16f}, dark_steel, mat::Metal);
+        mb.box({0.0f, 2.760f, cz}, {39.0f, 0.016f, 0.11f}, {0.04f, 0.045f, 0.05f}, mat::Trim);
     }
 
     // Pillars: concrete plinth, rubber corner guards, antialiased hazard base, high-contrast B2,
@@ -345,9 +348,10 @@ std::vector<Vertex> build_garage(const drift::Garage& g) {
             }
             mb.box({0, 0.5f * (1.0f + H), 0}, {hx, 0.5f * (H - 1.0f), hz}, pillar_concrete,
                    mat::Matte, xf);
-            // High-contrast dark charcoal band behind yellow B2 level lettering.
-            mb.box({0, 1.42f, 0}, {hx + 0.010f, 0.27f, hz + 0.010f}, dark_plate, mat::Matte, xf);
-            mb.box({0, 2.1f, 0}, {hx + 0.012f, 0.28f, hz + 0.012f}, blue, mat::Matte, xf);
+            // High-contrast dark charcoal band behind yellow B2 level lettering + blue zone band,
+            // leaving a clean vertical gap [1.62, 1.87] for the JIS FIRE extinguisher sign.
+            mb.box({0, 1.38f, 0}, {hx + 0.010f, 0.24f, hz + 0.010f}, dark_plate, mat::Matte, xf);
+            mb.box({0, 2.14f, 0}, {hx + 0.012f, 0.27f, hz + 0.012f}, blue, mat::Matte, xf);
             char label[8];
             std::snprintf(label, sizeof label, "%c%d", 'A' + (pillar_index % 6),
                           pillar_index / 6 + 1);
@@ -359,11 +363,13 @@ std::vector<Vertex> build_garage(const drift::Garage& g) {
             for (const auto& f : faces) {
                 const V3 n = f[0], r = f[1];
                 const float ext = (std::abs(n.x) > 0.5f) ? hx : hz;
-                const V3 base = n * (ext + 0.025f) - r * (0.5f * tw) + V3{0, 2.1f - 3.5f * px, 0};
+                const V3 base = n * (ext + 0.025f) - r * (0.5f * tw) + V3{0, 2.14f - 3.5f * px, 0};
                 mb.text(label, xf.transform_point(base), xf.transform_dir(r), {0, 1, 0}, px, white,
                         mat::Matte);
-                const V3 b2 = n * (ext + 0.025f) - r * (0.5f * 0.06f * 11.0f) + V3{0, 1.21f, 0};
-                mb.text("B2", xf.transform_point(b2), xf.transform_dir(r), {0, 1, 0}, 0.06f, yellow,
+                const float b2_px = 0.056f;
+                const float b2_w = static_cast<float>(font::text_width("B2")) * b2_px;
+                const V3 b2 = n * (ext + 0.025f) - r * (0.5f * b2_w) + V3{0, 1.38f - 3.5f * b2_px, 0};
+                mb.text("B2", xf.transform_point(b2), xf.transform_dir(r), {0, 1, 0}, b2_px, yellow,
                         mat::Matte);
             }
             if (pillar_index % 3 == 0) {
@@ -372,10 +378,11 @@ std::vector<Vertex> build_garage(const drift::Garage& g) {
                 mb.box({hx + 0.142f, 0.78f, 0}, {0.005f, 0.11f, 0.095f}, dark_plate, mat::GlossTrim,
                        xf);
                 mb.box({hx + 0.144f, 0.62f, 0.09f}, {0.008f, 0.04f, 0.012f}, galv, mat::Metal, xf);
-                mb.box({hx + 0.020f, 1.72f, 0}, {0.012f, 0.095f, 0.16f}, fire_red, mat::Matte, xf);
-                const float fw = static_cast<float>(font::text_width("FIRE")) * 0.012f;
-                mb.text("FIRE", xf.transform_point({hx + 0.036f, 1.68f, 0.5f * fw}),
-                        xf.transform_dir({0, 0, -1}), {0, 1, 0}, 0.012f, white, mat::Matte);
+                mb.box({hx + 0.020f, 1.745f, 0}, {0.012f, 0.070f, 0.155f}, fire_red, mat::Matte, xf);
+                const float fpx = 0.011f;
+                const float fw = static_cast<float>(font::text_width("FIRE")) * fpx;
+                mb.text("FIRE", xf.transform_point({hx + 0.036f, 1.745f - 3.5f * fpx, 0.5f * fw}),
+                        xf.transform_dir({0, 0, -1}), {0, 1, 0}, fpx, white, mat::Matte);
             }
             // High-mounted convex traffic mirrors (カーブミラー) on inner corner & island-end pillars.
             const bool corner_pillar =
@@ -385,9 +392,9 @@ std::vector<Vertex> build_garage(const drift::Garage& g) {
                 const float mx = c.x > 0.0f ? -1.0f : 1.0f;
                 const float mz = c.z > 0.0f ? -1.0f : (c.z < 0.0f ? 1.0f : 1.0f);
                 const V3 mdir = normalize({mx, -0.18f, mz});
-                const V3 mpos = c + V3{mx * (hx + 0.24f), 2.42f, mz * (hz + 0.24f)};
+                const V3 mpos = c + V3{mx * (hx + 0.24f), 2.34f, mz * (hz + 0.24f)};
                 // Steel mounting arm from pillar corner to convex mirror housing.
-                add_tube_segment(mb, c + V3{mx * hx, 2.46f, mz * hz}, mpos - mdir * 0.06f, 0.018f,
+                add_tube_segment(mb, c + V3{mx * hx, 2.38f, mz * hz}, mpos - mdir * 0.06f, 0.018f,
                                  0.018f, 8, dark_steel, mat::Metal);
                 // High-visibility orange visor rim + convex silvered mirror dome.
                 const V3 mu = normalize(cross(mdir, V3{0, 1, 0}));
@@ -645,7 +652,10 @@ BodySection car_body_section(float x, float af, float ar) {
         }
     }
     arch = std::min(arch, yh - 0.095f);
-    const float inner = 0.54f;
+    // Deepen the front inner wheel-well liner (z = 0.41 m) so the 235 mm front tire clears
+    // cleanly across the full +/-0.64 rad drift steering lock (min tire inner z ~ 0.445 m).
+    const float front_well = 1.0f - smooth01(0.36f, 0.48f, std::abs(x - af));
+    const float inner = mixf(0.54f, 0.41f, front_well);
     const float span = std::max(yh - arch, 0.08f);
 
     // Hood center dips smoothly between the FD's raised front fender arches.
@@ -949,46 +959,74 @@ std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
             mb.quad(a0, b0, b1, a1, trim, mat::Trim);
             mb.quad(a1, b1, j1, i1, trim, mat::Trim);
         }
-        // Recessed pentagonal central radiator / intercooler opening on nose face.
-        const float xn = xf + 0.002f;
-        mb.quad({xn, 0.21f, -0.34f}, {xn, 0.21f, 0.34f}, {xn, 0.34f, 0.42f}, {xn, 0.34f, -0.42f},
+        // Recessed pentagonal central radiator / intercooler opening on nose face (y >= 0.245).
+        const float xn = xf + 0.003f;
+        mb.quad({xn, 0.248f, -0.32f}, {xn, 0.248f, 0.32f}, {xn, 0.345f, 0.39f}, {xn, 0.345f, -0.39f},
                 trim, mat::Trim);
-        mb.quad({xn, 0.34f, -0.42f}, {xn, 0.34f, 0.42f}, {xn, 0.395f, 0.28f}, {xn, 0.395f, -0.28f},
+        mb.quad({xn, 0.345f, -0.39f}, {xn, 0.345f, 0.39f}, {xn, 0.395f, 0.27f}, {xn, 0.395f, -0.27f},
                 trim, mat::Trim);
         // Horizontal brushed aluminum front-mount intercooler core bars inside the intake.
         for (int row = 0; row < 4; ++row) {
-            const float y = 0.235f + 0.032f * static_cast<float>(row);
-            mb.box({xn - 0.012f, y, 0.0f}, {0.018f, 0.008f, 0.31f}, {0.42f, 0.45f, 0.49f},
+            const float y = 0.268f + 0.028f * static_cast<float>(row);
+            mb.box({xn - 0.010f, y, 0.0f}, {0.016f, 0.007f, 0.30f}, {0.42f, 0.45f, 0.49f},
                    mat::Metal);
         }
-        // Swept twin oil-cooler ducts & Series 8 two-chamber combination lamps on the bumper face.
+        // Swept twin oil-cooler ducts & Series 8 two-chamber combination lamps wrapped exactly
+        // along the curved lofted bumper contour (multi-segment strip avoids chord slicing).
+        const float tip_hw = body_hw(xf, af, ar);
+        auto nose_surface_x = [&](float az) -> float {
+            if (az <= tip_hw) return xf;
+            float lo = 1.98f, hi = xf;
+            for (int iter = 0; iter < 16; ++iter) {
+                const float mid = 0.5f * (lo + hi);
+                if (body_hw(mid, af, ar) > az) lo = mid;
+                else hi = mid;
+            }
+            return 0.5f * (lo + hi);
+        };
         for (const float zs : {1.0f, -1.0f}) {
-            // Exact outer front bumper x(z) envelope at bumper height (y ~ 0.25..0.43).
-            auto bumper_x = [](float az) {
-                if (az <= 0.54f) return 2.143f;
-                const float t = (az - 0.54f) / 0.18f;
-                return 2.143f - 0.12f * t * t;
-            };
-            auto nose_quad = [&](float z_in, float z_out, float y_lo, float y_hi, float proud,
-                                 Color col, float m) {
-                const float x_in = bumper_x(z_in) + proud;
-                const float x_out = bumper_x(z_out) + proud;
-                const V3 p0{x_in, y_lo, zs * z_in};
-                const V3 p1{x_out, y_lo, zs * z_out};
-                const V3 p2{x_out, y_hi, zs * z_out};
-                const V3 p3{x_in, y_hi, zs * z_in};
-                mb.quad(p0, p1, p2, p3, col, m);
+            auto nose_strip = [&](float z_in, float z_out, float y_lo, float y_hi, float proud,
+                                  int steps, Color col, float m) {
+                // Include an explicit knot right at tip_hw so no segment cuts behind the nose corner.
+                std::vector<float> knots;
+                knots.reserve(static_cast<std::size_t>(steps) + 2);
+                for (int k = 0; k <= steps; ++k) {
+                    const float t = static_cast<float>(k) / static_cast<float>(steps);
+                    knots.push_back(mixf(z_in, z_out, t));
+                }
+                if (z_in < tip_hw && tip_hw < z_out) {
+                    knots.push_back(tip_hw);
+                    std::sort(knots.begin(), knots.end());
+                    knots.erase(std::unique(knots.begin(), knots.end(),
+                                            [](float a, float b) { return std::abs(a - b) < 1e-4f; }),
+                                knots.end());
+                }
+                auto sample = [&](float az) -> std::pair<float, float> {
+                    const float x0s = nose_surface_x(az);
+                    const float dz_e = 0.004f;
+                    const float xa = nose_surface_x(std::max(0.0f, az - dz_e));
+                    const float xb = nose_surface_x(az + dz_e);
+                    const float dxdz = (xb - xa) / (2.0f * dz_e);
+                    const V3 out_n = normalize({1.0f, 0.0f, -dxdz});
+                    return {x0s + out_n.x * proud, az + out_n.z * proud};
+                };
+                for (std::size_t k = 0; k + 1 < knots.size(); ++k) {
+                    const auto [xa, za] = sample(knots[k]);
+                    const auto [xb, zb] = sample(knots[k + 1]);
+                    mb.quad({xa, y_lo, zs * za}, {xb, y_lo, zs * zb}, {xb, y_hi, zs * zb},
+                            {xa, y_hi, zs * za}, col, m);
+                }
             };
             // Lower outer oil-cooler air duct flanking the pentagonal intercooler mouth.
-            nose_quad(0.45f, 0.62f, 0.215f, 0.305f, 0.004f, trim, mat::Trim);
+            nose_strip(0.43f, 0.64f, 0.256f, 0.318f, 0.006f, 6, trim, mat::Trim);
             // Glossy dark smoked combination lamp housing bezel.
-            nose_quad(0.41f, 0.67f, 0.358f, 0.426f, 0.004f, dark_acrylic, mat::GlossTrim);
+            nose_strip(0.415f, 0.675f, 0.338f, 0.396f, 0.006f, 6, dark_acrylic, mat::GlossTrim);
             // Inner clear/white fog/position lamp (emits cleanly when headlights are on).
-            nose_quad(0.425f, 0.545f, 0.369f, 0.415f, 0.008f, {0.96f, 0.97f, 0.92f},
-                      mat::HeadLamp);
-            // Outer warm amber combination turn lens.
-            nose_quad(0.555f, 0.655f, 0.369f, 0.415f, 0.008f, {0.92f, 0.46f, 0.03f},
-                      mat::GlossTrim);
+            nose_strip(0.430f, 0.548f, 0.347f, 0.387f, 0.010f, 4, {0.96f, 0.97f, 0.92f},
+                       mat::HeadLamp);
+            // Outer warm amber combination turn lens wrapping the curved Series 8 bumper corner.
+            nose_strip(0.558f, 0.660f, 0.347f, 0.387f, 0.010f, 4, {0.92f, 0.46f, 0.03f},
+                       mat::GlossTrim);
         }
         // Subtle front Mazda badge emblem on the nose crest.
         mb.disc({2.055f, 0.525f, 0.0f}, normalize({0.45f, 0.90f, 0.0f}), {0, 0, 1}, 0.032f, 14,
@@ -1067,8 +1105,10 @@ std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
         mb.quad({xr - 0.013f, 0.400f, 0.165f}, {xr - 0.013f, 0.400f, -0.165f},
                 {xr - 0.013f, 0.565f, -0.165f}, {xr - 0.013f, 0.565f, 0.165f},
                 {0.82f, 0.83f, 0.79f}, mat::Matte);
-        // Seen from behind (looking +X) the viewer's right is +Z.
-        mb.text("FD3S", {xr - 0.016f, 0.432f, -0.115f}, {0, 0, 1}, {0, 1, 0}, 0.0095f,
+        // Seen from behind (looking +X) the viewer's right is +Z; center lettering on z = 0.
+        const float plate_px = 0.0095f;
+        const float plate_w = static_cast<float>(font::text_width("FD3S")) * plate_px;
+        mb.text("FD3S", {xr - 0.016f, 0.432f, -0.5f * plate_w}, {0, 0, 1}, {0, 1, 0}, plate_px,
                 {0.03f, 0.22f, 0.08f}, mat::Matte);
         mb.disc({xr - 0.016f, 0.542f, -0.105f}, {-1, 0, 0}, {0, 1, 0}, 0.010f, 10, alloy,
                 mat::Metal);  // aluminum seal (封印)
