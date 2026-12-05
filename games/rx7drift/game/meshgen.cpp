@@ -29,6 +29,30 @@ float curve(const std::array<float, N>& xs, const std::array<float, N>& ys, floa
     return ys[N - 1];
 }
 
+void add_tube_segment(MeshBuilder& mb, V3 a, V3 b, float r0, float r1, int segs, Color col,
+                      float m) {
+    const V3 axis = normalize(b - a);
+    const V3 ref = std::abs(axis.y) < 0.9f ? V3{0, 1, 0} : V3{1, 0, 0};
+    const V3 u = normalize(cross(axis, ref));
+    const V3 v = cross(axis, u);
+    for (int i = 0; i < segs; ++i) {
+        const float a0 = 2.0f * kPiF * static_cast<float>(i) / static_cast<float>(segs);
+        const float a1 = 2.0f * kPiF * static_cast<float>(i + 1) / static_cast<float>(segs);
+        const V3 d0 = u * std::cos(a0) + v * std::sin(a0);
+        const V3 d1 = u * std::cos(a1) + v * std::sin(a1);
+        const V3 p00 = a + d0 * r0;
+        const V3 p10 = a + d1 * r0;
+        const V3 p11 = b + d1 * r1;
+        const V3 p01 = b + d0 * r1;
+        mb.vertex(p00, d0, col, m);
+        mb.vertex(p10, d1, col, m);
+        mb.vertex(p11, d1, col, m);
+        mb.vertex(p00, d0, col, m);
+        mb.vertex(p11, d1, col, m);
+        mb.vertex(p01, d0, col, m);
+    }
+}
+
 }  // namespace
 
 // --------------------------------------------------------------------------------------------
@@ -158,7 +182,7 @@ std::vector<Vertex> build_garage(const drift::Garage& g) {
     mb.quad({x0 - 1, H, zN - 1}, {x1 + 1, H, zN - 1}, {x1 + 1, H, zS + 1}, {x0 - 1, H, zS + 1},
             ceiling, mat::Matte);
 
-    // Perimeter walls (inward-facing), lower teal band, yellow stripe, bay numbers.
+    // Perimeter walls (inward-facing), lower teal dado, yellow stripe, base curb, high-contrast bay numbers.
     struct WallDef { V3 a, b, n; };
     const WallDef walls[4] = {
         {{x0, 0, zS}, {x0, 0, zN}, {1, 0, 0}},    // west
@@ -166,40 +190,82 @@ std::vector<Vertex> build_garage(const drift::Garage& g) {
         {{x0, 0, zN}, {x1, 0, zN}, {0, 0, 1}},    // north (plan y = max)
         {{x1, 0, zS}, {x0, 0, zS}, {0, 0, -1}},   // south (plan y = min)
     };
+    const Color dark_plate{0.045f, 0.052f, 0.060f};
+    const Color curb_col{0.19f, 0.20f, 0.21f};
     for (const WallDef& w : walls) {
         const V3 up{0, 1, 0};
         mb.quad(w.a, w.b, w.b + up * H, w.a + up * H, wall, mat::Matte);
-        const V3 o1 = w.n * 0.02f, o2 = w.n * 0.025f;
+        const V3 o1 = w.n * 0.02f, o2 = w.n * 0.026f;
         mb.quad(w.a + o1, w.b + o1, w.b + o1 + up * 1.1f, w.a + o1 + up * 1.1f, band, mat::Matte);
         mb.quad(w.a + o2 + up * 1.1f, w.b + o2 + up * 1.1f, w.b + o2 + up * 1.18f,
                 w.a + o2 + up * 1.18f, yellow, mat::Matte);
+        // Subtle 10 cm concrete wall kick-curb (4 cm inward, well inside car bumper clearance).
+        const V3 o3 = w.n * 0.04f;
+        mb.quad(w.a + o3, w.b + o3, w.b + o3 + up * 0.11f, w.a + o3 + up * 0.11f, curb_col,
+                mat::Matte);
+        mb.quad(w.a + up * 0.11f, w.b + up * 0.11f, w.b + o3 + up * 0.11f, w.a + o3 + up * 0.11f,
+                curb_col, mat::Matte);
     }
+    // High-contrast dark horizontal sign band behind wall bay numbers on north & south walls.
+    mb.quad({x0 + 2.0f, 1.48f, zN + 0.024f}, {x1 - 2.0f, 1.48f, zN + 0.024f},
+            {x1 - 2.0f, 2.12f, zN + 0.024f}, {x0 + 2.0f, 2.12f, zN + 0.024f}, dark_plate,
+            mat::Matte);
+    mb.quad({x1 - 2.0f, 1.48f, zS - 0.024f}, {x0 + 2.0f, 1.48f, zS - 0.024f},
+            {x0 + 2.0f, 2.12f, zS - 0.024f}, {x1 - 2.0f, 2.12f, zS - 0.024f}, dark_plate,
+            mat::Matte);
     {
         char buf[16];
         for (int i = 0; i < 28; ++i) {
             const float x = -35.0f + 2.5f * static_cast<float>(i) + 1.25f;
             std::snprintf(buf, sizeof buf, "%02d", i + 1);
-            const float wtext = static_cast<float>(font::text_width(buf)) * 0.07f;
-            mb.text(buf, {x - 0.5f * wtext, 1.55f, zN + 0.03f}, {1, 0, 0}, {0, 1, 0}, 0.07f, white,
-                    mat::Matte);
+            const float wtext = static_cast<float>(font::text_width(buf)) * 0.072f;
+            mb.text(buf, {x - 0.5f * wtext, 1.56f, zN + 0.032f}, {1, 0, 0}, {0, 1, 0}, 0.072f,
+                    white, mat::Matte);
             std::snprintf(buf, sizeof buf, "%02d", 56 - i);
-            mb.text(buf, {x + 0.5f * wtext, 1.55f, zS - 0.03f}, {-1, 0, 0}, {0, 1, 0}, 0.07f, white,
-                    mat::Matte);
+            mb.text(buf, {x + 0.5f * wtext, 1.56f, zS - 0.032f}, {-1, 0, 0}, {0, 1, 0}, 0.072f,
+                    white, mat::Matte);
+            // OBB-safe flush painted wheel-stop bars (1.1 m from north/south walls).
+            const Color stop_col{0.72f, 0.52f, 0.06f};
+            mb.quad({x - 0.85f, 0.008f, zN + 1.15f}, {x + 0.85f, 0.008f, zN + 1.15f},
+                    {x + 0.85f, 0.008f, zN + 1.00f}, {x - 0.85f, 0.008f, zN + 1.00f}, stop_col,
+                    mat::FloorPaint);
+            mb.quad({x - 0.85f, 0.008f, zS - 1.00f}, {x + 0.85f, 0.008f, zS - 1.00f},
+                    {x + 0.85f, 0.008f, zS - 1.15f}, {x - 0.85f, 0.008f, zS - 1.15f}, stop_col,
+                    mat::FloorPaint);
         }
     }
-    // Emissive EXIT sign (出口 EXIT) over the west wall.
+    // Flush galvanized drainage trench grates (JIS A 5372) across turnaround thresholds.
+    for (const float gx : {-34.6f, 34.6f}) {
+        mb.quad({gx - 0.16f, 0.004f, 20.6f}, {gx + 0.16f, 0.004f, 20.6f},
+                {gx + 0.16f, 0.004f, -20.6f}, {gx - 0.16f, 0.004f, -20.6f}, {0.46f, 0.49f, 0.52f},
+                mat::TrenchGrate);
+    }
+    // JIS Z 8210 green/white illuminated EXIT sign (避難口誘導灯: running man + 出口 EXIT).
     {
-        const float px = 0.045f;
-        const char* label = "\x01\x02 EXIT";
+        const float px = 0.044f;
+        const char* label = "\x03 \x01\x02 EXIT";
         const float wtext = static_cast<float>(font::text_width(label)) * px;
         const float zc = 0.0f;
-        mb.box({x0 + 0.06f, 2.3f, zc}, {0.04f, 0.24f, 0.5f * wtext + 0.15f}, {0.02f, 0.30f, 0.10f},
+        const float half_z = 0.5f * wtext + 0.16f;
+        // Dark metallic frame housing + rich emerald green illuminated panel + bright white glyphs.
+        mb.box({x0 + 0.055f, 2.28f, zc}, {0.045f, 0.255f, half_z + 0.035f},
+               {0.05f, 0.055f, 0.06f}, mat::Trim);
+        mb.box({x0 + 0.088f, 2.28f, zc}, {0.018f, 0.220f, half_z}, {0.015f, 0.34f, 0.11f},
                mat::Emissive);
-        mb.text(label, {x0 + 0.105f, 2.3f - 3.5f * px, zc + 0.5f * wtext}, {0, 0, -1}, {0, 1, 0}, px,
-                {0.95f, 1.0f, 0.95f}, mat::Emissive);
+        mb.text(label, {x0 + 0.112f, 2.28f - 3.5f * px, zc + 0.5f * wtext}, {0, 0, -1}, {0, 1, 0},
+                px, {0.96f, 1.0f, 0.96f}, mat::Emissive);
     }
-    // Level sign on the east wall.
-    mb.text("B2F", {x1 - 0.03f, 1.7f, -1.4f}, {0, 0, 1}, {0, 1, 0}, 0.13f, yellow, mat::Matte);
+    // High-contrast level zone signplate on the east wall.
+    {
+        mb.box({x1 - 0.04f, 2.02f, 0.0f}, {0.025f, 0.52f, 2.35f}, dark_plate, mat::Trim);
+        mb.box({x1 - 0.068f, 2.50f, 0.0f}, {0.008f, 0.045f, 2.30f}, yellow, mat::Matte);
+        const float w_b2 = static_cast<float>(font::text_width("B2F")) * 0.12f;
+        mb.text("B2F", {x1 - 0.072f, 1.72f, -0.5f * w_b2}, {0, 0, 1}, {0, 1, 0}, 0.12f, yellow,
+                mat::Matte);
+        const float w_sub = static_cast<float>(font::text_width("TOKYO PARKING")) * 0.036f;
+        mb.text("TOKYO PARKING", {x1 - 0.072f, 1.54f, -0.5f * w_sub}, {0, 0, 1}, {0, 1, 0}, 0.036f,
+                white, mat::Matte);
+    }
 
     // Ceiling beams: longitudinal over the pillar rows, shallower cross beams.
     const Color beam{0.24f, 0.25f, 0.265f};
@@ -210,17 +276,54 @@ std::vector<Vertex> build_garage(const drift::Garage& g) {
         const float x = 6.0f * static_cast<float>(i);
         mb.box({x, 3.0f, 0.5f * (zN + zS)}, {0.22f, 0.19f, 0.5f * (zS - zN)}, beam, mat::Matte);
     }
-    // Sprinkler / conduit pipes along the long walls.
-    for (const float z : {zN + 0.6f, zS - 0.6f}) {
-        mb.tube({0.5f * (x0 + x1), 2.62f, z}, {1, 0, 0}, {0, 1, 0}, 0.06f, 0.5f * (x1 - x0), 10,
-                {0.62f, 0.12f, 0.08f}, mat::Metal);
-        mb.tube({0.5f * (x0 + x1), 2.85f, z + (z < 0 ? 0.25f : -0.25f)}, {1, 0, 0}, {0, 1, 0}, 0.09f,
-                0.5f * (x1 - x0), 10, {0.55f, 0.56f, 0.58f}, mat::Metal);
+    // Overhead MEP (strictly y >= 2.62 m, clear above the 2.60 m chase-camera ceiling clamp):
+    // 1. JIS Z 9102 red fire-suppression mains with white ID collar bands + cross sprinkler branches.
+    const Color fire_red{0.58f, 0.075f, 0.055f};
+    const Color galv{0.46f, 0.49f, 0.52f};
+    const Color dark_steel{0.18f, 0.19f, 0.21f};
+    for (const float z : {zN + 0.55f, zS - 0.55f}) {
+        mb.tube({0.5f * (x0 + x1), 2.64f, z}, {1, 0, 0}, {0, 1, 0}, 0.055f, 0.5f * (x1 - x0), 10,
+                fire_red, mat::Metal);
+        for (float bx = -36.0f; bx <= 36.0f; bx += 6.0f) {
+            mb.tube({bx, 2.64f, z}, {1, 0, 0}, {0, 1, 0}, 0.060f, 0.14f, 10, white, mat::Matte);
+        }
+        mb.tube({0.5f * (x0 + x1), 2.86f, z + (z < 0 ? 0.26f : -0.26f)}, {1, 0, 0}, {0, 1, 0},
+                0.085f, 0.5f * (x1 - x0), 10, galv, mat::Metal);
+    }
+    for (float sx = -30.0f; sx <= 30.0f; sx += 12.0f) {
+        // Cross sprinkler pipe tucked high near ceiling slab + downward sprinkler rosettes.
+        mb.tube({sx + 3.0f, 2.98f, 0.0f}, {0, 0, 1}, {1, 0, 0}, 0.032f, 24.5f, 8, fire_red,
+                mat::Metal);
+        for (const float sz : {-18.0f, -9.25f, 9.25f, 18.0f}) {
+            mb.box({sx + 3.0f, 2.90f, sz}, {0.015f, 0.06f, 0.015f}, galv, mat::Metal);
+            mb.disc({sx + 3.0f, 2.84f, sz}, {0, -1, 0}, {1, 0, 0}, 0.035f, 8,
+                    {0.68f, 0.58f, 0.30f}, mat::Metal);
+        }
+    }
+    // 2. Galvanized rectangular HVAC exhaust ducts (駐車場法施行令 Art. 12) + flange collars + louvers.
+    for (const float dz : {-16.6f, 16.6f}) {
+        mb.box({0.0f, 2.90f, dz}, {39.5f, 0.13f, 0.26f}, galv, mat::Metal);
+        for (float fx = -36.0f; fx <= 36.0f; fx += 4.0f) {
+            mb.box({fx, 2.90f, dz}, {0.025f, 0.155f, 0.285f}, dark_steel, mat::Metal);
+            mb.box({fx, 3.09f, dz - 0.27f}, {0.015f, 0.10f, 0.010f}, dark_steel, mat::Metal);
+            mb.box({fx, 3.09f, dz + 0.27f}, {0.015f, 0.10f, 0.010f}, dark_steel, mat::Metal);
+        }
+        for (float lx = -32.0f; lx <= 32.0f; lx += 8.0f) {
+            const float face_z = dz < 0.0f ? dz + 0.265f : dz - 0.265f;
+            mb.box({lx, 2.90f, face_z}, {0.42f, 0.085f, 0.012f}, {0.03f, 0.035f, 0.04f}, mat::Trim);
+        }
+    }
+    // 3. Overhead galvanized cable trays parallel to longitudinal pillar beams.
+    for (const float cz : {-12.75f, 12.75f}) {
+        mb.box({0.0f, 2.86f, cz}, {39.0f, 0.025f, 0.16f}, dark_steel, mat::Metal);
+        mb.box({0.0f, 2.895f, cz}, {39.0f, 0.020f, 0.11f}, {0.04f, 0.045f, 0.05f}, mat::Trim);
     }
 
-    // Pillars: hazard-striped base, concrete shaft, blue band with level + bay label.
+    // Pillars: concrete plinth, rubber corner guards, antialiased hazard base, high-contrast B2,
+    // blue zone band, JIS extinguisher cabinet, and high-mounted convex corner safety mirrors.
     const Color pillar_concrete{0.30f, 0.31f, 0.32f};
     const Color blue{0.055f, 0.16f, 0.42f};
+    const Color rubber_guard{0.025f, 0.027f, 0.030f};
     int pillar_index = 0;
     for (const drift::Obstacle& o : g.obstacles) {
         const V3 c = from_plan(o.box.center.x, o.box.center.y, 0.0f);
@@ -229,11 +332,25 @@ std::vector<Vertex> build_garage(const drift::Garage& g) {
         const float yaw = static_cast<float>(o.box.angle);
         const M4 xf = translate(c) * rotate_y(yaw);
         if (o.kind == drift::ObstacleKind::Pillar) {
+            mb.box({0, 0.04f, 0}, {hx + 0.015f, 0.04f, hz + 0.015f}, curb_col, mat::Matte, xf);
             mb.box({0, 0.5f, 0}, {hx, 0.5f, hz}, {0.9f, 0.7f, 0.1f}, mat::Hazard, xf);
-            mb.box({0, 0.5f * (1.0f + H), 0}, {hx, 0.5f * (H - 1.0f), hz}, pillar_concrete, mat::Matte, xf);
+            // Vertical L-profile rubber corner bumper guards on lower 1.0 m of each column.
+            for (const float sx : {-1.0f, 1.0f}) {
+                for (const float sz : {-1.0f, 1.0f}) {
+                    mb.box({sx * (hx + 0.008f), 0.52f, sz * (hz - 0.035f)},
+                           {0.012f, 0.46f, 0.045f}, rubber_guard, mat::Rubber, xf);
+                    mb.box({sx * (hx - 0.035f), 0.52f, sz * (hz + 0.008f)},
+                           {0.045f, 0.46f, 0.012f}, rubber_guard, mat::Rubber, xf);
+                }
+            }
+            mb.box({0, 0.5f * (1.0f + H), 0}, {hx, 0.5f * (H - 1.0f), hz}, pillar_concrete,
+                   mat::Matte, xf);
+            // High-contrast dark charcoal band behind yellow B2 level lettering.
+            mb.box({0, 1.42f, 0}, {hx + 0.010f, 0.27f, hz + 0.010f}, dark_plate, mat::Matte, xf);
             mb.box({0, 2.1f, 0}, {hx + 0.012f, 0.28f, hz + 0.012f}, blue, mat::Matte, xf);
             char label[8];
-            std::snprintf(label, sizeof label, "%c%d", 'A' + (pillar_index % 6), pillar_index / 6 + 1);
+            std::snprintf(label, sizeof label, "%c%d", 'A' + (pillar_index % 6),
+                          pillar_index / 6 + 1);
             const float px = 0.05f;
             const float tw = static_cast<float>(font::text_width(label)) * px;
             // Four faces: outward normal n, text right vector r.
@@ -245,34 +362,92 @@ std::vector<Vertex> build_garage(const drift::Garage& g) {
                 const V3 base = n * (ext + 0.025f) - r * (0.5f * tw) + V3{0, 2.1f - 3.5f * px, 0};
                 mb.text(label, xf.transform_point(base), xf.transform_dir(r), {0, 1, 0}, px, white,
                         mat::Matte);
-                // "B2" level marking: 11 font px wide at 6 cm/px fits the 0.9 m face.
-                const V3 b2 = n * (ext + 0.025f) - r * (0.5f * 0.06f * 11.0f) + V3{0, 1.2f, 0};
+                const V3 b2 = n * (ext + 0.025f) - r * (0.5f * 0.06f * 11.0f) + V3{0, 1.21f, 0};
                 mb.text("B2", xf.transform_point(b2), xf.transform_dir(r), {0, 1, 0}, 0.06f, yellow,
                         mat::Matte);
             }
-            if (pillar_index % 3 == 0) {  // fire extinguisher cabinet on the hazard base
-                mb.box({hx + 0.08f, 0.72f, 0}, {0.07f, 0.24f, 0.14f}, {0.75f, 0.06f, 0.05f},
-                       mat::Matte, xf);
+            if (pillar_index % 3 == 0) {
+                // Fire extinguisher cabinet + inspection window + JIS red extinguisher badge.
+                mb.box({hx + 0.075f, 0.72f, 0}, {0.065f, 0.26f, 0.15f}, fire_red, mat::Matte, xf);
+                mb.box({hx + 0.142f, 0.78f, 0}, {0.005f, 0.11f, 0.095f}, dark_plate, mat::GlossTrim,
+                       xf);
+                mb.box({hx + 0.144f, 0.62f, 0.09f}, {0.008f, 0.04f, 0.012f}, galv, mat::Metal, xf);
+                mb.box({hx + 0.020f, 1.72f, 0}, {0.012f, 0.095f, 0.16f}, fire_red, mat::Matte, xf);
+                const float fw = static_cast<float>(font::text_width("FIRE")) * 0.012f;
+                mb.text("FIRE", xf.transform_point({hx + 0.036f, 1.68f, 0.5f * fw}),
+                        xf.transform_dir({0, 0, -1}), {0, 1, 0}, 0.012f, white, mat::Matte);
+            }
+            // High-mounted convex traffic mirrors (カーブミラー) on inner corner & island-end pillars.
+            const bool corner_pillar =
+                (std::abs(std::abs(c.x) - 30.0f) < 0.5f && std::abs(std::abs(c.z) - 13.5f) < 0.5f) ||
+                (std::abs(std::abs(c.x) - 24.0f) < 0.5f && std::abs(c.z) < 0.5f);
+            if (corner_pillar) {
+                const float mx = c.x > 0.0f ? -1.0f : 1.0f;
+                const float mz = c.z > 0.0f ? -1.0f : (c.z < 0.0f ? 1.0f : 1.0f);
+                const V3 mdir = normalize({mx, -0.18f, mz});
+                const V3 mpos = c + V3{mx * (hx + 0.24f), 2.42f, mz * (hz + 0.24f)};
+                // Steel mounting arm from pillar corner to convex mirror housing.
+                add_tube_segment(mb, c + V3{mx * hx, 2.46f, mz * hz}, mpos - mdir * 0.06f, 0.018f,
+                                 0.018f, 8, dark_steel, mat::Metal);
+                // High-visibility orange visor rim + convex silvered mirror dome.
+                const V3 mu = normalize(cross(mdir, V3{0, 1, 0}));
+                const V3 mv = cross(mdir, mu);
+                mb.tube(mpos - mdir * 0.02f, mdir, mu, 0.215f, 0.032f, 18,
+                        {0.85f, 0.28f, 0.02f}, mat::Matte);
+                mb.disc(mpos - mdir * 0.045f, -mdir, mu, 0.215f, 18, {0.85f, 0.28f, 0.02f},
+                        mat::Matte);
+                // Smooth convex spherical mirror cap (2 concentric rings + apex).
+                const Color mirror_silver{0.86f, 0.89f, 0.92f};
+                constexpr int kMSeg = 20;
+                const float mr = 0.195f;
+                const float mh = 0.055f;
+                for (int s = 0; s < kMSeg; ++s) {
+                    const float a0 = 2.0f * kPiF * static_cast<float>(s) / static_cast<float>(kMSeg);
+                    const float a1 =
+                        2.0f * kPiF * static_cast<float>(s + 1) / static_cast<float>(kMSeg);
+                    const V3 d0 = mu * std::cos(a0) + mv * std::sin(a0);
+                    const V3 d1 = mu * std::cos(a1) + mv * std::sin(a1);
+                    const V3 p0 = mpos + d0 * mr;
+                    const V3 p1 = mpos + d1 * mr;
+                    const V3 q0 = mpos + d0 * (mr * 0.5f) + mdir * (mh * 0.72f);
+                    const V3 q1 = mpos + d1 * (mr * 0.5f) + mdir * (mh * 0.72f);
+                    const V3 apex = mpos + mdir * mh;
+                    const V3 n_p0 = normalize(mdir * 0.75f + d0 * 0.65f);
+                    const V3 n_p1 = normalize(mdir * 0.75f + d1 * 0.65f);
+                    const V3 n_q0 = normalize(mdir * 0.92f + d0 * 0.38f);
+                    const V3 n_q1 = normalize(mdir * 0.92f + d1 * 0.38f);
+                    mb.vertex(p0, n_p0, mirror_silver, mat::Metal);
+                    mb.vertex(p1, n_p1, mirror_silver, mat::Metal);
+                    mb.vertex(q1, n_q1, mirror_silver, mat::Metal);
+                    mb.vertex(p0, n_p0, mirror_silver, mat::Metal);
+                    mb.vertex(q1, n_q1, mirror_silver, mat::Metal);
+                    mb.vertex(q0, n_q0, mirror_silver, mat::Metal);
+                    mb.vertex(q0, n_q0, mirror_silver, mat::Metal);
+                    mb.vertex(q1, n_q1, mirror_silver, mat::Metal);
+                    mb.vertex(apex, mdir, mirror_silver, mat::Metal);
+                }
             }
             ++pillar_index;
         } else {
-            // Jersey barrier: extruded profile along local X, alternating red/white sections.
+            // Jersey barrier: 4 alternating red/white sections with recessed concrete plinth.
             const std::array<std::array<float, 2>, 5> prof{{
-                {0.30f, 0.0f}, {0.28f, 0.08f}, {0.14f, 0.30f}, {0.10f, 0.80f}, {0.0f, 0.82f}}};
-            const int sections = 2;
+                {0.30f, 0.0f}, {0.28f, 0.09f}, {0.14f, 0.30f}, {0.10f, 0.80f}, {0.0f, 0.82f}}};
+            const int sections = 4;
             for (int s = 0; s < sections; ++s) {
                 const float xa = -hx + 2.0f * hx * static_cast<float>(s) / sections;
                 const float xb = -hx + 2.0f * hx * static_cast<float>(s + 1) / sections;
-                const Color col = (s % 2 == 0) ? Color{0.70f, 0.08f, 0.06f} : Color{0.85f, 0.85f, 0.82f};
+                const Color col =
+                    (s % 2 == 0) ? Color{0.62f, 0.065f, 0.050f} : Color{0.78f, 0.79f, 0.76f};
                 for (int side = -1; side <= 1; side += 2) {
                     const float sz = static_cast<float>(side);
                     for (std::size_t k = 0; k + 1 < prof.size(); ++k) {
+                        const Color c_seg = (k == 0) ? curb_col : col;
                         const V3 a{xa, prof[k][1], sz * prof[k][0]};
                         const V3 b{xb, prof[k][1], sz * prof[k][0]};
                         const V3 cc{xb, prof[k + 1][1], sz * prof[k + 1][0]};
                         const V3 d{xa, prof[k + 1][1], sz * prof[k + 1][0]};
-                        mb.quad(xf.transform_point(a), xf.transform_point(b), xf.transform_point(cc),
-                                xf.transform_point(d), col, mat::Matte);
+                        mb.quad(xf.transform_point(a), xf.transform_point(b),
+                                xf.transform_point(cc), xf.transform_point(d), c_seg, mat::Matte);
                     }
                 }
             }
@@ -283,21 +458,57 @@ std::vector<Vertex> build_garage(const drift::Garage& g) {
                     const V3 cc{xe, prof[k + 1][1], prof[k + 1][0]};
                     const V3 d{xe, prof[k + 1][1], -prof[k + 1][0]};
                     mb.quad(xf.transform_point(a), xf.transform_point(b), xf.transform_point(cc),
-                            xf.transform_point(d), {0.6f, 0.6f, 0.58f}, mat::Matte);
+                            xf.transform_point(d), {0.35f, 0.36f, 0.37f}, mat::Matte);
                 }
             }
         }
     }
 
-    // Hanging fluorescent fixtures (below beam level, so they never intersect a beam).
+    // Hanging JIS Z 8210 white-ground directional aisle exit signs (通路誘導灯) at y = 2.74 m
+    // (strictly above the 2.60 m camera ceiling clamp).
+    for (const float sx : {-12.0f, 12.0f}) {
+        for (const float sz : {-9.25f, 9.25f}) {
+            const float px = 0.024f;
+            const char* txt = "\x03 \x01\x02 EXIT";
+            const float tw = static_cast<float>(font::text_width(txt)) * px;
+            const float hz_s = 0.5f * tw + 0.09f;
+            mb.box({sx, 2.74f, sz}, {0.032f, 0.135f, hz_s + 0.02f}, dark_steel, mat::Trim);
+            // Soft backlit white acrylic panel so emerald-green JIS glyphs stay crisp at distance.
+            mb.box({sx, 2.74f, sz}, {0.036f, 0.115f, hz_s}, {0.36f, 0.40f, 0.38f}, mat::Emissive);
+            const Color exit_green{0.01f, 0.22f, 0.07f};
+            mb.text(txt, {sx + 0.040f, 2.74f - 3.5f * px, sz + 0.5f * tw}, {0, 0, -1}, {0, 1, 0},
+                    px, exit_green, mat::Matte);
+            mb.text(txt, {sx - 0.040f, 2.74f - 3.5f * px, sz - 0.5f * tw}, {0, 0, 1}, {0, 1, 0},
+                    px, exit_green, mat::Matte);
+            for (const float dz_r : {-hz_s * 0.7f, hz_s * 0.7f}) {
+                mb.box({sx, 3.03f, sz + dz_r}, {0.008f, 0.16f, 0.008f}, galv, mat::Metal);
+            }
+        }
+    }
+
+    // Flared industrial double-tube FL40S fluorescent troffers (below beam level, zero intersect).
+    const Color enamel_white{0.58f, 0.60f, 0.62f};
+    const Color tube_cool{0.94f, 0.99f, 1.00f};
     for (std::size_t i = 0; i < g.lights.size(); ++i) {
         const V3 c = from_plan(g.lights[i].x, g.lights[i].y, 0.0f);
-        mb.box({c.x, 2.78f, c.z}, {0.65f, 0.03f, 0.11f}, {0.22f, 0.22f, 0.23f}, mat::Matte);
+        // Upper ballast spine + flared angled sheet-metal reflector wings.
+        mb.box({c.x, 2.81f, c.z}, {0.63f, 0.022f, 0.075f}, dark_steel, mat::Metal);
+        for (const float zs : {-1.0f, 1.0f}) {
+            mb.quad({c.x - 0.63f, 2.79f, c.z + zs * 0.065f},
+                    {c.x + 0.63f, 2.79f, c.z + zs * 0.065f},
+                    {c.x + 0.63f, 2.735f, c.z + zs * 0.135f},
+                    {c.x - 0.63f, 2.735f, c.z + zs * 0.135f}, enamel_white, mat::Matte);
+        }
+        // End G13 tombstone socket caps.
+        for (const float xs : {-0.615f, 0.615f}) {
+            mb.box({c.x + xs, 2.76f, c.z}, {0.020f, 0.042f, 0.115f}, dark_steel, mat::Trim);
+        }
+        // Twin cylindrical 1.2 m fluorescent tubes (fixture 13 uses flickering ballast material).
         const float m = (i == 13) ? mat::Flicker : mat::Emissive;
-        mb.box({c.x, 2.725f, c.z - 0.045f}, {0.6f, 0.025f, 0.025f}, {1.0f, 0.98f, 0.92f}, m);
-        mb.box({c.x, 2.725f, c.z + 0.045f}, {0.6f, 0.025f, 0.025f}, {1.0f, 0.98f, 0.92f}, m);
-        for (const float dx : {-0.5f, 0.5f}) {
-            mb.box({c.x + dx, 3.0f, c.z}, {0.008f, 0.19f, 0.008f}, {0.3f, 0.3f, 0.3f}, mat::Metal);
+        mb.tube({c.x, 2.730f, c.z - 0.048f}, {1, 0, 0}, {0, 1, 0}, 0.017f, 0.595f, 8, tube_cool, m);
+        mb.tube({c.x, 2.730f, c.z + 0.048f}, {1, 0, 0}, {0, 1, 0}, 0.017f, 0.595f, 8, tube_cool, m);
+        for (const float dx : {-0.50f, 0.50f}) {
+            mb.box({c.x + dx, 3.01f, c.z}, {0.008f, 0.18f, 0.008f}, galv, mat::Metal);
         }
     }
 
@@ -478,30 +689,6 @@ BodySection car_body_section(float x, float af, float ar) {
         s.pts[9 + k] = lerp(closed_top[k], open_tub[k], open);
     }
     return s;
-}
-
-void add_tube_segment(MeshBuilder& mb, V3 a, V3 b, float r0, float r1, int segs, Color col,
-                      float m) {
-    const V3 axis = normalize(b - a);
-    const V3 ref = std::abs(axis.y) < 0.9f ? V3{0, 1, 0} : V3{1, 0, 0};
-    const V3 u = normalize(cross(axis, ref));
-    const V3 v = cross(axis, u);
-    for (int i = 0; i < segs; ++i) {
-        const float a0 = 2.0f * kPiF * static_cast<float>(i) / static_cast<float>(segs);
-        const float a1 = 2.0f * kPiF * static_cast<float>(i + 1) / static_cast<float>(segs);
-        const V3 d0 = u * std::cos(a0) + v * std::sin(a0);
-        const V3 d1 = u * std::cos(a1) + v * std::sin(a1);
-        const V3 p00 = a + d0 * r0;
-        const V3 p10 = a + d1 * r0;
-        const V3 p11 = b + d1 * r1;
-        const V3 p01 = b + d0 * r1;
-        mb.vertex(p00, d0, col, m);
-        mb.vertex(p10, d1, col, m);
-        mb.vertex(p11, d1, col, m);
-        mb.vertex(p00, d0, col, m);
-        mb.vertex(p11, d1, col, m);
-        mb.vertex(p01, d0, col, m);
-    }
 }
 
 void add_tapered_bar(MeshBuilder& mb, V3 a, V3 b, V3 w_dir, float wa, float wb, V3 h_dir,
