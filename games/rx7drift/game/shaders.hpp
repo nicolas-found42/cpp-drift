@@ -431,11 +431,30 @@ fragment float4 scene_fs(VOut in [[stage_in]],
         const float fl = fu.params.z;
         emissive = mix(base * float3(1.0, 0.88, 0.72), base, fl) * (2.2 * fl);
         pure_emissive = true;
-    } else if (m == 8) {  // Kouki red tail/brake rings
+    } else if (m == 8) {  // Kouki KOITO 220-61859 circular red pillow-grid Fresnel tail/brake optics
         const float brk = fu.params.y;
-        const float3 crimson = float3(base.r, base.g * 0.42, base.b * 0.38);
-        emissive = crimson * (0.68 + 1.95 * brk);
-        pure_emissive = true;
+        const float az = abs(in.local_pos.z);
+        // Nearest circular crimson Kouki reflector center (|z| in {0.445, 0.540}, y = 0.764).
+        const float cz = (az < 0.492) ? 0.445 : 0.540;
+        const float2 d = float2(az - cz, in.local_pos.y - 0.764);
+        const float r_norm = saturate(length(d) / 0.039);
+        // Fine 4.2 mm rectangular pillow-grid micro-lens optics + concentric Fresnel rings (spirit_r_8).
+        const float fp_p = max(length(fwidth(d * 235.0)), 1e-3);
+        const float grid_w = 1.0 - smoothstep(0.25, 0.85, fp_p);
+        const float pillow =
+            mix(0.65, 0.45 + 0.55 * (0.5 + 0.5 * cos(d.x * 1450.0)) * (0.5 + 0.5 * cos(d.y * 1450.0)),
+                grid_w);
+        const float ring = 0.78 + 0.22 * cos(r_norm * 18.0);
+        const float core = exp(-r_norm * r_norm * 2.2);
+        const float rim = 1.0 - 0.48 * smoothstep(0.76, 1.0, r_norm);
+        const float optic = (0.48 + 0.85 * core) * pillow * ring * rim;
+        const float3 crimson = mix(float3(0.78, 0.015, 0.010), float3(1.0, 0.14, 0.03), core * (0.25 + 0.55 * brk));
+        base = float3(0.45, 0.012, 0.008) * pillow;
+        roughness = 0.10;
+        clearcoat = 1.0;
+        cc_roughness = 0.04;
+        env_scale = 1.15;
+        emissive = crimson * (0.62 + 2.25 * brk) * optic;
     } else if (m == 17) {  // center CHMSL brake strip
         const float brk = fu.params.y;
         if (brk > 0.02) {
@@ -504,14 +523,17 @@ fragment float4 scene_fs(VOut in [[stage_in]],
         if (in.local_pos.x > 1.0 && hl > 0.05) {
             emissive = float3(1.0, 0.42, 0.015) * (0.42 * hl * (0.65 + 0.55 * facet));
         }
-    } else if (m == 25) {  // crystal-clear curved acrylic cover lens (over recessed combo lamps)
-        base = float3(0.06, 0.07, 0.08);
+    } else if (m == 25) {  // curved acrylic lamp cover (clear front almond vs smoked rear Kouki)
+        const bool is_smoked = in.color.r < 0.5;
+        base = is_smoked ? float3(0.012, 0.010, 0.014) : float3(0.06, 0.07, 0.08);
         roughness = 0.03;
         clearcoat = 1.0;
         cc_roughness = 0.03;
-        env_scale = 1.75;
-        const float f_lens = f_schlick_scalar(ndv, 0.05);
-        out_alpha = clamp(mix(0.14, 0.72, f_lens) * in.alpha_scale, 0.12, 0.76);
+        env_scale = is_smoked ? 1.85 : 1.75;
+        const float f_lens = f_schlick_scalar(ndv, 0.055);
+        out_alpha = is_smoked
+                        ? clamp(mix(0.36, 0.88, f_lens) * in.alpha_scale, 0.34, 0.90)
+                        : clamp(mix(0.14, 0.72, f_lens) * in.alpha_scale, 0.12, 0.76);
     } else if (m == 4) {  // FD3S dual-lobe clearcoat automotive paint
         // Vertex colour acts as subtle shade multiplier so panel seams/crevices can darken cleanly.
         base = fu.paint_color.rgb * in.color;

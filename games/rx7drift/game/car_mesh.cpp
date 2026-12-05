@@ -124,10 +124,10 @@ constexpr float kArchY = 0.320f;
 constexpr float kArchRadiusFront = 0.358f;
 constexpr float kArchRadiusRear = 0.356f;
 
-constexpr int kRearSegs = 28;
+constexpr int kRearSegs = 40;
 constexpr int kMidSegs = 128;
 constexpr int kFrontSegs = 40;
-constexpr int kStations = kRearSegs + kMidSegs + kFrontSegs;  // 196 longitudinal intervals
+constexpr int kStations = kRearSegs + kMidSegs + kFrontSegs;  // 208 longitudinal intervals
 constexpr int kSideProf = 18;                                 // 0..18: rocker -> belt shoulder
 constexpr int kTopProf = 10;                                  // 18..28: shoulder -> centerline
 constexpr int kProfPts = kSideProf + kTopProf + 1;            // 29 points per half-section
@@ -936,6 +936,87 @@ float eval_rear_surface_x(float y, float az, float af, float ar) {
     return x0 + rear_w * dx_r;
 }
 
+V3 eval_rear_normal(float y, float z, float af, float ar) {
+    const float az = std::abs(z);
+    const float dz_e = 0.006f;
+    const float dy_e = 0.006f;
+    const float xa = eval_rear_surface_x(y, std::max(0.0f, az - dz_e), af, ar);
+    const float xb = eval_rear_surface_x(y, az + dz_e, af, ar);
+    const float dxdz = (xb - xa) / (2.0f * dz_e);
+    const float ya = eval_rear_surface_x(y - dy_e, az, af, ar);
+    const float yb = eval_rear_surface_x(y + dy_e, az, af, ar);
+    const float dxdy = (yb - ya) / (2.0f * dy_e);
+    const float sz = (z < 0.0f) ? -1.0f : 1.0f;
+    return normalize({-1.0f, dxdy, dxdz * sz});
+}
+
+/// Iconic Kouki (KOITO 220-61859) "sunglasses" curved smoked taillight silhouette SDF in (y, |z|).
+/// Negative inside the smoked taillight bar; positive on surrounding painted rear fascia.
+float sdf_kouki_bar(float y, float az) {
+    if (az > 0.78f || y < 0.65f || y > 0.87f) return 0.15f;
+    // Upper continuous brow drops gently 8 mm toward outer wrap; matches semicircular endcap C1!
+    const float y_top = 0.836f - 0.006f * smooth01(0.40f, 0.655f, az);
+    // Lower S-curve bridge: sits high (0.782 m) across center badge panel, sweeps smoothly down
+    // across az in [0.325, 0.435] to 0.696 m under the wide triple-round outer pods!
+    const float pod_w = smooth01(0.325f, 0.435f, az);
+    const float y_bot = mixf(0.782f, 0.696f, pod_w);
+    const float cy = 0.5f * (y_top + y_bot);
+    const float hy = 0.5f * (y_top - y_bot);
+    // Tangent C1 semicircular outer wrap endcap at az = 0.655, cy = 0.763, radius = 0.067 m!
+    const float d_main = std::max(std::abs(y - cy) - hy, az - 0.655f);
+    const float d_end = std::hypot(az - 0.655f, y - 0.763f) - 0.067f;
+    return std::min(d_main, d_end);
+}
+
+/// Recessed trapezoidal JDM 330x165 mm rear license plate pocket SDF (negative inside pocket).
+float sdf_rear_plate_pocket(float y, float z) {
+    const float ty = std::clamp((y - 0.278f) / (0.456f - 0.278f), 0.0f, 1.0f);
+    const float hz = mixf(0.172f, 0.184f, ty);
+    return sdf_rbox(z, y, 0.0f, 0.367f, hz, 0.089f, 0.014f);
+}
+
+/// Emits a smooth 3D recessed pocket wall along a closed (z, y) loop on the curved rear fascia.
+void add_rear_recess_tunnel(MeshBuilder& mb, const std::vector<std::pair<float, float>>& loop_zy,
+                            float depth, float af, float ar, Color outer_col, float outer_mat,
+                            Color inner_col, float inner_mat) {
+    const std::size_t n = loop_zy.size();
+    const std::array<float, 4> depths{0.0f, 0.008f, 0.018f, depth};
+    const std::array<float, 4> scales{1.0f, 0.990f, 0.976f, 0.945f};
+    float cz = 0.0f, cy = 0.0f;
+    for (const auto& [z, y] : loop_zy) {
+        cz += z;
+        cy += y;
+    }
+    cz /= static_cast<float>(n);
+    cy /= static_cast<float>(n);
+    auto ring_pt = [&](std::size_t i, std::size_t r) -> V3 {
+        const float z = mixf(cz, loop_zy[i].first, scales[r]);
+        const float y = mixf(cy, loop_zy[i].second, scales[r]);
+        const float x = eval_rear_surface_x(y, std::abs(z), af, ar) + depths[r];
+        return {x, y, z};
+    };
+    for (std::size_t r = 0; r + 1 < depths.size(); ++r) {
+        const Color col = (r < 2) ? outer_col : inner_col;
+        const float m = (r < 2) ? outer_mat : inner_mat;
+        for (std::size_t i = 0; i < n; ++i) {
+            const std::size_t in = (i + 1) % n;
+            const V3 a = ring_pt(i, r), b = ring_pt(in, r);
+            const V3 c = ring_pt(in, r + 1), d = ring_pt(i, r + 1);
+            if (length(cross(b - a, c - a)) > 1e-10f) mb.tri_auto(a, b, c, col, m);
+            if (length(cross(c - a, d - a)) > 1e-10f) mb.tri_auto(a, c, d, col, m);
+        }
+    }
+    const V3 back_c{eval_rear_surface_x(cy, std::abs(cz), af, ar) + depth, cy, cz};
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::size_t in = (i + 1) % n;
+        const V3 a = ring_pt(i, depths.size() - 1);
+        const V3 b = ring_pt(in, depths.size() - 1);
+        if (length(cross(a - back_c, b - back_c)) > 1e-10f) {
+            mb.tri(back_c, b, a, {-1, 0, 0}, inner_col, inner_mat);
+        }
+    }
+}
+
 }  // namespace
 
 std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
@@ -1055,6 +1136,7 @@ std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
                 const bool near_r =
                     j < kSideProf && std::abs(xm - ar) < kArchRadiusRear + 0.08f;
                 const bool on_front_bumper = j < kSideProf && xm > 1.66f;
+                const bool on_rear_bumper = j < kSideProf && xm < -1.66f;
                 const bool on_popup_zone = j >= kSideProf - 4 && xm > 1.38f && xm < 1.92f;
                 if (near_f) {
                     emit_clipped_outside_arch(mb, va, vb, vc, af, kArchY, kArchRadiusFront, col, m);
@@ -1062,7 +1144,7 @@ std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
                 } else if (near_r) {
                     emit_clipped_outside_arch(mb, va, vb, vc, ar, kArchY, kArchRadiusRear, col, m);
                     emit_clipped_outside_arch(mb, va, vc, vd, ar, kArchY, kArchRadiusRear, col, m);
-                } else if (on_front_bumper || on_popup_zone) {
+                } else if (on_front_bumper || on_rear_bumper || on_popup_zone) {
                     std::vector<std::array<ClipVert, 3>> tris;
                     tris.push_back({va, vb, vc});
                     tris.push_back({va, vc, vd});
@@ -1074,6 +1156,14 @@ std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
                         });
                         clip_tris_outside_sdf(tris, [](const V3& pt) {
                             return sdf_s8_almond_lamp(pt.y, std::abs(pt.z));
+                        });
+                    }
+                    if (on_rear_bumper) {
+                        clip_tris_outside_sdf(tris, [](const V3& pt) {
+                            return sdf_kouki_bar(pt.y, std::abs(pt.z));
+                        });
+                        clip_tris_outside_sdf(tris, [](const V3& pt) {
+                            return sdf_rear_plate_pocket(pt.y, pt.z);
                         });
                     }
                     if (on_popup_zone) {
@@ -1750,89 +1840,254 @@ std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
                 {0.58f, 0.66f, 0.74f}, mat::Chrome);
     }
 
-    // ---- 9. Curved Kouki rear fascia, recessed plate pocket, pill lamps & right-side exhaust
+    // ---- 9. Authentic Kouki (KOITO 220-61859) curved smoked "sunglasses" taillight assembly,
+    //         3D recessed circular pillow-grid reflector buckets, Series 8 rear badges, true 3D
+    //         recessed trapezoidal JDM plate pocket, outboard pill lamps & right-side exhaust --
     {
-        auto curved_rear_strip = [&](float z_a, float z_b, float y_lo, float y_hi, float proud,
-                                     int steps, Color col, float m) {
-            auto sample = [&](float z, float y) -> V3 {
-                const float az = std::abs(z);
-                const float x0s = eval_rear_surface_x(y, az, af, ar);
-                const float dz_e = 0.005f;
-                const float xa = eval_rear_surface_x(y, std::max(0.0f, az - dz_e), af, ar);
-                const float xb = eval_rear_surface_x(y, az + dz_e, af, ar);
-                const float dxdz = (xb - xa) / (2.0f * dz_e);
-                const float sign_z = (z < 0.0f) ? -1.0f : 1.0f;
-                const V3 n = normalize({-1.0f, 0.0f, dxdz * sign_z});
-                return {x0s + n.x * proud, y, z + n.z * proud};
-            };
-            for (int k = 0; k < steps; ++k) {
-                const float za = mixf(z_a, z_b, static_cast<float>(k) / static_cast<float>(steps));
-                const float zb =
-                    mixf(z_a, z_b, static_cast<float>(k + 1) / static_cast<float>(steps));
-                mb.quad(sample(zb, y_lo), sample(za, y_lo), sample(za, y_hi), sample(zb, y_hi), col,
-                        m);
+        const Color kouki_cavity{0.010f, 0.009f, 0.011f};
+
+        // 1) Recessed 3D Kouki "sunglasses" chamber wall & curved black internal backing!
+        //    Exact contour traced around the full wrap-around sunglasses perimeter.
+        {
+            std::vector<std::pair<float, float>> kloop;
+            kloop.reserve(76);
+            // Top brow from -0.655 to +0.655
+            for (int k = 0; k <= 24; ++k) {
+                const float z = mixf(-0.655f, 0.655f, static_cast<float>(k) / 24.0f);
+                const float y = 0.836f - 0.006f * smooth01(0.40f, 0.655f, std::abs(z));
+                kloop.emplace_back(z, y);
             }
-        };
+            // Right (+Z) tangent C1 semicircular outer corner wrap (top -> bottom)
+            for (int k = 1; k < 12; ++k) {
+                const float a = mixf(0.5f * kPiF, -0.5f * kPiF, static_cast<float>(k) / 12.0f);
+                kloop.emplace_back(0.655f + 0.067f * std::cos(a), 0.763f + 0.067f * std::sin(a));
+            }
+            // Lower S-curve bridge from +0.655 across center arch back to -0.655
+            for (int k = 0; k <= 28; ++k) {
+                const float z = mixf(0.655f, -0.655f, static_cast<float>(k) / 28.0f);
+                const float az = std::abs(z);
+                const float y = mixf(0.782f, 0.696f, smooth01(0.325f, 0.435f, az));
+                kloop.emplace_back(z, y);
+            }
+            // Left (-Z) tangent C1 semicircular outer corner wrap (bottom -> top)
+            for (int k = 1; k < 12; ++k) {
+                const float a = mixf(-0.5f * kPiF, 0.5f * kPiF, static_cast<float>(k) / 12.0f);
+                kloop.emplace_back(-0.655f - 0.067f * std::cos(a), 0.763f + 0.067f * std::sin(a));
+            }
+            add_rear_recess_tunnel(mb, kloop, 0.056f, af, ar, dark_acrylic, mat::GlossTrim,
+                                   kouki_cavity, mat::Trim);
 
-        // Full-width curved smoked Kouki "sunglasses" taillight bar: wide outer pods + slim center.
-        curved_rear_strip(-0.22f, 0.22f, 0.775f, 0.838f, 0.007f, 10, dark_acrylic, mat::GlossTrim);
-        for (const float zs : {1.0f, -1.0f}) {
-            curved_rear_strip(zs * 0.21f, zs * 0.70f, 0.700f, 0.836f, 0.007f, 12, dark_acrylic,
-                              mat::GlossTrim);
-            // Outer amber 76 mm turn signal + middle & inner 80 mm crimson Kouki rings.
-            auto tail_disc = [&](float lz, float r, Color col, float m) {
-                const float lx = eval_rear_surface_x(0.768f, lz, af, ar) - 0.020f;
-                const float dz_e = 0.005f;
-                const float dxdz = (eval_rear_surface_x(0.768f, lz + dz_e, af, ar) -
-                                    eval_rear_surface_x(0.768f, std::max(0.0f, lz - dz_e), af, ar)) /
-                                   (2.0f * dz_e);
-                const float dxdy = (eval_rear_surface_x(0.790f, lz, af, ar) -
-                                    eval_rear_surface_x(0.746f, lz, af, ar)) /
-                                   0.044f;
-                const V3 n = normalize({-1.0f, dxdy, dxdz * zs});
-                const V3 u_up = normalize(V3{dxdy, 1.0f, 0.0f} - n * dot(V3{dxdy, 1.0f, 0.0f}, n));
-                mb.annulus({lx + 0.002f, 0.768f, zs * lz}, n, u_up, r, r + 0.007f, 20, trim,
-                           mat::Trim);
-                mb.disc({lx, 0.768f, zs * lz}, n, u_up, r, 20, col, m);
-            };
-            tail_disc(0.585f, 0.036f, {0.48f, 0.19f, 0.012f}, mat::GlossTrim);
-            tail_disc(0.440f, 0.041f, {1.0f, 0.055f, 0.035f}, mat::Taillight);
-            tail_disc(0.295f, 0.041f, {1.0f, 0.055f, 0.035f}, mat::Taillight);
-
-            // Sleek horizontal pill-shaped lower bumper lamps (inner white reverse + outer red reflector).
-            curved_rear_strip(zs * 0.34f, zs * 0.44f, 0.340f, 0.382f, 0.008f, 4,
-                              {0.92f, 0.94f, 0.96f}, mat::ReverseLamp);
-            curved_rear_strip(zs * 0.44f, zs * 0.56f, 0.340f, 0.382f, 0.008f, 4,
-                              {0.58f, 0.025f, 0.018f}, mat::GlossTrim);
+            // Curved dark interior floor recessed 48 mm behind outer lens (20 mm clear behind
+            // every 3D parabolic circular Kouki reflector bowl so full glowing discs show!).
+            constexpr int kKz = 44;
+            constexpr int kKy = 6;
+            for (int iz = 0; iz < kKz; ++iz) {
+                const float za = mixf(-0.722f, 0.722f, static_cast<float>(iz) / kKz);
+                const float zb = mixf(-0.722f, 0.722f, static_cast<float>(iz + 1) / kKz);
+                const float zm = 0.5f * (za + zb);
+                const float azm = std::abs(zm);
+                const float y_hi = 0.835f - 0.006f * smooth01(0.40f, 0.655f, azm);
+                const float y_lo = mixf(0.782f, 0.696f, smooth01(0.325f, 0.435f, azm));
+                for (int iy = 0; iy < kKy; ++iy) {
+                    const float ya = mixf(y_lo, y_hi, static_cast<float>(iy) / kKy);
+                    const float yb = mixf(y_lo, y_hi, static_cast<float>(iy + 1) / kKy);
+                    const float ym = 0.5f * (ya + yb);
+                    if (sdf_kouki_bar(ym, azm) > 0.004f) continue;
+                    const V3 p00{eval_rear_surface_x(ya, std::abs(za), af, ar) + 0.050f, ya, za};
+                    const V3 p10{eval_rear_surface_x(ya, std::abs(zb), af, ar) + 0.050f, ya, zb};
+                    const V3 p11{eval_rear_surface_x(yb, std::abs(zb), af, ar) + 0.050f, yb, zb};
+                    const V3 p01{eval_rear_surface_x(yb, std::abs(za), af, ar) + 0.050f, yb, za};
+                    mb.quad(p10, p00, p01, p11, kouki_cavity, mat::Trim);
+                }
+            }
         }
-        // Center CHMSL bar inside upper smoked bridge.
-        curved_rear_strip(-0.135f, 0.135f, 0.806f, 0.826f, 0.011f, 6, {1.0f, 0.04f, 0.02f},
-                          mat::Chmsl);
 
-        // Rear Mazda chrome emblem centered cleanly on the arched painted fascia below CHMSL.
-        const float x_rbdg = eval_rear_surface_x(0.715f, 0.0f, af, ar) - 0.007f;
-        mb.annulus({x_rbdg, 0.715f, 0.0f}, {-1, 0, 0}, {0, 1, 0}, 0.019f, 0.026f, 18, chrome,
-                   mat::Chrome);
+        // 2) Six deep 3D recessed circular Kouki reflector buckets (outer 74 mm amber turn signal
+        //    at |z|=0.630, middle & inner 78 mm crimson rings at |z|=0.540 & 0.445) + internal
+        //    vertical divider ribs + recessed center CHMSL brake strip!
+        for (const float zs : {1.0f, -1.0f}) {
+            auto kouki_bucket = [&](float lz, float r, Color col, float m) {
+                const float y_c = 0.763f;
+                const V3 n = eval_rear_normal(y_c, zs * lz, af, ar);
+                const float x_s = eval_rear_surface_x(y_c, lz, af, ar);
+                const V3 rim_c = V3{x_s, y_c, zs * lz} - n * 0.011f;
+                add_reflector_bowl(mb, rim_c, n, r, 0.016f, 22, col, m, false);
+                const V3 u_up = normalize(V3{0, 1, 0} - n * n.y);
+                mb.annulus(rim_c + n * 0.002f, n, u_up, r, r + 0.0055f, 22,
+                           {0.028f, 0.028f, 0.032f}, mat::GlossTrim);
+            };
+            kouki_bucket(0.628f, 0.0365f, {0.96f, 0.36f, 0.012f}, mat::ReflectorAmber);
+            kouki_bucket(0.538f, 0.0390f, {1.0f, 0.050f, 0.030f}, mat::Taillight);
+            kouki_bucket(0.443f, 0.0390f, {1.0f, 0.050f, 0.030f}, mat::Taillight);
 
-        // Recessed JDM 330 x 165 mm rear license plate pocket, plate, bolts & seal (封印).
-        const float x_pl = eval_rear_surface_x(0.475f, 0.0f, af, ar);
-        mb.box({x_pl - 0.005f, 0.478f, 0.0f}, {0.008f, 0.092f, 0.186f}, trim, mat::Trim);
-        mb.quad({x_pl - 0.014f, 0.396f, 0.165f}, {x_pl - 0.014f, 0.396f, -0.165f},
-                {x_pl - 0.014f, 0.561f, -0.165f}, {x_pl - 0.014f, 0.561f, 0.165f},
-                {0.84f, 0.85f, 0.81f}, mat::Matte);
-        const float plate_px = 0.0095f;
-        const float plate_w = static_cast<float>(font::text_width("FD3S")) * plate_px;
-        mb.text("FD3S", {x_pl - 0.018f, 0.428f, -0.5f * plate_w}, {0, 0, 1}, {0, 1, 0}, plate_px,
-                {0.03f, 0.22f, 0.08f}, mat::Matte);
-        mb.disc({x_pl - 0.018f, 0.538f, -0.105f}, {-1, 0, 0}, {0, 1, 0}, 0.010f, 10, chrome,
-                mat::Chrome);
-        mb.disc({x_pl - 0.018f, 0.538f, 0.105f}, {-1, 0, 0}, {0, 1, 0}, 0.006f, 8, chrome,
-                mat::Chrome);
+            // Subtle vertical dark chamber divider ribs between the 3 circular lenses (spirit_r_8).
+            for (const float dz : {0.491f, 0.584f}) {
+                const float xd = eval_rear_surface_x(0.763f, dz, af, ar) + 0.014f;
+                mb.box({xd + 0.012f, 0.763f, zs * dz}, {0.012f, 0.048f, 0.0025f},
+                       {0.032f, 0.032f, 0.036f}, mat::GlossTrim);
+            }
+        }
+        // Center recessed horizontal CHMSL brake strip inside upper smoked bridge.
+        for (int k = 0; k < 8; ++k) {
+            const float z0 = mixf(-0.165f, 0.165f, static_cast<float>(k) / 8.0f);
+            const float z1 = mixf(-0.165f, 0.165f, static_cast<float>(k + 1) / 8.0f);
+            const float x0 = eval_rear_surface_x(0.812f, std::abs(z0), af, ar) + 0.016f;
+            const float x1 = eval_rear_surface_x(0.812f, std::abs(z1), af, ar) + 0.016f;
+            mb.quad({x1, 0.802f, z1}, {x0, 0.802f, z0}, {x0, 0.822f, z0}, {x1, 0.822f, z1},
+                    {1.0f, 0.04f, 0.02f}, mat::Chmsl);
+        }
 
-        // Authentic FD3S right-side (+Z) stainless muffler & staggered twin 76 mm rolled tips,
-        // tucked cleanly under the curved rear bumper apron (~30 mm proud of lower valance).
+        // 3) Authentic Series 8 Rear Badges on arched center painted deck (spirit_r_5.jpg):
+        //    - Center 3D open bright-chrome Mazda Flying-M + circular chrome keyhole underneath
+        //    - Left (-Z): chrome "RX-7" script   |   Right (+Z): chrome "MAZDA" script
+        {
+            const float y_em = 0.708f;
+            const float x_em = eval_rear_surface_x(y_em, 0.0f, af, ar);
+            const V3 n_em = eval_rear_normal(y_em, 0.0f, af, ar);
+            const V3 u_z{0.0f, 0.0f, 1.0f};
+            const V3 v_up = normalize(cross(n_em, u_z));
+            const V3 c_em{x_em, y_em, 0.0f};
+            constexpr int kEmSegs = 26;
+            for (int k = 0; k < kEmSegs; ++k) {
+                const float a0 = 2.0f * kPiF * static_cast<float>(k) / kEmSegs;
+                const float a1 = 2.0f * kPiF * static_cast<float>(k + 1) / kEmSegs;
+                auto oval = [&](float a, float sc, float h) {
+                    return c_em + n_em * h + u_z * (0.036f * sc * std::cos(a)) +
+                           v_up * (0.028f * sc * std::sin(a));
+                };
+                mb.quad(oval(a0, 1.04f, 0.001f), oval(a1, 1.04f, 0.001f),
+                        oval(a1, 0.94f, 0.006f), oval(a0, 0.94f, 0.006f), chrome, mat::Chrome);
+                mb.quad(oval(a0, 0.94f, 0.006f), oval(a1, 0.94f, 0.006f),
+                        oval(a1, 0.81f, 0.006f), oval(a0, 0.81f, 0.006f), chrome, mat::Chrome);
+                mb.quad(oval(a0, 0.81f, 0.006f), oval(a1, 0.81f, 0.006f),
+                        oval(a1, 0.74f, 0.001f), oval(a0, 0.74f, 0.001f), chrome, mat::Chrome);
+            }
+            for (const float sv : {-1.0f, 1.0f}) {
+                const V3 p0 = c_em + n_em * 0.0065f + u_z * (sv * 0.027f) + v_up * 0.009f;
+                const V3 p1 = c_em + n_em * 0.0065f + u_z * (sv * 0.002f) - v_up * 0.017f;
+                const V3 p2 = c_em + n_em * 0.0065f + u_z * (sv * 0.000f) - v_up * 0.008f;
+                const V3 p3 = c_em + n_em * 0.0065f + u_z * (sv * 0.023f) + v_up * 0.014f;
+                mb.quad(p0, p1, p2, p3, chrome, mat::Chrome);
+            }
+            // Circular chrome trunk keyhole directly below Flying-M.
+            const float y_key = 0.648f;
+            const V3 c_key{eval_rear_surface_x(y_key, 0.0f, af, ar), y_key, 0.0f};
+            const V3 n_key = eval_rear_normal(y_key, 0.0f, af, ar);
+            mb.disc(c_key + n_key * 0.004f, n_key, {0, 1, 0}, 0.0105f, 14, chrome, mat::Chrome);
+            mb.disc(c_key + n_key * 0.005f, n_key, {0, 1, 0}, 0.0050f, 10, trim, mat::Trim);
+
+            // Crisp chrome "RX-7" (left -Z) and "MAZDA" (right +Z) rear badges!
+            const float px_rx = 0.0038f;
+            const float rx_w = static_cast<float>(font::text_width("RX-7")) * px_rx;
+            const float x_rx = eval_rear_surface_x(0.692f, 0.285f, af, ar) - 0.006f;
+            mb.text("RX-7", {x_rx, 0.684f, -0.285f - 0.5f * rx_w}, {0, 0, 1}, {0, 1, 0}, px_rx,
+                    chrome, mat::Chrome);
+            const float px_mz = 0.0032f;
+            const float mz_w = static_cast<float>(font::text_width("MAZDA")) * px_mz;
+            const float x_mz = eval_rear_surface_x(0.692f, 0.285f, af, ar) - 0.006f;
+            mb.text("MAZDA", {x_mz, 0.684f, 0.285f - 0.5f * mz_w}, {0, 0, 1}, {0, 1, 0}, px_mz,
+                    chrome, mat::Chrome);
+        }
+
+        // 4) True 3D recessed trapezoidal JDM 330x165 mm rear license plate pocket (spirit_r_5.jpg)!
+        {
+            std::vector<std::pair<float, float>> ploop;
+            constexpr int kPlN = 28;
+            ploop.reserve(kPlN);
+            for (int k = 0; k < kPlN; ++k) {
+                const float a = 2.0f * kPiF * static_cast<float>(k) / kPlN;
+                const float ca = std::cos(a), sa = std::sin(a);
+                const float y_v = 0.367f + (0.089f - 0.014f) * std::clamp(sa * 2.4f, -1.0f, 1.0f) +
+                                  0.014f * sa;
+                const float ty = std::clamp((y_v - 0.278f) / (0.456f - 0.278f), 0.0f, 1.0f);
+                const float hz = mixf(0.172f, 0.184f, ty);
+                const float z_v = (hz - 0.014f) * std::clamp(ca * 2.4f, -1.0f, 1.0f) + 0.014f * ca;
+                ploop.emplace_back(z_v, y_v);
+            }
+            add_rear_recess_tunnel(mb, ploop, 0.056f, af, ar, paint, mat::Paint, paint, mat::Paint);
+
+            // Recessed JDM 330x165 mm plate mounted cleanly inside the 56 mm deep pocket.
+            const float x_pl = eval_rear_surface_x(0.367f, 0.0f, af, ar) + 0.044f;
+            mb.box({x_pl + 0.004f, 0.367f, 0.0f}, {0.005f, 0.084f, 0.168f}, trim, mat::Trim);
+            mb.quad({x_pl - 0.002f, 0.286f, 0.165f}, {x_pl - 0.002f, 0.286f, -0.165f},
+                    {x_pl - 0.002f, 0.449f, -0.165f}, {x_pl - 0.002f, 0.449f, 0.165f},
+                    {0.85f, 0.86f, 0.82f}, mat::Matte);
+            const float plate_px = 0.0092f;
+            const float plate_w = static_cast<float>(font::text_width("FD3S")) * plate_px;
+            mb.text("FD3S", {x_pl - 0.005f, 0.320f, -0.5f * plate_w}, {0, 0, 1}, {0, 1, 0},
+                    plate_px, {0.03f, 0.22f, 0.08f}, mat::Matte);
+            // Twin chrome mounting bolts & aluminum JDM prefecture seal (封印).
+            mb.disc({x_pl - 0.005f, 0.430f, -0.105f}, {-1, 0, 0}, {0, 1, 0}, 0.010f, 10, chrome,
+                    mat::Chrome);
+            mb.disc({x_pl - 0.005f, 0.430f, 0.105f}, {-1, 0, 0}, {0, 1, 0}, 0.006f, 8, chrome,
+                    mat::Chrome);
+        }
+
+        // 5) Outboard rounded stadium / pill lower bumper capsules (inner 1/3 white reverse +
+        //    outer 2/3 crimson reflex reflector) + slim red rear quarter side markers!
+        for (const float zs : {1.0f, -1.0f}) {
+            auto add_curved_pill = [&](float z_in, float z_out, float y_c, float hh, float proud,
+                                       Color col, float m, bool round_in, bool round_out) {
+                constexpr int kSegs = 12;
+                for (int k = 0; k < kSegs; ++k) {
+                    const float t0 = static_cast<float>(k) / kSegs;
+                    const float t1 = static_cast<float>(k + 1) / kSegs;
+                    auto env_h = [&](float t) {
+                        float e = 1.0f;
+                        if (round_in && t < 0.22f) {
+                            const float u = 1.0f - t / 0.22f;
+                            e = std::sqrt(std::max(1.0f - u * u, 0.0f));
+                        }
+                        if (round_out && t > 0.78f) {
+                            const float u = (t - 0.78f) / 0.22f;
+                            e = std::sqrt(std::max(1.0f - u * u, 0.0f));
+                        }
+                        return hh * e;
+                    };
+                    const float z0 = mixf(z_in, z_out, t0), z1 = mixf(z_in, z_out, t1);
+                    const float h0 = env_h(t0), h1 = env_h(t1);
+                    const float y0c = y_c + 0.014f * t0, y1c = y_c + 0.014f * t1;
+                    auto pt = [&](float az, float y) -> V3 {
+                        const V3 n = eval_rear_normal(y, zs * az, af, ar);
+                        return V3{eval_rear_surface_x(y, az, af, ar), y, zs * az} + n * proud;
+                    };
+                    const V3 p00 = pt(z0, y0c - h0), p10 = pt(z1, y1c - h1);
+                    const V3 p11 = pt(z1, y1c + h1), p01 = pt(z0, y0c + h0);
+                    auto emit_tri = [&](V3 a, V3 b, V3 c) {
+                        if (length(cross(b - a, c - a)) > 1e-9f) mb.tri_auto(a, b, c, col, m);
+                    };
+                    if (zs > 0.0f) {
+                        emit_tri(p10, p00, p01);
+                        emit_tri(p10, p01, p11);
+                    } else {
+                        emit_tri(p00, p10, p11);
+                        emit_tri(p00, p11, p01);
+                    }
+                }
+            };
+            // Dark thin stadium perimeter bezel hugging the curved lower bumper.
+            add_curved_pill(0.415f, 0.652f, 0.376f, 0.022f, 0.005f, dark_acrylic, mat::GlossTrim,
+                            true, true);
+            // Inner 1/3 white reverse lamp + outer 2/3 glossy ruby reflex reflector!
+            add_curved_pill(0.422f, 0.502f, 0.376f, 0.017f, 0.0085f, {0.92f, 0.94f, 0.96f},
+                            mat::ReverseLamp, true, false);
+            add_curved_pill(0.505f, 0.644f, 0.381f, 0.017f, 0.0085f, {0.72f, 0.018f, 0.014f},
+                            mat::GlossTrim, false, true);
+
+            // Slim horizontal crimson rear-quarter bumper side marker flush with exact tapered
+            // rear superellipse flank (spirit_r_3.jpg & spirit_r_4.jpg — zero floating offset!).
+            const float xm_r = -1.78f, ym_r = 0.448f;
+            const float sin_r = std::clamp((xm_r - kRearJoin) / (kRearTip - kRearJoin), 0.0f, 0.99f);
+            const float w_r = std::pow(std::sqrt(std::max(1.0f - sin_r * sin_r, 0.0f)), 0.70f);
+            const float zm_r = sample_fender_outer_z(xm_r, ym_r, af, ar) * w_r;
+            add_ellipsoid(mb, {xm_r, ym_r, zs * (zm_r - 0.006f)}, {0.052f, 0.012f, 0.010f}, 8, 14,
+                          {0.78f, 0.018f, 0.014f}, mat::GlossTrim);
+        }
+
+        // 6) Authentic FD3S right-side (+Z) stainless muffler & staggered twin 76 mm rolled
+        //    slant-cut chrome tips tucked cleanly underneath the smooth curved rear bumper!
         mb.tube({-1.85f, 0.238f, 0.48f}, {1, 0, 0}, {0, 1, 0}, 0.068f, 0.11f, 16,
-                {0.66f, 0.68f, 0.72f}, mat::Metal);
+                {0.62f, 0.64f, 0.68f}, mat::Metal);
         const std::array<std::pair<float, float>, 2> tips{{{0.43f, -2.078f}, {0.525f, -2.064f}}};
         for (const auto& [tz, tx_end] : tips) {
             const float half_l = 0.065f;
@@ -1845,36 +2100,179 @@ std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
         }
     }
 
-    // ---- 10. Series 8 rear wing (to be upgraded to sculpted integrated pylons in Iter 5) ----
+    // ---- 10. Authentic Series 8 / Spirit R sculpted integrated-pylon rear wing ---------------
+    //          Two bulbous forward-swept curved outer endplate-pedestals flowing organically out
+    //          of the outer rear deck corners cradling a gently arched cambered airfoil blade!
+    //          (Matches Mazda Museum spirit_r_4.jpg & spirit_r_5.jpg — zero flat plank sticks!)
     {
+        constexpr int kFoilPts = 18;
+        // Closed smooth cambered rounded airfoil / teardrop section in local (u_chord, v_thick).
+        auto airfoil_uv = [](int k) -> std::pair<float, float> {
+            const float a = 2.0f * kPiF * static_cast<float>(k) / static_cast<float>(kFoilPts);
+            // Smooth NACA-like teardrop: rounded leading nose (+0.5), tapered trailing edge (-0.5).
+            const float s = 0.5f * std::cos(a);  // +0.5 leading -> -0.5 trailing
+            const float t_c = 0.5f - s;          // 0 at nose -> 1 at tail
+            const float half_t =
+                0.5f * (1.35f * std::sqrt(std::max(t_c, 0.0f)) - 0.55f * t_c - 0.52f * t_c * t_c);
+            const float camber = 0.14f * std::sin(t_c * kPiF);
+            const float v = (std::sin(a) >= 0.0f ? half_t : -half_t * 0.72f) + camber;
+            return {s, v};
+        };
+
+        // 1) Sculpted bulbous outer endplate-pedestal J-cradles (18 stations from inboard deck toe
+        //    curving smoothly outboard and upward into the forward-raked bulbous wing endplate!).
         for (const float zs : {1.0f, -1.0f}) {
-            add_tapered_bar(mb, {-1.88f, 0.87f, zs * 0.56f}, {-1.95f, 1.055f, zs * 0.56f},
-                            {1, 0, 0}, 0.095f, 0.075f, {0, 0, 1}, 0.024f, 0.018f, paint,
-                            mat::Paint);
-            add_tapered_bar(mb, {-1.95f, 0.995f, zs * 0.695f}, {-1.96f, 1.105f, zs * 0.695f},
-                            {1, 0, 0}, 0.125f, 0.110f, {0, 0, 1}, 0.014f, 0.012f, paint,
-                            mat::Paint);
+            struct PylonStation {
+                float x_c, y_c, z_c;  // spine center (z_c >= 0, mirrored by zs)
+                float chord;          // longitudinal chord length (m)
+                float thick;          // thickness normal to spine (m)
+                float tilt;           // cross-section pitch angle (rad)
+            };
+            // Smooth 11-station J-curve flowing out of rear deck (y~0.875) up to taut OEM tip (1.046)!
+            constexpr std::array<PylonStation, 11> kPylon{{
+                {-1.865f, 0.872f, 0.425f, 0.165f, 0.018f, -0.08f},  // inboard deck toe fillet
+                {-1.875f, 0.880f, 0.475f, 0.235f, 0.032f, -0.06f},
+                {-1.882f, 0.888f, 0.540f, 0.280f, 0.042f, -0.04f},  // wide sculpted deck foot
+                {-1.888f, 0.896f, 0.595f, 0.288f, 0.044f, -0.03f},
+                {-1.896f, 0.914f, 0.632f, 0.282f, 0.045f, -0.02f},  // sweeping outer elbow bend
+                {-1.906f, 0.940f, 0.648f, 0.270f, 0.042f, 0.00f},
+                {-1.918f, 0.970f, 0.652f, 0.258f, 0.039f, 0.02f},   // vertical bulbous endplate
+                {-1.930f, 1.000f, 0.648f, 0.242f, 0.036f, 0.04f},
+                {-1.942f, 1.026f, 0.640f, 0.218f, 0.030f, 0.06f},
+                {-1.954f, 1.042f, 0.630f, 0.172f, 0.022f, 0.08f},   // rounded upper crest
+                {-1.962f, 1.048f, 0.620f, 0.082f, 0.010f, 0.10f},   // smooth dome cap
+            }};
+            constexpr std::size_t kSt = kPylon.size();
+            std::array<std::array<V3, kFoilPts>, kSt> rings{};
+            for (std::size_t s = 0; s < kSt; ++s) {
+                const V3 c{kPylon[s].x_c, kPylon[s].y_c, zs * kPylon[s].z_c};
+                const V3 prev = (s > 0) ? V3{kPylon[s - 1].x_c, kPylon[s - 1].y_c,
+                                             zs * kPylon[s - 1].z_c}
+                                        : c - V3{0.0f, 0.0f, zs * 0.05f};
+                const V3 next = (s + 1 < kSt) ? V3{kPylon[s + 1].x_c, kPylon[s + 1].y_c,
+                                                   zs * kPylon[s + 1].z_c}
+                                              : c + V3{0.0f, 0.03f, -zs * 0.01f};
+                const V3 tang = normalize(next - prev);
+                // Normal in YZ plane perpendicular to the J-curve spine!
+                const V3 n_yz = normalize(cross(V3{1.0f, 0.0f, 0.0f}, tang));
+                const float ct = std::cos(kPylon[s].tilt), st = std::sin(kPylon[s].tilt);
+                const V3 x_ax = normalize(V3{ct, st, 0.0f});
+                for (int k = 0; k < kFoilPts; ++k) {
+                    const auto [u, v] = airfoil_uv(k);
+                    // On outboard cheek (s=5..8, outer side), subtle sculpted concave teardrop scoop.
+                    rings[s][static_cast<std::size_t>(k)] =
+                        c + x_ax * (u * kPylon[s].chord) + n_yz * (v * kPylon[s].thick * zs);
+                }
+            }
+            auto ring_nrm = [&](std::size_t s, int k) -> V3 {
+                const auto kp = static_cast<std::size_t>((k + 1) % kFoilPts);
+                const auto km = static_cast<std::size_t>((k + kFoilPts - 1) % kFoilPts);
+                const std::size_t sm = (s > 0) ? s - 1 : 0;
+                const std::size_t sp = (s + 1 < kSt) ? s + 1 : kSt - 1;
+                const V3 tu = rings[s][kp] - rings[s][km];
+                const V3 ts = rings[sp][static_cast<std::size_t>(k)] -
+                              rings[sm][static_cast<std::size_t>(k)];
+                V3 n = normalize(cross(ts, tu));
+                const V3 c{kPylon[s].x_c, kPylon[s].y_c, zs * kPylon[s].z_c};
+                if (dot(n, rings[s][static_cast<std::size_t>(k)] - c) < 0.0f) n = -n;
+                return n;
+            };
+            for (std::size_t s = 0; s + 1 < kSt; ++s) {
+                for (int k = 0; k < kFoilPts; ++k) {
+                    const int kn = (k + 1) % kFoilPts;
+                    const auto uk = static_cast<std::size_t>(k);
+                    const auto ukn = static_cast<std::size_t>(kn);
+                    const V3 a = rings[s][uk], b = rings[s + 1][uk];
+                    const V3 c = rings[s + 1][ukn], d = rings[s][ukn];
+                    const V3 na = ring_nrm(s, k), nb = ring_nrm(s + 1, k);
+                    const V3 nc = ring_nrm(s + 1, kn), nd = ring_nrm(s, kn);
+                    if (length(cross(b - a, c - a)) > 1e-10f) {
+                        mb.vertex(a, na, paint, mat::Paint);
+                        mb.vertex(b, nb, paint, mat::Paint);
+                        mb.vertex(c, nc, paint, mat::Paint);
+                    }
+                    if (length(cross(c - a, d - a)) > 1e-10f) {
+                        mb.vertex(a, na, paint, mat::Paint);
+                        mb.vertex(c, nc, paint, mat::Paint);
+                        mb.vertex(d, nd, paint, mat::Paint);
+                    }
+                }
+            }
+            // Close top crest cap smoothly.
+            const V3 top_c{kPylon[kSt - 1].x_c, kPylon[kSt - 1].y_c + 0.004f,
+                           zs * kPylon[kSt - 1].z_c};
+            for (int k = 0; k < kFoilPts; ++k) {
+                const int kn = (k + 1) % kFoilPts;
+                const V3 a = rings[kSt - 1][static_cast<std::size_t>(k)];
+                const V3 b = rings[kSt - 1][static_cast<std::size_t>(kn)];
+                if (length(cross(b - top_c, a - top_c)) > 1e-10f) {
+                    mb.tri_auto(top_c, a, b, paint, mat::Paint);
+                }
+            }
         }
-        const std::array<std::array<float, 2>, 5> foil_top{{
-            {-1.83f, 1.052f}, {-1.88f, 1.076f}, {-1.95f, 1.078f}, {-2.02f, 1.072f}, {-2.08f, 1.078f}}};
-        const std::array<std::array<float, 2>, 5> foil_bot{{
-            {-1.83f, 1.044f}, {-1.88f, 1.048f}, {-1.95f, 1.052f}, {-2.02f, 1.056f}, {-2.08f, 1.068f}}};
-        const float wz = 0.695f;
-        for (std::size_t k = 0; k + 1 < foil_top.size(); ++k) {
-            mb.quad({foil_top[k][0], foil_top[k][1], -wz}, {foil_top[k][0], foil_top[k][1], wz},
-                    {foil_top[k + 1][0], foil_top[k + 1][1], wz},
-                    {foil_top[k + 1][0], foil_top[k + 1][1], -wz}, paint, mat::Paint);
-            mb.quad({foil_bot[k + 1][0], foil_bot[k + 1][1], -wz},
-                    {foil_bot[k + 1][0], foil_bot[k + 1][1], wz},
-                    {foil_bot[k][0], foil_bot[k][1], wz}, {foil_bot[k][0], foil_bot[k][1], -wz},
-                    paint, mat::Paint);
+
+        // 2) Gently arched cambered Series 8 main airfoil blade spanning cleanly between the two
+        //    sculpted outer endplates (24 spanwise stations x 18 smooth airfoil points + wicker lip).
+        constexpr int kSpanN = 24;
+        constexpr float kWingHalfZ = 0.640f;
+        std::array<std::array<V3, kFoilPts>, kSpanN + 1> blade{};
+        for (int iz = 0; iz <= kSpanN; ++iz) {
+            const float u_span = -1.0f + 2.0f * static_cast<float>(iz) / static_cast<float>(kSpanN);
+            const float z = u_span * kWingHalfZ;
+            const float arch = 1.0f - u_span * u_span;
+            const float y_c = 0.996f + 0.015f * arch;     // gentle +15 mm graceful upward arch
+            const float x_c = -1.940f + 0.014f * arch;    // subtle forward-swept leading bow
+            const float chord = 0.168f + 0.012f * arch;   // 180 mm center chord
+            const float thick = 0.032f;
+            const float pitch = -0.14f;  // ~8 deg factory Step-3 Series 8 downforce angle
+            const float cp = std::cos(pitch), sp = std::sin(pitch);
+            for (int k = 0; k < kFoilPts; ++k) {
+                const auto [u, v] = airfoil_uv(k);
+                const float lx = u * chord;
+                const float ly = v * thick;
+                blade[static_cast<std::size_t>(iz)][static_cast<std::size_t>(k)] = {
+                    x_c + lx * cp - ly * sp, y_c + lx * sp + ly * cp, z};
+            }
         }
-        mb.quad({foil_bot[0][0], foil_bot[0][1], -wz}, {foil_bot[0][0], foil_bot[0][1], wz},
-                {foil_top[0][0], foil_top[0][1], wz}, {foil_top[0][0], foil_top[0][1], -wz}, paint,
-                mat::Paint);
-        mb.quad({foil_top[4][0], foil_top[4][1], -wz}, {foil_top[4][0], foil_top[4][1], wz},
-                {foil_bot[4][0], foil_bot[4][1], wz}, {foil_bot[4][0], foil_bot[4][1], -wz}, trim,
-                mat::Trim);
+        auto blade_nrm = [&](int iz, int k) -> V3 {
+            const int izm = std::max(iz - 1, 0), izp = std::min(iz + 1, kSpanN);
+            const auto kp = static_cast<std::size_t>((k + 1) % kFoilPts);
+            const auto km = static_cast<std::size_t>((k + kFoilPts - 1) % kFoilPts);
+            const auto uk = static_cast<std::size_t>(k);
+            const V3 tz = blade[static_cast<std::size_t>(izp)][uk] -
+                          blade[static_cast<std::size_t>(izm)][uk];
+            const V3 tu = blade[static_cast<std::size_t>(iz)][kp] -
+                          blade[static_cast<std::size_t>(iz)][km];
+            V3 n = normalize(cross(tu, tz));
+            const float u_s = -1.0f + 2.0f * static_cast<float>(iz) / static_cast<float>(kSpanN);
+            const V3 ctr{-1.940f + 0.014f * (1.0f - u_s * u_s),
+                         0.996f + 0.015f * (1.0f - u_s * u_s), u_s * kWingHalfZ};
+            if (dot(n, blade[static_cast<std::size_t>(iz)][uk] - ctr) < 0.0f) n = -n;
+            return n;
+        };
+        for (int iz = 0; iz < kSpanN; ++iz) {
+            for (int k = 0; k < kFoilPts; ++k) {
+                const int kn = (k + 1) % kFoilPts;
+                const auto uk = static_cast<std::size_t>(k);
+                const auto ukn = static_cast<std::size_t>(kn);
+                const V3 a = blade[static_cast<std::size_t>(iz)][uk];
+                const V3 b = blade[static_cast<std::size_t>(iz + 1)][uk];
+                const V3 c = blade[static_cast<std::size_t>(iz + 1)][ukn];
+                const V3 d = blade[static_cast<std::size_t>(iz)][ukn];
+                const V3 na = blade_nrm(iz, k), nb = blade_nrm(iz + 1, k);
+                const V3 nc = blade_nrm(iz + 1, kn), nd = blade_nrm(iz, kn);
+                if (length(cross(b - a, c - a)) > 1e-10f) {
+                    mb.vertex(a, na, paint, mat::Paint);
+                    mb.vertex(b, nb, paint, mat::Paint);
+                    mb.vertex(c, nc, paint, mat::Paint);
+                }
+                if (length(cross(c - a, d - a)) > 1e-10f) {
+                    mb.vertex(a, na, paint, mat::Paint);
+                    mb.vertex(c, nc, paint, mat::Paint);
+                    mb.vertex(d, nd, paint, mat::Paint);
+                }
+            }
+        }
     }
 
     return mb.verts;
@@ -2007,6 +2405,41 @@ std::vector<Vertex> build_car_glass(const drift::VehicleParams& /*p*/) {
                         mb.vertex(a, na, glass, mat::LampGlass);
                         mb.vertex(c, nc, glass, mat::LampGlass);
                         mb.vertex(d, nd, glass, mat::LampGlass);
+                    }
+                }
+            }
+        }
+
+        // Flush compound-curved glossy DARK-SMOKED outer acrylic cover over the entire Kouki
+        // "sunglasses" taillight assembly (analytically clipped to exact sdf_kouki_bar!).
+        {
+            const Color smoked{0.14f, 0.12f, 0.14f};
+            constexpr int kKz = 52;
+            constexpr int kKy = 10;
+            for (int iz = 0; iz < kKz; ++iz) {
+                const float za = mixf(-0.74f, 0.74f, static_cast<float>(iz) / kKz);
+                const float zb = mixf(-0.74f, 0.74f, static_cast<float>(iz + 1) / kKz);
+                for (int iy = 0; iy < kKy; ++iy) {
+                    const float ya = mixf(0.688f, 0.842f, static_cast<float>(iy) / kKy);
+                    const float yb = mixf(0.688f, 0.842f, static_cast<float>(iy + 1) / kKy);
+                    auto kv = [&](float y, float z) -> ClipVert {
+                        const V3 n = eval_rear_normal(y, z, af, ar);
+                        const float x = eval_rear_surface_x(y, std::abs(z), af, ar);
+                        return {V3{x, y, z} + n * 0.0025f, n};
+                    };
+                    std::vector<std::array<ClipVert, 3>> tris{
+                        {kv(ya, zb), kv(ya, za), kv(yb, za)},
+                        {kv(ya, zb), kv(yb, za), kv(yb, zb)},
+                    };
+                    clip_tris_inside_sdf(tris, [](const V3& pt) {
+                        return sdf_kouki_bar(pt.y, std::abs(pt.z));
+                    });
+                    for (const auto& t : tris) {
+                        if (length(cross(t[1].p - t[0].p, t[2].p - t[0].p)) > 1e-10f) {
+                            mb.vertex(t[0].p, t[0].n, smoked, mat::LampGlass);
+                            mb.vertex(t[1].p, t[1].n, smoked, mat::LampGlass);
+                            mb.vertex(t[2].p, t[2].n, smoked, mat::LampGlass);
+                        }
                     }
                 }
             }

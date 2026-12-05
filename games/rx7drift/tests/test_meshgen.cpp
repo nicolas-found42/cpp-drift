@@ -140,7 +140,7 @@ TEST_CASE(geometry, fd3s_kouki_taillights_exhaust_and_popups_match_spec) {
         }
     }
     CHECK(tail_verts > 0);
-    CHECK(max_tail_abs_z < 0.52f);  // red tail rings sit inboard of outermost 0.585 m amber turns
+    CHECK(max_tail_abs_z < 0.60f);  // red tail rings sit inboard of outermost 0.630 m amber turns
     CHECK(chmsl_verts > 0);
     CHECK(reverse_verts > 0);
     CHECK(right_exhaust_verts > 0);
@@ -216,7 +216,7 @@ TEST_CASE(geometry, fd3s_kouki_taillights_exhaust_and_popups_match_spec) {
     // Rear license plate "FD3S" text vertices must be symmetrically centered around z = 0.
     float plate_min_z = 10.0f, plate_max_z = -10.0f;
     for (const gfx::Vertex& v : body) {
-        if (v.px < -2.06f && v.py > 0.40f && v.py < 0.56f && std::abs(v.pz) < 0.16f &&
+        if (v.px < -2.02f && v.py > 0.28f && v.py < 0.46f && std::abs(v.pz) < 0.16f &&
             v.g > 0.18f && v.r < 0.08f) {
             plate_min_z = std::min(plate_min_z, v.pz);
             plate_max_z = std::max(plate_max_z, v.pz);
