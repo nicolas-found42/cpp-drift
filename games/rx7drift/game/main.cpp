@@ -487,6 +487,16 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
     return rf;
 }
 
+void fill_telemetry(gfx::HudState& hs, const drift::CarState& car) {
+    for (std::size_t i = 0; i < drift::kWheelCount; ++i) {
+        hs.wheels[i] = {car.load[i], car.utilization[i], car.combined_slip[i], car.slip_angle[i]};
+    }
+    hs.diff_lock_nm = car.diff_lock_nm;
+    hs.steer_angle = car.steer_angle;
+    hs.yaw_rate = car.yaw_rate;
+    hs.forward_speed = car.vel.x * std::cos(car.yaw) + car.vel.y * std::sin(car.yaw);
+}
+
 int run_headless_capture(const std::string& out_dir) {
     std::error_code ec;
     std::filesystem::create_directories(out_dir, ec);
@@ -643,6 +653,21 @@ int run_headless_capture(const std::string& out_dir) {
                  {dview.at(1, 0), dview.at(1, 1), dview.at(1, 2)});
     ok = ok && capture("09_drift_chase.ppm", 1280, 720, dc, deye, dlook, 1.14f, 1.0f, 0, 3.0f,
                        &dskids.vertices(), &dsmoke.vertices(), nullptr);
+
+    gfx::HudBatch hud_tele;
+    gfx::HudState hdt = hs;
+    hdt.speed_kmh = drift::length(dc.vel) * 3.6;
+    hdt.rpm = dc.engine_rpm;
+    hdt.boost = dc.boost;
+    hdt.gear = dc.gear;
+    hdt.drift_angle = sim.score().angle_deg;
+    hdt.drifting = sim.score().drifting;
+    hdt.combo = sim.score().combo;
+    hdt.show_telemetry = true;
+    fill_telemetry(hdt, dc);
+    gfx::build_hud(hud_tele, hdt, 1280, 720);
+    ok = ok && capture("15_drift_telemetry.ppm", 1280, 720, dc, deye, dlook, 1.14f, 1.0f, 0, 3.0f,
+                       &dskids.vertices(), &dsmoke.vertices(), &hud_tele);
 
     {
         NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
@@ -805,6 +830,7 @@ int main(int argc, char** argv) {
                         case SDLK_t: pending_toggle_auto = true; break;
                         case SDLK_p: paused = !paused; break;
                         case SDLK_h: hud_state.show_help = !hud_state.show_help; break;
+                        case SDLK_g: hud_state.show_telemetry = !hud_state.show_telemetry; break;
                         case SDLK_l: headlights = !headlights; break;
                         case SDLK_k: paint_index = (paint_index + 1) % kFactoryPaints.size(); break;
                         case SDLK_v:
@@ -912,6 +938,7 @@ int main(int argc, char** argv) {
             hud_state.controller = pad.pad != nullptr;
             hud_state.impact_flash = impact_flash;
             hud_state.time_s = elapsed;
+            fill_telemetry(hud_state, car);
             hud_state.camera_name = camera.name();
             hud_state.paint_name = kFactoryPaints[paint_index].name;
             hud_state.diff_name = drift::diff_name(vp.diff.type);
