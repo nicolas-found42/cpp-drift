@@ -173,15 +173,11 @@ float body_yb(float x) {
 }
 
 float greenhouse_gw(float x, float hw) {
-    static const std::array<float, 6> rx{-1.66f, -1.45f, -0.95f, -0.35f, 0.28f, 0.42f};
-    static const std::array<float, 6> rgw{0.64f, 0.66f, 0.65f, 0.66f, 0.68f, 0.69f};
-    return std::min(curve(rx, rgw, x), hw * 0.84f);
-}
-
-float roof_bubble_y(float base_y, float u, float bubble_strength) {
-    const float crown = 0.048f * std::sin(u * kPiF * 0.62f);
-    const float valley = -0.016f * smooth01(0.55f, 1.0f, u) * bubble_strength;
-    return base_y + crown + valley;
+    // Strictly inside the curved greenhouse dome base footprint so zero dark cockpit gap ever
+    // shows along the rear deck or A-pillar shoulder from overhead top-down plan views.
+    static const std::array<float, 7> rx{-1.62f, -1.42f, -1.05f, -0.45f, 0.05f, 0.32f, 0.44f};
+    static const std::array<float, 7> rgw{0.34f, 0.54f, 0.61f, 0.63f, 0.63f, 0.54f, 0.36f};
+    return std::min(curve(rx, rgw, x), hw * 0.78f);
 }
 
 struct StationParam {
@@ -308,12 +304,12 @@ V3 eval_lower_shell_pt(const StationParam& sp, int j, float af, float ar) {
         const float u = static_cast<float>(j - kSideProf) / static_cast<float>(kTopProf);
         const float z_shoulder = std::min(hw * 0.828f, 0.880f);
 
-        // Cockpit tub opening between rear hatch base (-1.60) and windshield cowl (+0.34).
-        const float open = smooth01(-1.60f, -1.48f, x0) * (1.0f - smooth01(0.24f, 0.35f, x0));
+        // Cockpit tub opening strictly tucked inside the greenhouse base (-1.58..+0.42).
+        const float open = smooth01(-1.58f, -1.42f, x0) * (1.0f - smooth01(0.28f, 0.42f, x0));
 
         // Taut, continuously smooth FD3S hood: subtle higher front fender arches rolling gently
         // into a clean smooth arched central hood crown (no concave waviness near the nose).
-        const float hood_mask = smooth01(0.32f, 0.76f, x0) * (1.0f - smooth01(1.68f, 1.98f, x0));
+        const float hood_mask = smooth01(0.46f, 0.82f, x0) * (1.0f - smooth01(1.68f, 1.98f, x0));
         const float fender_crest = 0.018f * std::sin(std::min(u * 2.1f, 1.0f) * kPiF) * hood_mask;
         const float valley = -0.008f * std::exp(-std::pow((u - 0.42f) / 0.24f, 2.0f)) * hood_mask;
         const float center_dome = 0.010f * smooth01(0.50f, 1.0f, u) * hood_mask;
@@ -796,6 +792,131 @@ void add_bumper_recess_tunnel(MeshBuilder& mb, const std::vector<std::pair<float
     }
 }
 
+/// Smooth polynomial max for Class-A C1 corner filleting on curved window daylight openings.
+float smax_f(float a, float b, float k) {
+    const float h = std::max(k - std::abs(a - b), 0.0f) / std::max(k, 1e-5f);
+    return std::max(a, b) + h * h * k * 0.25f;
+}
+
+// --------------------------------------------------------------------------------------------
+// Unified C2 compound-curved FD3S greenhouse dome (A-pillars + Aero-Wave double-bubble roof +
+// wide sweeping C-pillar sails + 3 analytically clipped flush curved window openings).
+// Shared verbatim between build_car_body (painted skin, weatherstrips, headliner) and
+// build_car_glass (windshield, one-piece teardrop side glass, bubble fastback hatch) so window
+// seams have guaranteed 0.00 mm gap and continuous liquid highlights!
+// --------------------------------------------------------------------------------------------
+constexpr int kGhRear = 18;
+constexpr int kGhMid = 40;
+constexpr int kGhFront = 18;
+constexpr int kGhStations = kGhRear + kGhMid + kGhFront;  // 76 longitudinal intervals
+constexpr int kGhSide = 14;                               // 0..14: beltline -> roof rail
+constexpr int kGhRoof = 8;                                // 14..22: roof rail -> centerline
+constexpr int kGhProf = kGhSide + kGhRoof + 1;            // 23 points per half-section
+
+V3 eval_greenhouse_pt(int i, int j) {
+    float x0 = 0.0f;
+    float w_end = 1.0f;
+    bool at_apex = false;
+    if (i <= kGhRear) {
+        const float phi =
+            (1.0f - static_cast<float>(i) / static_cast<float>(kGhRear)) * (0.5f * kPiF);
+        x0 = -1.26f + (-1.72f - (-1.26f)) * std::sin(phi);
+        w_end = (i == 0) ? 0.0f : std::pow(std::max(std::cos(phi), 0.0f), 0.56f);
+        at_apex = (i == 0);
+    } else if (i <= kGhRear + kGhMid) {
+        const float t = static_cast<float>(i - kGhRear) / static_cast<float>(kGhMid);
+        x0 = mixf(-1.26f, 0.08f, t);
+        w_end = 1.0f;
+    } else {
+        const float phi = static_cast<float>(i - kGhRear - kGhMid) /
+                          static_cast<float>(kGhFront) * (0.5f * kPiF);
+        x0 = 0.08f + (0.52f - 0.08f) * std::sin(phi);
+        w_end = (i == kGhStations) ? 0.0f : std::pow(std::max(std::cos(phi), 0.0f), 0.48f);
+        at_apex = (i == kGhStations);
+    }
+
+    // Monotonic C1 mapping from lower beltline station x0 up to the roof rail x_rail:
+    // yields authentic 60-deg raked windshield (+0.52 -> -0.02) and sweeping 22-deg bubble fastback
+    // rear hatch (-1.74 -> -0.84).
+    static const std::array<float, 6> kxb{-1.74f, -1.26f, -0.82f, -0.44f, 0.08f, 0.52f};
+    static const std::array<float, 6> kxr{-0.84f, -0.72f, -0.56f, -0.42f, -0.18f, -0.02f};
+    const float x_rail = curve(kxb, kxr, x0);
+
+    const float y_base = body_yh(x0) - 0.012f;
+    const float z_base = mixf(0.672f, 0.685f, smooth01(-1.60f, 0.40f, x0)) * w_end;
+
+    const float roof_t = std::clamp((x_rail + 0.84f) / 0.82f, 0.0f, 1.0f);
+    const float roof_arch = std::sin(roof_t * kPiF);
+    const float y_rail = 1.168f + 0.016f * roof_arch;
+    const float z_rail = (0.506f + 0.024f * roof_arch) * w_end;
+
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    if (j <= kGhSide) {
+        const float t = static_cast<float>(j) / static_cast<float>(kGhSide);
+        const float st = std::sin(t * kPiF);
+        const float front_bow = 0.024f * st * smooth01(-0.05f, 0.45f, x0);
+        const float rear_bubble = -0.036f * st * smooth01(-0.90f, -1.65f, x0);
+        x = mixf(x0, x_rail, t) + front_bow + rear_bubble;
+        y = mixf(y_base, y_rail, t) +
+            0.030f * st * (0.45f + 0.55f * smooth01(-0.85f, -1.62f, x0));
+        z = mixf(z_base, z_rail, t) + 0.026f * st * w_end;
+    } else {
+        const float u = static_cast<float>(j - kGhSide) / static_cast<float>(kGhRoof);
+        // Smooth dome roll-back along z = 0 + roof_arch-scaled Aero-Wave double-bubble crown
+        // eliminates any header step/crease above the windshield or rear hatch!
+        const float hdr_roll = (x0 > -0.44f ? -0.055f : 0.060f) * std::sin(u * 0.5f * kPiF) *
+                               (1.0f - w_end);
+        x = x_rail + hdr_roll;
+        z = z_rail * (1.0f - u);
+        const float bubble_crown =
+            mixf(0.014f, 0.048f, roof_arch) * std::sin(u * mixf(0.50f, 0.65f, roof_arch) * kPiF);
+        const float center_valley = -0.016f * smooth01(0.55f, 1.0f, u) * roof_arch;
+        y = y_rail + bubble_crown + center_valley;
+    }
+    if (at_apex) z = 0.0f;
+    return {x, y, z};
+}
+
+/// Front curved windshield daylight opening SDF (negative inside glass opening).
+float sdf_windshield(const V3& p) {
+    if (p.x < -0.10f) return 0.25f;
+    const float ty = std::clamp((p.y - 0.825f) / (1.162f - 0.825f), 0.0f, 1.0f);
+    // Slender authentic FD3S A-pillars (~56 mm wide) framing wide curved windshield!
+    const float hz = mixf(0.608f, 0.468f, ty);
+    return sdf_rbox(p.z, p.y, 0.0f, 0.994f, hz, 0.166f, 0.044f);
+}
+
+/// One-piece curved FD3S teardrop side window SDF (NO B-pillar split; negative inside glass).
+/// Matches spirit_r_3.jpg: slender raked A-pillar, sweeping teardrop arc, graceful C-pillar sail.
+float sdf_side_window(const V3& p) {
+    const float az = std::abs(p.z);
+    if (az < 0.44f || p.x < -0.94f || p.x > 0.48f) return 0.25f;
+    const float d_bot = (body_yh(p.x) + 0.012f) - p.y;
+    // Slender A-pillar inner edge tracking parallel to windshield edge (+0.425, 0.825) -> (+0.01, 1.15).
+    const float d_front = (p.x - 0.425f) * 0.616f + (p.y - 0.825f) * 0.788f;
+    // Sweeping roof rail + authentic rounded teardrop rear corner closing cleanly at x = -0.845!
+    const float ex = (p.x + 0.345f) / 0.500f;
+    const float ey = (p.y - 0.872f) / 0.278f;
+    const float d_arc = (std::hypot(ex, ey) - 1.0f) * 0.35f;
+    return smax_f(smax_f(d_bot, d_front, 0.024f), d_arc, 0.024f);
+}
+
+/// Compound-curved rounded-oval bubble fastback rear hatch glass SDF (negative inside glass).
+/// Wraps wide enough around the rear fastback slope to be visibly curved in pure side profile!
+float sdf_rear_hatch(const V3& p) {
+    if (p.x > -0.82f || p.y < 0.865f) return 0.25f;
+    const float tx = std::clamp((p.x - (-1.66f)) / (-0.87f - (-1.66f)), 0.0f, 1.0f);
+    const float hz = mixf(0.515f, 0.455f, tx) + 0.072f * std::sin(tx * kPiF);
+    const float rc = mixf(0.145f, 0.068f, tx);
+    return sdf_rbox(p.x, p.z, -1.265f, 0.0f, 0.395f, hz, rc);
+}
+
+/// Clips triangles keeping ONLY the interior (sdf <= 0) of an SDF — inverse of clip_tris_outside_sdf.
+template <typename SdfFn>
+void clip_tris_inside_sdf(std::vector<std::array<ClipVert, 3>>& tris, SdfFn&& sdf_fn) {
+    clip_tris_outside_sdf(tris, [&](const V3& p) { return -sdf_fn(p); });
+}
+
 /// Evaluates rear tail surface X at height y and lateral distance |z| on the curved rear fascia.
 float eval_rear_surface_x(float y, float az, float af, float ar) {
     const float hw_r = fd3s_base_hw(kRearJoin, af, ar);
@@ -824,7 +945,6 @@ std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
     const Color paint{1.0f, 1.0f, 1.0f};  // modulated by FrameUniforms::paint_color in scene_fs
     const Color trim{0.025f, 0.026f, 0.030f};
     const Color interior{0.030f, 0.032f, 0.038f};
-    const Color seat_red{0.26f, 0.022f, 0.020f};
     const Color alloy{0.76f, 0.78f, 0.82f};
     const Color chrome{0.92f, 0.94f, 0.97f};
     const Color dark_acrylic{0.014f, 0.012f, 0.014f};
@@ -897,7 +1017,7 @@ std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
         for (int i = 0; i < kStations; ++i) {
             const float xm = 0.5f * (params[static_cast<std::size_t>(i)].x_base +
                                      params[static_cast<std::size_t>(i + 1)].x_base);
-            const bool in_cockpit = xm > -1.55f && xm < 0.30f;
+            const bool in_cockpit = xm > -1.56f && xm < 0.42f;
 
             // Flat dark underbody pan sealing the belly from z = 0 out to rocker edge j = 0.
             {
@@ -1015,93 +1135,359 @@ std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
         }
     }
 
-    // ---- 5. Double-bubble ("Aero-Wave") roof skin + A/C pillars + greenhouse frame ----------
+    // ---- 5. Unified C2 compound-curved FD3S greenhouse dome (Aero-Wave double-bubble roof,
+    //         sweeping A-pillars, voluptuous C-pillar sails, flush curved rubber weatherstrips,
+    //         black triangular A-pillar sail gussets, and hidden rear-corner teardrop door handles)
     {
-        constexpr int kRoofX = 16;
-        constexpr int kRoofU = 8;
-        const float x_back = -0.96f;
-        const float x_front = -0.28f;
-        auto roof_pt = [&](int ix, int iu, float sz) -> V3 {
-            const float tx = static_cast<float>(ix) / static_cast<float>(kRoofX);
-            const float x = mixf(x_back, x_front, tx);
-            const float arch_x = 0.024f * std::sin(tx * kPiF);
-            const float rw = mixf(0.50f, 0.49f, tx) + 0.012f * std::sin(tx * kPiF);
-            const float u = static_cast<float>(iu) / static_cast<float>(kRoofU);
-            const float z = sz * rw * (1.0f - u);
-            const float bubble_env = std::sin(tx * kPiF);
-            const float y = roof_bubble_y(1.168f + arch_x, u, bubble_env);
-            return {x, y, z};
-        };
-        for (int side = 0; side < 2; ++side) {
-            const float sz = side == 0 ? 1.0f : -1.0f;
-            auto roof_nrm = [&](int ix, int iu) {
-                const int ixm = std::max(ix - 1, 0), ixp = std::min(ix + 1, kRoofX);
-                const int ium = std::max(iu - 1, 0), iup = std::min(iu + 1, kRoofU);
-                const V3 tx = roof_pt(ixp, iu, sz) - roof_pt(ixm, iu, sz);
-                const V3 tu = roof_pt(ix, iup, sz) - roof_pt(ix, ium, sz);
+        std::vector<std::array<V3, kGhProf>> gh_grid(kGhStations + 1);
+        std::vector<std::array<V3, kGhProf>> gh_nrm(kGhStations + 1);
+        for (int i = 0; i <= kGhStations; ++i) {
+            for (int j = 0; j < kGhProf; ++j) {
+                gh_grid[static_cast<std::size_t>(i)][static_cast<std::size_t>(j)] =
+                    eval_greenhouse_pt(i, j);
+            }
+        }
+        for (int i = 0; i <= kGhStations; ++i) {
+            for (int j = 0; j < kGhProf; ++j) {
+                const auto ui = static_cast<std::size_t>(i);
+                const auto uj = static_cast<std::size_t>(j);
+                const auto jm = static_cast<std::size_t>(std::max(j - 1, 0));
+                const auto jp = static_cast<std::size_t>(std::min(j + 1, kGhProf - 1));
+                V3 tu = gh_grid[ui][jp] - gh_grid[ui][jm];
+                if (length(tu) < 1e-6f) tu = {0.0f, 1.0f, 0.0f};
+                V3 tx;
+                if (i == 0) tx = {0.0f, 0.0f, 1.0f};
+                else if (i == kGhStations) tx = {0.0f, 0.0f, -1.0f};
+                else {
+                    tx = gh_grid[static_cast<std::size_t>(i + 1)][uj] -
+                         gh_grid[static_cast<std::size_t>(i - 1)][uj];
+                    if (length(tx) < 1e-6f) tx = {0.01f, 0.0f, 0.0f};
+                }
                 V3 n = normalize(cross(tx, tu));
-                if (n.y < 0.0f) n = -n;
+                const V3 p0 = gh_grid[ui][uj];
+                const V3 out{p0.x + 0.55f, p0.y - 0.78f, p0.z + 0.002f};
+                if (dot(n, out) < 0.0f) n = -n;
+                if (j == kGhProf - 1 || i == 0 || i == kGhStations) {
+                    n.z = 0.0f;
+                    n = normalize(n);
+                }
+                gh_nrm[ui][uj] = n;
+            }
+        }
+
+        const Color weatherstrip{0.018f, 0.019f, 0.022f};
+        for (int side = 0; side < 2; ++side) {
+            const float sz = (side == 0) ? 1.0f : -1.0f;
+            auto GP = [&](int i, int j) {
+                V3 v = gh_grid[static_cast<std::size_t>(i)][static_cast<std::size_t>(j)];
+                v.z *= sz;
+                return v;
+            };
+            auto GN = [&](int i, int j) {
+                V3 n = gh_nrm[static_cast<std::size_t>(i)][static_cast<std::size_t>(j)];
+                n.z *= sz;
                 return n;
             };
-            for (int ix = 0; ix < kRoofX; ++ix) {
-                for (int iu = 0; iu < kRoofU; ++iu) {
-                    const V3 a = roof_pt(ix, iu, sz);
-                    const V3 b = roof_pt(ix + 1, iu, sz);
-                    const V3 c = roof_pt(ix + 1, iu + 1, sz);
-                    const V3 d = roof_pt(ix, iu + 1, sz);
-                    const V3 na = roof_nrm(ix, iu), nb = roof_nrm(ix + 1, iu);
-                    const V3 nc = roof_nrm(ix + 1, iu + 1), nd = roof_nrm(ix, iu + 1);
-                    mb.vertex(a, na, paint, mat::Paint);
-                    mb.vertex(b, nb, paint, mat::Paint);
-                    mb.vertex(c, nc, paint, mat::Paint);
-                    mb.vertex(a, na, paint, mat::Paint);
-                    mb.vertex(c, nc, paint, mat::Paint);
-                    mb.vertex(d, nd, paint, mat::Paint);
+            for (int i = 0; i < kGhStations; ++i) {
+                for (int j = 0; j < kGhProf - 1; ++j) {
+                    const ClipVert va{GP(i, j), GN(i, j)};
+                    const ClipVert vb{GP(i + 1, j), GN(i + 1, j)};
+                    const ClipVert vc{GP(i + 1, j + 1), GN(i + 1, j + 1)};
+                    const ClipVert vd{GP(i, j + 1), GN(i, j + 1)};
+
+                    // 1) Painted exterior greenhouse skin (A-pillars, double-bubble roof, C-pillars)
+                    //    plus inset charcoal interior headliner / pillar inner trim!
+                    std::vector<std::array<ClipVert, 3>> skin{{va, vb, vc}, {va, vc, vd}};
+                    clip_tris_outside_sdf(skin, sdf_windshield);
+                    clip_tris_outside_sdf(skin, sdf_side_window);
+                    clip_tris_outside_sdf(skin, sdf_rear_hatch);
+                    for (const auto& t : skin) {
+                        if (length(cross(t[1].p - t[0].p, t[2].p - t[0].p)) > 1e-10f) {
+                            mb.vertex(t[0].p, t[0].n, paint, mat::Paint);
+                            mb.vertex(t[1].p, t[1].n, paint, mat::Paint);
+                            mb.vertex(t[2].p, t[2].n, paint, mat::Paint);
+                            // Dark charcoal interior headliner & A/C-pillar inner lining (14 mm inset).
+                            const V3 h0 = t[0].p - t[0].n * 0.014f;
+                            const V3 h1 = t[1].p - t[1].n * 0.014f;
+                            const V3 h2 = t[2].p - t[2].n * 0.014f;
+                            if (length(cross(h2 - h0, h1 - h0)) > 1e-10f) {
+                                mb.vertex(h0, -t[0].n, interior, mat::Trim);
+                                mb.vertex(h2, -t[2].n, interior, mat::Trim);
+                                mb.vertex(h1, -t[1].n, interior, mat::Trim);
+                            }
+                        }
+                    }
+
+                    // 2) Crisp 15 mm satin-black rubber weatherstrip trim rings hugging all 3
+                    //    rounded window openings seamlessly (2 mm recessed behind paint edge).
+                    auto emit_trim_band = [&](auto&& sdf_fn) {
+                        std::vector<std::array<ClipVert, 3>> band{{va, vb, vc}, {va, vc, vd}};
+                        clip_tris_inside_sdf(band, [&](const V3& p) { return sdf_fn(p) - 0.002f; });
+                        clip_tris_outside_sdf(band,
+                                              [&](const V3& p) { return sdf_fn(p) + 0.015f; });
+                        for (const auto& t : band) {
+                            if (length(cross(t[1].p - t[0].p, t[2].p - t[0].p)) > 1e-10f) {
+                                mb.vertex(t[0].p - t[0].n * 0.002f, t[0].n, weatherstrip,
+                                          mat::Trim);
+                                mb.vertex(t[1].p - t[1].n * 0.002f, t[1].n, weatherstrip,
+                                          mat::Trim);
+                                mb.vertex(t[2].p - t[2].n * 0.002f, t[2].n, weatherstrip,
+                                          mat::Trim);
+                            }
+                        }
+                    };
+                    emit_trim_band(sdf_windshield);
+                    emit_trim_band(sdf_side_window);
+                    emit_trim_band(sdf_rear_hatch);
+
+                    // 3) Black triangular A-pillar mirror sail gusset (spirit_r_6.jpg) and
+                    //    iconic hidden vertical teardrop door handle (FD14-58-410F, spirit_r_3.jpg)
+                    //    tucked strictly inside the trailing rear tip of the teardrop side window!
+                    {
+                        // Front triangular A-pillar corner sail gusset (x > 0.295 inside window).
+                        std::vector<std::array<ClipVert, 3>> gusset{{va, vb, vc}, {va, vc, vd}};
+                        clip_tris_inside_sdf(gusset, sdf_side_window);
+                        clip_tris_outside_sdf(gusset, [](const V3& p) { return p.x - 0.295f; });
+                        for (const auto& t : gusset) {
+                            if (length(cross(t[1].p - t[0].p, t[2].p - t[0].p)) > 1e-10f) {
+                                mb.vertex(t[0].p - t[0].n * 0.001f, t[0].n, weatherstrip,
+                                          mat::Trim);
+                                mb.vertex(t[1].p - t[1].n * 0.001f, t[1].n, weatherstrip,
+                                          mat::Trim);
+                                mb.vertex(t[2].p - t[2].n * 0.001f, t[2].n, weatherstrip,
+                                          mat::Trim);
+                            }
+                        }
+                        // Hidden matte-black trailing window-corner door handle bezel (x < -0.750).
+                        std::vector<std::array<ClipVert, 3>> handle{{va, vb, vc}, {va, vc, vd}};
+                        clip_tris_inside_sdf(handle, sdf_side_window);
+                        clip_tris_outside_sdf(handle, [](const V3& p) { return -0.750f - p.x; });
+                        for (const auto& t : handle) {
+                            if (length(cross(t[1].p - t[0].p, t[2].p - t[0].p)) > 1e-10f) {
+                                mb.vertex(t[0].p - t[0].n * 0.001f, t[0].n, weatherstrip,
+                                          mat::Trim);
+                                mb.vertex(t[1].p - t[1].n * 0.001f, t[1].n, weatherstrip,
+                                          mat::Trim);
+                                mb.vertex(t[2].p - t[2].n * 0.001f, t[2].n, weatherstrip,
+                                          mat::Trim);
+                            }
+                        }
+                    }
                 }
             }
-            mb.quad({x_back, 1.155f, 0.0f}, {x_front, 1.155f, 0.0f},
-                    {x_front, 1.155f, sz * 0.48f}, {x_back, 1.155f, sz * 0.49f}, interior,
-                    mat::Trim);
 
-            add_tapered_bar(mb, {0.34f, body_yh(0.34f) - 0.01f, sz * 0.670f},
-                            {x_front, 1.175f, sz * 0.49f}, {0, 0, 1}, 0.028f, 0.024f, {1, 0, 0},
-                            0.036f, 0.030f, paint, mat::Paint);
-            add_tapered_bar(mb, {-1.58f, body_yh(-1.58f) - 0.01f, sz * 0.640f},
-                            {x_back, 1.172f, sz * 0.495f}, {0, 0, 1}, 0.048f, 0.030f, {1, 0, 0},
-                            0.052f, 0.038f, paint, mat::Paint);
-            mb.box({-0.52f, 0.845f, sz * 0.670f}, {0.82f, 0.012f, 0.018f}, trim, mat::Trim);
+            // Sculpted recessed pull-flap lip + tiny circular chrome key cylinder inside the
+            // hidden rear window-corner door handle (spirit_r_3.jpg, zero handle on door skin!).
+            const V3 h_c{-0.798f, 0.902f, sz * 0.658f};
+            const V3 h_n = normalize({-0.12f, 0.34f, sz * 0.93f});
+            mb.disc(h_c + h_n * 0.003f + V3{0.0f, -0.022f, 0.0f}, h_n, {1, 0, 0}, 0.0095f, 12,
+                    chrome, mat::Chrome);
+            mb.disc(h_c + h_n * 0.004f + V3{0.0f, -0.022f, 0.0f}, h_n, {1, 0, 0}, 0.0045f, 10,
+                    trim, mat::Trim);
+            add_tapered_bar(mb, h_c + V3{0.012f, -0.004f, 0.0f}, h_c + V3{0.024f, 0.056f, -sz * 0.018f},
+                            {1, 0, 0}, 0.012f, 0.010f, {0, 0, sz}, 0.007f, 0.006f,
+                            {0.042f, 0.045f, 0.050f}, mat::GlossTrim);
         }
-        mb.box({x_front + 0.01f, 1.172f, 0.0f}, {0.024f, 0.018f, 0.49f}, trim, mat::Trim);
-        mb.box({x_back - 0.01f, 1.170f, 0.0f}, {0.024f, 0.018f, 0.49f}, trim, mat::Trim);
-        mb.box({0.33f, body_yh(0.33f) + 0.008f, 0.0f}, {0.03f, 0.014f, 0.665f}, trim, mat::Trim);
-        mb.box({-1.58f, body_yh(-1.58f) + 0.008f, 0.0f}, {0.03f, 0.014f, 0.635f}, trim, mat::Trim);
+
+        // Curved recessed matte-black windshield cowl tray strictly following the lower windshield
+        // arc (zero rectangular corners poking past the curved A-pillars in top-down plan view!).
+        {
+            constexpr int kCowlSegs = 16;
+            for (int k = 0; k < kCowlSegs; ++k) {
+                const float u0 = -1.0f + 2.0f * static_cast<float>(k) / kCowlSegs;
+                const float u1 = -1.0f + 2.0f * static_cast<float>(k + 1) / kCowlSegs;
+                const float z0 = u0 * 0.530f, z1 = u1 * 0.530f;
+                const float bow0 = 0.052f * (1.0f - u0 * u0);
+                const float bow1 = 0.052f * (1.0f - u1 * u1);
+                const float y_c = body_yh(0.49f) + 0.006f;
+                mb.quad({0.435f + bow0, y_c, z0}, {0.435f + bow1, y_c, z1},
+                        {0.515f + bow1 * 0.6f, y_c - 0.008f, z1},
+                        {0.515f + bow0 * 0.6f, y_c - 0.008f, z0}, weatherstrip, mat::Trim);
+            }
+        }
+        // Twin parked JDM RHD front wipers sweeping smoothly left (-Z) along lower windshield frit.
+        for (const auto& w : std::array<std::array<float, 3>, 2>{{{0.44f, 0.04f, 0.842f},
+                                                                  {-0.04f, -0.49f, 0.838f}}}) {
+            const float z_piv = w[0], z_tip = w[1], y_w = w[2];
+            const float z_mid = mixf(z_piv, z_tip, 0.42f);
+            add_tube_segment(mb, {0.495f, y_w - 0.020f, z_piv}, {0.465f, y_w + 0.008f, z_mid},
+                             0.007f, 0.005f, 8, weatherstrip, mat::Trim);
+            add_tube_segment(mb, {0.465f, y_w + 0.008f, z_mid}, {0.445f, y_w + 0.004f, z_tip},
+                             0.0055f, 0.0045f, 8, weatherstrip, mat::Trim);
+            // Slim rubber wiper blade bar hugging curved glass bow.
+            add_tube_segment(mb, {0.478f, y_w + 0.002f, mixf(z_piv, z_tip, 0.14f)},
+                             {0.448f, y_w + 0.001f, z_tip - 0.04f}, 0.004f, 0.004f, 6, trim,
+                             mat::Trim);
+        }
+        // Two subtle painted hood washer nozzles (x = 0.70, z = +/-0.32).
+        for (const float wz : {-0.32f, 0.32f}) {
+            const float wy = eval_hood_surface_y(0.70f, std::abs(wz), af, ar);
+            add_ellipsoid(mb, {0.70f, wy + 0.004f, wz}, {0.014f, 0.006f, 0.008f}, 6, 8, paint,
+                          mat::Paint);
+        }
+        // JDM rear hatch wiper (left -Z deck pivot sweeping diagonally up-right on bubble hatch).
+        {
+            add_tube_segment(mb, {-1.685f, 0.892f, -0.355f}, {-1.665f, 0.916f, -0.345f}, 0.011f,
+                             0.008f, 8, weatherstrip, mat::Trim);
+            add_tube_segment(mb, {-1.665f, 0.916f, -0.345f}, {-1.380f, 1.045f, -0.195f}, 0.006f,
+                             0.0045f, 8, weatherstrip, mat::Trim);
+            add_tube_segment(mb, {-1.580f, 0.955f, -0.300f}, {-1.295f, 1.078f, -0.150f}, 0.0045f,
+                             0.004f, 6, trim, mat::Trim);
+        }
     }
 
-    // ---- 6. Dark RHD (+Z driver side) cabin interior ---------------------------------------
+    // ---- 6. Detailed JDM RHD (+Z driver side) Spirit R Type A cockpit interior --------------
+    //         Visible cleanly through front windshield, teardrop side glass & bubble hatch!
     {
-        mb.box({0.14f, 0.75f, 0.0f}, {0.22f, 0.12f, 0.62f}, interior, mat::Trim);
-        mb.box({0.08f, 0.85f, 0.30f}, {0.14f, 0.06f, 0.20f}, interior, mat::Trim);
-        mb.box({-0.35f, 0.61f, 0.0f}, {0.42f, 0.09f, 0.11f}, interior, mat::Trim);
-        add_tube_segment(mb, {-0.14f, 0.67f, 0.02f}, {-0.18f, 0.79f, 0.02f}, 0.012f, 0.018f, 8,
-                         trim, mat::Trim);
-        const V3 sw_c{-0.06f, 0.850f, 0.30f};
-        const V3 sw_n = normalize(V3{-0.92f, 0.38f, 0.0f});
-        const V3 sw_u{0.0f, 0.0f, 1.0f};
-        mb.annulus(sw_c, sw_n, sw_u, 0.155f, 0.185f, 18, trim, mat::Trim);
-        mb.disc(sw_c, sw_n, sw_u, 0.048f, 12, interior, mat::Trim);
-        add_tube_segment(mb, {0.05f, 0.80f, 0.30f}, sw_c, 0.022f, 0.022f, 8, trim, mat::Trim);
-        for (const float zs : {-0.30f, 0.30f}) {
-            mb.box({-0.46f, 0.58f, zs}, {0.22f, 0.06f, 0.21f}, seat_red, mat::Trim);
-            const M4 recline = translate({-0.66f, 0.83f, zs}) * rotate_z(0.24f);
-            mb.box({0.0f, 0.0f, 0.0f}, {0.055f, 0.23f, 0.20f}, seat_red, mat::Trim, recline);
-            mb.box({0.02f, 0.0f, 0.18f}, {0.075f, 0.19f, 0.035f}, interior, mat::Trim, recline);
-            mb.box({0.02f, 0.0f, -0.18f}, {0.075f, 0.19f, 0.035f}, interior, mat::Trim, recline);
-            mb.box({-0.01f, 0.27f, 0.0f}, {0.045f, 0.075f, 0.11f}, seat_red, mat::Trim, recline);
+        const Color dash_blk{0.024f, 0.026f, 0.030f};
+        const Color gunmetal{0.085f, 0.090f, 0.100f};
+        const Color recaro_red{0.38f, 0.016f, 0.016f};
+        const Color kevlar_shell{0.055f, 0.044f, 0.026f};
+        const Color dial_cream{0.82f, 0.80f, 0.74f};
+
+        // Wrap-around driver-angled FD3S "fighter-jet" curved dashboard + passenger upper cowl.
+        mb.box({0.25f, 0.72f, 0.0f}, {0.22f, 0.11f, 0.62f}, dash_blk, mat::Trim);
+        // Sculpted curved upper dash pad sloping smoothly under the windshield cowl.
+        for (int k = 0; k < 12; ++k) {
+            const float z0 = mixf(-0.62f, 0.62f, static_cast<float>(k) / 12.0f);
+            const float z1 = mixf(-0.62f, 0.62f, static_cast<float>(k + 1) / 12.0f);
+            const float bow0 = 0.035f * (1.0f - (z0 / 0.62f) * (z0 / 0.62f));
+            const float bow1 = 0.035f * (1.0f - (z1 / 0.62f) * (z1 / 0.62f));
+            mb.quad({0.46f + bow0, 0.815f, z0}, {0.46f + bow1, 0.815f, z1},
+                    {0.15f + bow1 * 0.5f, 0.828f, z1}, {0.15f + bow0 * 0.5f, 0.828f, z0}, dash_blk,
+                    mat::Trim);
         }
-        mb.box({-1.22f, 0.69f, 0.0f}, {0.32f, 0.05f, 0.58f}, interior, mat::Trim);
-        add_tube_segment(mb, {-1.18f, 0.79f, -0.52f}, {-1.18f, 0.79f, 0.52f}, 0.018f, 0.018f, 10,
+        // Domed RHD (+Z) 5-gauge instrument binnacle hood + Spirit R white/cream dials w/ chrome rings!
+        add_ellipsoid(mb, {0.22f, 0.845f, 0.335f}, {0.14f, 0.068f, 0.195f}, 8, 14, dash_blk,
+                      mat::Trim);
+        // Five recessed white Spirit R gauge faces + chrome trim bezels facing driver (-X).
+        const std::array<std::array<float, 3>, 5> dials{{
+            {0.335f, 0.845f, 0.040f},  // center 9k rpm tachometer
+            {0.422f, 0.838f, 0.034f},  // right 180 km/h speedometer
+            {0.258f, 0.858f, 0.022f},  // upper-left boost gauge
+            {0.258f, 0.815f, 0.020f},  // lower-left coolant temp
+            {0.205f, 0.832f, 0.020f},  // far-left fuel gauge
+        }};
+        for (const auto& d : dials) {
+            const V3 dc{0.105f, d[1], d[0]};
+            mb.disc(dc, {-1, 0, 0}, {0, 1, 0}, d[2], 14, dial_cream, mat::Trim);
+            mb.annulus(dc + V3{-0.002f, 0, 0}, {-1, 0, 0}, {0, 1, 0}, d[2] * 0.92f, d[2] * 1.08f,
+                       14, chrome, mat::Chrome);
+        }
+
+        // High center transmission tunnel, angled Spirit R gunmetal center stack, 5MT shifter & handbrake.
+        mb.box({-0.25f, 0.56f, 0.0f}, {0.48f, 0.10f, 0.12f}, dash_blk, mat::Trim);
+        mb.box({0.14f, 0.69f, 0.02f}, {0.06f, 0.12f, 0.11f}, gunmetal, mat::GlossTrim,
+               rotate_y(0.18f));
+        add_tube_segment(mb, {0.02f, 0.64f, 0.03f}, {-0.02f, 0.77f, 0.03f}, 0.028f, 0.010f, 10,
+                         dash_blk, mat::Trim);
+        add_ellipsoid(mb, {-0.022f, 0.785f, 0.03f}, {0.022f, 0.026f, 0.022f}, 8, 12,
+                      {0.035f, 0.036f, 0.040f}, mat::GlossTrim);
+        add_tube_segment(mb, {-0.22f, 0.64f, 0.075f}, {-0.08f, 0.69f, 0.075f}, 0.011f, 0.012f, 8,
+                         dash_blk, mat::Trim);
+
+        // 370 mm 3-spoke perforated leather Nardi steering wheel (RHD +Z) with smooth torus rim!
+        {
+            const V3 sw_c{0.02f, 0.805f, 0.335f};
+            const V3 sw_n = normalize(V3{-0.92f, 0.38f, 0.0f});
+            const V3 sw_u{0.0f, 0.0f, 1.0f};
+            const V3 sw_v = cross(sw_n, sw_u);
+            constexpr int kRimN = 24;
+            constexpr int kTubeN = 8;
+            const float R_rim = 0.176f, r_grip = 0.0155f;
+            for (int i = 0; i < kRimN; ++i) {
+                const float a0 = 2.0f * kPiF * static_cast<float>(i) / kRimN;
+                const float a1 = 2.0f * kPiF * static_cast<float>(i + 1) / kRimN;
+                const V3 dir0 = sw_u * std::cos(a0) + sw_v * std::sin(a0);
+                const V3 dir1 = sw_u * std::cos(a1) + sw_v * std::sin(a1);
+                const V3 c0 = sw_c + dir0 * R_rim;
+                const V3 c1 = sw_c + dir1 * R_rim;
+                for (int k = 0; k < kTubeN; ++k) {
+                    const float b0 = 2.0f * kPiF * static_cast<float>(k) / kTubeN;
+                    const float b1 = 2.0f * kPiF * static_cast<float>(k + 1) / kTubeN;
+                    const V3 off00 = dir0 * (std::cos(b0) * r_grip) + sw_n * (std::sin(b0) * r_grip);
+                    const V3 off01 = dir0 * (std::cos(b1) * r_grip) + sw_n * (std::sin(b1) * r_grip);
+                    const V3 off10 = dir1 * (std::cos(b0) * r_grip) + sw_n * (std::sin(b0) * r_grip);
+                    const V3 off11 = dir1 * (std::cos(b1) * r_grip) + sw_n * (std::sin(b1) * r_grip);
+                    mb.quad(c0 + off00, c1 + off10, c1 + off11, c0 + off01, dash_blk, mat::Trim);
+                }
+            }
+            // 3 Nardi spokes (3, 6, 9 o'clock) + airbag hub + chrome Mazda center badge.
+            for (const float ang : {0.0f, kPiF, -0.5f * kPiF}) {
+                const V3 sp_dir = sw_u * std::cos(ang) + sw_v * std::sin(ang);
+                add_tube_segment(mb, sw_c + sp_dir * 0.045f, sw_c + sp_dir * (R_rim - 0.01f),
+                                 0.016f, 0.011f, 6, gunmetal, mat::Metal);
+            }
+            add_ellipsoid(mb, sw_c - sw_n * 0.012f, {0.042f, 0.056f, 0.062f}, 8, 12, dash_blk,
+                          mat::Trim);
+            mb.annulus(sw_c + sw_n * 0.032f, sw_n, sw_u, 0.014f, 0.019f, 14, chrome, mat::Chrome);
+            add_tube_segment(mb, {0.16f, 0.755f, 0.335f}, sw_c, 0.026f, 0.024f, 8, dash_blk,
+                             mat::Trim);
+        }
+
+        // 2x Sculpted Crimson Recaro RZ / Spirit R Carbon-Kevlar Bucket Seats (z = +/-0.335)
+        // with TRUE OPEN HARNESS PASS-THROUGH SLOTS & exposed dark Kevlar composite shell backs!
+        for (const float zs : {-0.335f, 0.335f}) {
+            // Deep-bolstered seat base cushion + sculpted thigh side bolsters.
+            mb.box({-0.32f, 0.54f, zs}, {0.22f, 0.055f, 0.175f}, recaro_red, mat::Trim);
+            for (const float bs : {-1.0f, 1.0f}) {
+                add_ellipsoid(mb, {-0.29f, 0.595f, zs + bs * 0.185f}, {0.21f, 0.068f, 0.045f}, 6,
+                              10, recaro_red, mat::Trim);
+            }
+            // Reclined sculpted backrest frame (local +Y up along seat spine, +X forward).
+            const M4 rec = translate({-0.55f, 0.80f, zs}) * rotate_z(0.24f);
+            // Lower crimson backrest cushion + curved Kevlar back shell (y_loc in [-0.24, +0.08]).
+            mb.box({0.015f, -0.08f, 0.0f}, {0.032f, 0.165f, 0.155f}, recaro_red, mat::Trim, rec);
+            mb.box({-0.025f, -0.07f, 0.0f}, {0.022f, 0.175f, 0.178f}, kevlar_shell, mat::GlossTrim,
+                   rec);
+            // Deep curved lateral rib/shoulder bolsters sweeping organically into integrated headrest
+            // (smooth tubular bolsters + flat-oval rounded Recaro headrest, zero ball/box look!).
+            for (const float bs : {-1.0f, 1.0f}) {
+                // Smooth curved rib-to-shoulder bolster tube
+                add_tube_segment(mb, rec.transform_point({0.032f, -0.21f, bs * 0.172f}),
+                                 rec.transform_point({0.038f, 0.05f, bs * 0.178f}), 0.046f, 0.048f,
+                                 12, recaro_red, mat::Trim);
+                add_tube_segment(mb, rec.transform_point({0.038f, 0.05f, bs * 0.178f}),
+                                 rec.transform_point({0.014f, 0.21f, bs * 0.118f}), 0.048f, 0.038f,
+                                 12, recaro_red, mat::Trim);
+                add_tube_segment(mb, rec.transform_point({0.014f, 0.21f, bs * 0.118f}),
+                                 rec.transform_point({0.004f, 0.265f, bs * 0.068f}), 0.038f, 0.034f,
+                                 12, recaro_red, mat::Trim);
+                // Smooth Kevlar composite outer back shell behind each bolster.
+                add_tube_segment(mb, rec.transform_point({-0.016f, -0.20f, bs * 0.175f}),
+                                 rec.transform_point({-0.020f, 0.20f, bs * 0.122f}), 0.030f, 0.026f,
+                                 10, kevlar_shell, mat::GlossTrim);
+            }
+            // Dark charcoal harness-slot bezel frame flanking the TRUE OPEN cutout (y_loc 0.09..0.165)
+            // — light passes straight through the Recaro neck opening just like spirit_r_1.jpg!
+            mb.box({0.005f, 0.088f, 0.0f}, {0.034f, 0.010f, 0.115f}, dash_blk, mat::Trim, rec);
+            mb.box({0.005f, 0.168f, 0.0f}, {0.034f, 0.010f, 0.105f}, dash_blk, mat::Trim, rec);
+            for (const float bs : {-1.0f, 1.0f}) {
+                mb.box({0.005f, 0.128f, bs * 0.098f}, {0.034f, 0.045f, 0.012f}, dash_blk, mat::Trim,
+                       rec);
+            }
+            // Sculpted slim tapered Recaro integrated headrest pad + Kevlar rear cap (flat oval!).
+            add_ellipsoid(mb, rec.transform_point({0.008f, 0.232f, 0.0f}), {0.038f, 0.078f, 0.112f},
+                          10, 16, recaro_red, mat::Trim);
+            add_ellipsoid(mb, rec.transform_point({-0.016f, 0.232f, 0.0f}),
+                          {0.026f, 0.074f, 0.108f}, 8, 14, kevlar_shell, mat::GlossTrim);
+        }
+
+        // Interior door cards, rear 2-seater carpeted storage bins, aluminum strut bar, & rearview mirror.
+        for (const float zs : {-1.0f, 1.0f}) {
+            mb.box({-0.15f, 0.68f, zs * 0.655f}, {0.58f, 0.14f, 0.035f}, dash_blk, mat::Trim);
+        }
+        mb.box({-1.22f, 0.64f, 0.0f}, {0.42f, 0.06f, 0.58f}, interior, mat::Trim);
+        for (const float zs : {-0.26f, 0.26f}) {
+            mb.box({-0.86f, 0.67f, zs}, {0.14f, 0.055f, 0.21f}, dash_blk, mat::Trim);
+        }
+        add_tube_segment(mb, {-1.18f, 0.77f, -0.52f}, {-1.18f, 0.77f, 0.52f}, 0.017f, 0.017f, 10,
                          alloy, mat::Metal);
-        mb.box({-0.14f, 1.08f, 0.0f}, {0.02f, 0.028f, 0.095f}, trim, mat::Trim);
+        // Interior rearview mirror suspended from upper windshield header on angled black stalk.
+        add_tube_segment(mb, {-0.045f, 1.148f, 0.0f}, {0.025f, 1.095f, 0.0f}, 0.008f, 0.007f, 6,
+                         dash_blk, mat::Trim);
+        add_ellipsoid(mb, {0.025f, 1.088f, 0.0f}, {0.018f, 0.025f, 0.095f}, 6, 12, dash_blk,
+                      mat::Trim);
     }
 
     // ---- 7. Series 8 ('99-spec / Spirit R) front fascia: 3D recessed three-intake bumper,
@@ -1337,18 +1723,31 @@ std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
         }
     }
 
-    // ---- 8. Sculpted aerodynamic teardrop door mirrors (anchored cleanly on beltline) -------
+    // ---- 8. Sculpted aerodynamic teardrop door mirrors (anchored cleanly on door shoulder,
+    //         just aft/below the black A-pillar sail gusset — matches Mazda Museum spirit_r_6.jpg!)
     for (const float zs : {1.0f, -1.0f}) {
-        const float x_m = 0.24f;
+        const float x_m = 0.31f;
         const float y_belt = body_yh(x_m);
         const float z_belt = sample_fender_outer_z(x_m, y_belt, af, ar);
-        add_tapered_bar(mb, {x_m + 0.02f, y_belt - 0.018f, zs * (z_belt - 0.035f)},
-                        {x_m - 0.005f, y_belt + 0.048f, zs * 0.855f}, {1, 0, 0}, 0.036f, 0.026f,
-                        {0, 1, 0}, 0.018f, 0.016f, paint, mat::Paint);
-        add_ellipsoid(mb, {x_m - 0.020f, y_belt + 0.062f, zs * 0.895f}, {0.068f, 0.046f, 0.084f},
-                      12, 18, paint, mat::Paint);
-        mb.disc({x_m - 0.086f, y_belt + 0.060f, zs * 0.895f}, {-1, 0, 0}, {0, 1, 0}, 0.036f, 16,
-                {0.38f, 0.44f, 0.50f}, mat::GlossTrim);
+        // Sculpted curved pedestal stalk + circular fold-pivot seam collar on upper door skin.
+        const V3 base_c{x_m + 0.035f, y_belt - 0.026f, zs * (z_belt - 0.020f)};
+        const V3 neck_c{x_m + 0.012f, y_belt + 0.025f, zs * (z_belt + 0.052f)};
+        const V3 head_c{x_m - 0.018f, y_belt + 0.054f, zs * 0.892f};
+        add_tube_segment(mb, base_c, base_c + V3{-0.008f, 0.018f, zs * 0.018f}, 0.034f, 0.028f, 14,
+                         paint, mat::Paint);
+        add_tube_segment(mb, base_c + V3{-0.008f, 0.018f, zs * 0.018f},
+                         base_c + V3{-0.010f, 0.022f, zs * 0.022f}, 0.027f, 0.027f, 14, trim,
+                         mat::Trim);
+        add_tube_segment(mb, base_c + V3{-0.010f, 0.022f, zs * 0.022f}, neck_c, 0.026f, 0.024f, 14,
+                         paint, mat::Paint);
+        add_tube_segment(mb, neck_c, head_c + V3{0.02f, -0.01f, -zs * 0.02f}, 0.026f, 0.032f, 14,
+                         paint, mat::Paint);
+        // Compound-curved aerodynamic teardrop mirror shell + recessed dark frame & blue-silver glass.
+        add_ellipsoid(mb, head_c, {0.064f, 0.046f, 0.082f}, 12, 20, paint, mat::Paint);
+        mb.disc(head_c + V3{-0.060f, -0.002f, 0.0f}, {-1, 0, 0}, {0, 1, 0}, 0.041f, 18, trim,
+                mat::Trim);
+        mb.disc(head_c + V3{-0.062f, -0.002f, 0.0f}, {-1, 0, 0}, {0, 1, 0}, 0.036f, 18,
+                {0.58f, 0.66f, 0.74f}, mat::Chrome);
     }
 
     // ---- 9. Curved Kouki rear fascia, recessed plate pocket, pill lamps & right-side exhaust
@@ -1485,118 +1884,91 @@ std::vector<Vertex> build_car_glass(const drift::VehicleParams& /*p*/) {
     MeshBuilder mb;
     const Color glass{1.0f, 1.0f, 1.0f};
 
-    // Curved front windshield.
+    // Emit all 3 flush curved window panes directly from the EXACT unified C2 greenhouse dome
+    // (guaranteed 0.00 mm seam gap against A-pillars, double-bubble roof & C-pillar sails!).
+    // Vertex color channels encode exact glazing metadata for shaders.hpp:
+    //   r = normalized inward distance from window edge (0 at black weatherstrip -> 1 at 45 mm inside)
+    //   g = 1.0 on bubble rear hatch glass (enables horizontal copper defroster grid)
+    //   b = 1.0 on front windshield (enables subtle top sun-visor tint band)
     {
-        constexpr int kU = 12;
-        constexpr int kV = 8;
-        auto ws_pt = [&](int iu, int iv) -> V3 {
-            const float u = -1.0f + 2.0f * static_cast<float>(iu) / static_cast<float>(kU);
-            const float v = static_cast<float>(iv) / static_cast<float>(kV);
-            const float z_half = mixf(0.668f, 0.490f, v);
-            const float bow_x = 0.048f * (1.0f - u * u) * (1.0f - 0.35f * v);
-            const float x = mixf(0.328f, -0.285f, v) + bow_x;
-            const float y_base = mixf(body_yh(0.33f) + 0.005f, 1.170f, v);
-            const float bow_y = 0.020f * (1.0f - u * u) * v;
-            return {x, y_base + bow_y, u * z_half};
-        };
-        auto ws_nrm = [&](int iu, int iv) {
-            const V3 du = ws_pt(std::min(iu + 1, kU), iv) - ws_pt(std::max(iu - 1, 0), iv);
-            const V3 dv = ws_pt(iu, std::min(iv + 1, kV)) - ws_pt(iu, std::max(iv - 1, 0));
-            V3 n = normalize(cross(du, dv));
-            if (n.x < 0.0f) n = -n;
-            return n;
-        };
-        for (int iu = 0; iu < kU; ++iu) {
-            for (int iv = 0; iv < kV; ++iv) {
-                const V3 a = ws_pt(iu, iv), b = ws_pt(iu + 1, iv);
-                const V3 c = ws_pt(iu + 1, iv + 1), d = ws_pt(iu, iv + 1);
-                const V3 na = ws_nrm(iu, iv), nb = ws_nrm(iu + 1, iv);
-                const V3 nc = ws_nrm(iu + 1, iv + 1), nd = ws_nrm(iu, iv + 1);
-                mb.vertex(a, na, glass, mat::Glass);
-                mb.vertex(b, nb, glass, mat::Glass);
-                mb.vertex(c, nc, glass, mat::Glass);
-                mb.vertex(a, na, glass, mat::Glass);
-                mb.vertex(c, nc, glass, mat::Glass);
-                mb.vertex(d, nd, glass, mat::Glass);
+        std::vector<std::array<V3, kGhProf>> gh_grid(kGhStations + 1);
+        std::vector<std::array<V3, kGhProf>> gh_nrm(kGhStations + 1);
+        for (int i = 0; i <= kGhStations; ++i) {
+            for (int j = 0; j < kGhProf; ++j) {
+                gh_grid[static_cast<std::size_t>(i)][static_cast<std::size_t>(j)] =
+                    eval_greenhouse_pt(i, j);
             }
         }
-    }
-
-    // Sweeping FD3S bubble fastback rear hatch glass.
-    {
-        constexpr int kU = 12;
-        constexpr int kV = 10;
-        auto rh_pt = [&](int iu, int iv) -> V3 {
-            const float u = -1.0f + 2.0f * static_cast<float>(iu) / static_cast<float>(kU);
-            const float v = static_cast<float>(iv) / static_cast<float>(kV);
-            const float z_half = mixf(0.620f, 0.486f, v);
-            const float x = mixf(-1.580f, -0.955f, v) - 0.045f * (1.0f - u * u) * (1.0f - 0.4f * v);
-            const float y_base = mixf(body_yh(-1.58f) + 0.005f, 1.168f, v);
-            const float arch =
-                0.034f * std::sin(v * kPiF) + 0.024f * (1.0f - u * u) * (0.4f + 0.6f * v);
-            return {x, y_base + arch, u * z_half};
-        };
-        auto rh_nrm = [&](int iu, int iv) {
-            const V3 du = rh_pt(std::min(iu + 1, kU), iv) - rh_pt(std::max(iu - 1, 0), iv);
-            const V3 dv = rh_pt(iu, std::min(iv + 1, kV)) - rh_pt(iu, std::max(iv - 1, 0));
-            V3 n = normalize(cross(du, dv));
-            if (n.y < 0.0f) n = -n;
-            return n;
-        };
-        for (int iu = 0; iu < kU; ++iu) {
-            for (int iv = 0; iv < kV; ++iv) {
-                const V3 a = rh_pt(iu, iv), b = rh_pt(iu + 1, iv);
-                const V3 c = rh_pt(iu + 1, iv + 1), d = rh_pt(iu, iv + 1);
-                const V3 na = rh_nrm(iu, iv), nb = rh_nrm(iu + 1, iv);
-                const V3 nc = rh_nrm(iu + 1, iv + 1), nd = rh_nrm(iu, iv + 1);
-                mb.vertex(a, na, glass, mat::Glass);
-                mb.vertex(b, nb, glass, mat::Glass);
-                mb.vertex(c, nc, glass, mat::Glass);
-                mb.vertex(a, na, glass, mat::Glass);
-                mb.vertex(c, nc, glass, mat::Glass);
-                mb.vertex(d, nd, glass, mat::Glass);
+        for (int i = 0; i <= kGhStations; ++i) {
+            for (int j = 0; j < kGhProf; ++j) {
+                const auto ui = static_cast<std::size_t>(i);
+                const auto uj = static_cast<std::size_t>(j);
+                const auto jm = static_cast<std::size_t>(std::max(j - 1, 0));
+                const auto jp = static_cast<std::size_t>(std::min(j + 1, kGhProf - 1));
+                V3 tu = gh_grid[ui][jp] - gh_grid[ui][jm];
+                if (length(tu) < 1e-6f) tu = {0.0f, 1.0f, 0.0f};
+                V3 tx;
+                if (i == 0) tx = {0.0f, 0.0f, 1.0f};
+                else if (i == kGhStations) tx = {0.0f, 0.0f, -1.0f};
+                else {
+                    tx = gh_grid[static_cast<std::size_t>(i + 1)][uj] -
+                         gh_grid[static_cast<std::size_t>(i - 1)][uj];
+                    if (length(tx) < 1e-6f) tx = {0.01f, 0.0f, 0.0f};
+                }
+                V3 n = normalize(cross(tx, tu));
+                const V3 p0 = gh_grid[ui][uj];
+                const V3 out{p0.x + 0.55f, p0.y - 0.78f, p0.z + 0.002f};
+                if (dot(n, out) < 0.0f) n = -n;
+                if (j == kGhProf - 1 || i == 0 || i == kGhStations) {
+                    n.z = 0.0f;
+                    n = normalize(n);
+                }
+                gh_nrm[ui][uj] = n;
             }
         }
-    }
 
-    // One-piece curved side windows.
-    for (const float sz : {1.0f, -1.0f}) {
-        constexpr int kX = 14;
-        constexpr int kV = 6;
-        auto sw_pt = [&](int ix, int iv) -> V3 {
-            const float tx = static_cast<float>(ix) / static_cast<float>(kX);
-            const float v = static_cast<float>(iv) / static_cast<float>(kV);
-            const float x_bot = mixf(-1.54f, 0.30f, tx);
-            const float x_top = mixf(-0.96f, -0.29f, tx);
-            const float x = mixf(x_bot, x_top, v);
-            const float y_bot = body_yh(x_bot) + 0.005f;
-            const float y_top = 1.168f + 0.022f * std::sin(tx * kPiF);
-            const float y = mixf(y_bot, y_top, v);
-            const float z_bot = mixf(0.635f, 0.660f, tx);
-            const float z_top = 0.488f + 0.010f * std::sin(tx * kPiF);
-            const float tumble = 0.022f * std::sin(v * kPiF);
-            const float z = sz * (mixf(z_bot, z_top, v) + tumble);
-            return {x, y, z};
-        };
-        auto sw_nrm = [&](int ix, int iv) {
-            const V3 dx = sw_pt(std::min(ix + 1, kX), iv) - sw_pt(std::max(ix - 1, 0), iv);
-            const V3 dv = sw_pt(ix, std::min(iv + 1, kV)) - sw_pt(ix, std::max(iv - 1, 0));
-            V3 n = normalize(cross(dx, dv));
-            if (n.z * sz < 0.0f) n = -n;
-            return n;
-        };
-        for (int ix = 0; ix < kX; ++ix) {
-            for (int iv = 0; iv < kV; ++iv) {
-                const V3 a = sw_pt(ix, iv), b = sw_pt(ix + 1, iv);
-                const V3 c = sw_pt(ix + 1, iv + 1), d = sw_pt(ix, iv + 1);
-                const V3 na = sw_nrm(ix, iv), nb = sw_nrm(ix + 1, iv);
-                const V3 nc = sw_nrm(ix + 1, iv + 1), nd = sw_nrm(ix, iv + 1);
-                mb.vertex(a, na, glass, mat::Glass);
-                mb.vertex(b, nb, glass, mat::Glass);
-                mb.vertex(c, nc, glass, mat::Glass);
-                mb.vertex(a, na, glass, mat::Glass);
-                mb.vertex(c, nc, glass, mat::Glass);
-                mb.vertex(d, nd, glass, mat::Glass);
+        for (int side = 0; side < 2; ++side) {
+            const float sz = (side == 0) ? 1.0f : -1.0f;
+            auto GP = [&](int i, int j) {
+                V3 v = gh_grid[static_cast<std::size_t>(i)][static_cast<std::size_t>(j)];
+                v.z *= sz;
+                return v;
+            };
+            auto GN = [&](int i, int j) {
+                V3 n = gh_nrm[static_cast<std::size_t>(i)][static_cast<std::size_t>(j)];
+                n.z *= sz;
+                return n;
+            };
+            for (int i = 0; i < kGhStations; ++i) {
+                for (int j = 0; j < kGhProf - 1; ++j) {
+                    const ClipVert va{GP(i, j), GN(i, j)};
+                    const ClipVert vb{GP(i + 1, j), GN(i + 1, j)};
+                    const ClipVert vc{GP(i + 1, j + 1), GN(i + 1, j + 1)};
+                    const ClipVert vd{GP(i, j + 1), GN(i, j + 1)};
+
+                    auto emit_pane = [&](auto&& sdf_fn, float tag_g, float tag_b, bool side_mask) {
+                        std::vector<std::array<ClipVert, 3>> pane{{va, vb, vc}, {va, vc, vd}};
+                        clip_tris_inside_sdf(pane, [&](const V3& p) { return sdf_fn(p) + 0.012f; });
+                        if (side_mask) {
+                            // Keep side glass strictly clear of the A-pillar sail gusset & hidden door handle.
+                            clip_tris_outside_sdf(pane, [](const V3& p) { return 0.298f - p.x; });
+                            clip_tris_outside_sdf(pane, [](const V3& p) { return p.x + 0.753f; });
+                        }
+                        for (const auto& t : pane) {
+                            if (length(cross(t[1].p - t[0].p, t[2].p - t[0].p)) > 1e-10f) {
+                                for (const auto& cv : t) {
+                                    const float d_in = std::max(-(sdf_fn(cv.p) + 0.012f), 0.0f);
+                                    const float edge_r = std::clamp(d_in / 0.048f, 0.0f, 1.0f);
+                                    mb.vertex(cv.p - cv.n * 0.0045f, cv.n, {edge_r, tag_g, tag_b},
+                                              mat::Glass);
+                                }
+                            }
+                        }
+                    };
+                    emit_pane(sdf_windshield, 0.0f, 1.0f, false);
+                    emit_pane(sdf_side_window, 0.0f, 0.0f, true);
+                    emit_pane(sdf_rear_hatch, 1.0f, 0.0f, false);
+                }
             }
         }
     }
