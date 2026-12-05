@@ -464,9 +464,9 @@ std::vector<Vertex> build_garage(const drift::Garage& g) {
         }
     }
 
-    // Hanging JIS Z 8210 white-ground directional aisle exit signs (通路誘導灯) at y = 2.74 m
-    // (strictly above the 2.60 m camera ceiling clamp).
-    for (const float sx : {-12.0f, 12.0f}) {
+    // Hanging JIS Z 8210 white-ground directional aisle exit signs (通路誘導灯) at x = +/-15 m,
+    // centred between cross-beams (x = 6k) and 3 m clear of ceiling fluorescent troffers.
+    for (const float sx : {-15.0f, 15.0f}) {
         for (const float sz : {-9.25f, 9.25f}) {
             const float px = 0.024f;
             const char* txt = "\x03 \x01\x02 EXIT";
