@@ -73,7 +73,7 @@ physics/   drift_physics: a headless static library (links only the C++ runtime)
               deterministic per-wheel surface_grip_at map matching concrete sheen & parking bays
   simulation  240 Hz step, anti-tunnelling sweep, contact resolution, drift scoring, input shaping
   timestep    integer-exact fixed-step accumulator (frame-delta clamp + step cap)
-tests/     zero-dependency harness, 64 cases in 7 CTest suites (including procedural geometry)
+tests/     zero-dependency harness, 67 cases in 8 CTest suites (incl. procedural geometry and the HUD)
 game/      rx7drift executable
   metal_impl.cpp  the only TU defining NS_/CA_/MTL_PRIVATE_IMPLEMENTATION
   renderer        CAMetalLayer from SDL_Metal_GetLayer, 4x memoryless MSAA, reverse-Z Depth32Float,
@@ -120,7 +120,7 @@ shrinks in narrow windows.
 
 **Verified on Apple Silicon:** both Debug (ASan + UBSan) and Release (ThinLTO) builds compile with
 zero warnings under full `-Werror` and link against Metal, QuartzCore, Foundation, and SDL2; all
-**7 of 7 CTest suites (64 cases)** pass in Debug and Release; the embedded MSL shaders compile
+**8 of 8 CTest suites (67 cases)** pass in Debug and Release; the embedded MSL shaders compile
 cleanly on the local Metal device; and headless 4× memoryless MSAA Metal captures (`--capture`)
 render all 5 factory paints, pop-up states, reverse/brake lighting, and desktop/portrait/tiny HUD
 layouts (including boost bar and active differential readout) cleanly. Live interactive

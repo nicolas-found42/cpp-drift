@@ -911,6 +911,7 @@ int main(int argc, char** argv) {
             hud_state.paused = paused;
             hud_state.controller = pad.pad != nullptr;
             hud_state.impact_flash = impact_flash;
+            hud_state.time_s = elapsed;
             hud_state.camera_name = camera.name();
             hud_state.paint_name = kFactoryPaints[paint_index].name;
             hud_state.diff_name = drift::diff_name(vp.diff.type);

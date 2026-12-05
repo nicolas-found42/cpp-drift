@@ -39,6 +39,7 @@ struct HudState {
     bool show_help{true};
     bool controller{false};
     double impact_flash{0};  ///< 0..1
+    double time_s{0};        ///< wall-clock seconds, drives blinking indicators
     const char* camera_name{"CHASE"};
     const char* paint_name{"VINTAGE RED"};
     const char* diff_name{"2-WAY LSD"};
