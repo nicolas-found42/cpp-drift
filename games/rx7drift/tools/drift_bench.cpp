@@ -34,6 +34,16 @@ Simulation make_sim(EngineMap map, DiffType diff) {
     return s;
 }
 
+// Every row enters at the same speed and gear: cruise_to's bang-bang throttle overshoots by a
+// different amount on each torque curve, so the approach always runs on the street map.
+Simulation rolling_start(EngineMap map, DiffType diff, double speed, double seconds) {
+    Simulation approach = make_sim(EngineMap::StreetTune, diff);
+    scen::cruise_to(approach, speed, seconds);
+    Simulation s = make_sim(map, diff);
+    s.set_state(approach.state());
+    return s;
+}
+
 void straight_line(EngineMap map, DiffType diff, Row& r) {
     Simulation s = make_sim(map, diff);
     double dist = 0.0;
@@ -87,16 +97,14 @@ void free_rev(EngineMap map, DiffType diff, Row& r) {
 
 // Same coasting tight turn as the 2-way LSD test: a looser diff lets the car rotate more.
 void lift_turn_in(EngineMap map, DiffType diff, Row& r) {
-    Simulation s = make_sim(map, diff);
-    scen::cruise_to(s, 5.0, 4.0);
+    Simulation s = rolling_start(map, diff, 5.0, 4.0);
     scen::run(s, {.throttle = 0.0, .steer = 1.0}, 1.0);
     r.turn_in = scen::deg(s.state().yaw_rate);
 }
 
 // Same initiation and driver as scen::establish_drift, on the chosen map and diff.
 void held_drift(EngineMap map, DiffType diff, Row& r) {
-    Simulation s = make_sim(map, diff);
-    scen::cruise_to(s, 12.0);
+    Simulation s = rolling_start(map, diff, 12.0, 6.0);
     for (int i = 0; i < 3 * static_cast<int>(Simulation::kHz); ++i) {
         if (scen::deg(body_slip_angle(s.state())) < -15.0) break;
         s.step({.throttle = 1.0, .steer = 1.0});
