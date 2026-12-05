@@ -92,6 +92,7 @@ if(DRIFT_BUILD_TESTS)
         tests/test_meshgen.cpp
         tests/test_hud.cpp
         game/meshgen.cpp
+        game/car_mesh.cpp
         game/hud.cpp)
     target_include_directories(drift_tests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/tests
@@ -179,6 +180,7 @@ if(DRIFT_BUILD_GAME)
         game/metal_impl.cpp
         game/renderer.cpp
         game/meshgen.cpp
+        game/car_mesh.cpp
         game/hud.cpp
         game/audio.cpp)
     target_include_directories(rx7drift PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/game)
