@@ -17,6 +17,7 @@ ctest --preset debug --output-on-failure
 cmake --preset release && cmake --build --preset release
 ./build/release/bin/rx7drift     # -O3 -mcpu=apple-m1 -flto=thin
 ./build/release/bin/rx7drift --capture ./captures  # headless Metal PPM showcase capture
+./build/release/drift_bench      # handling figures per engine map and diff (--csv for a sheet)
 ```
 
 **metal-cpp lookup order:** `-DMETAL_CPP_DIR=…`, then `$METAL_CPP_DIR`, then `third_party/metal-cpp`,
@@ -76,6 +77,7 @@ physics/   drift_physics: a headless static library (links only the C++ runtime)
   simulation  240 Hz step, anti-tunnelling sweep, contact resolution, drift scoring, input shaping
   timestep    integer-exact fixed-step accumulator (frame-delta clamp + step cap)
 tests/     zero-dependency harness, 73 cases in 8 CTest suites (incl. procedural geometry and the HUD)
+tools/     drift_bench: 0-100, 400 m, 100-0, free-rev, lift turn-in and held-drift figures
 game/      rx7drift executable
   metal_impl.cpp  the only TU defining NS_/CA_/MTL_PRIVATE_IMPLEMENTATION
   renderer        CAMetalLayer from SDL_Metal_GetLayer, 4x memoryless MSAA, reverse-Z Depth32Float,
