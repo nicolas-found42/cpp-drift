@@ -255,7 +255,8 @@ public:
         for (const Flame& f : flames_) {
             const float t = f.age / f.life;
             for (const float s : {0.15f, 0.5f, 0.85f}) {
-                const V3 p = body.transform_point({-2.165f - s * f.len, 0.222f, f.z});
+                const float tip_x = (f.z < 0.48f) ? -2.082f : -2.068f;
+                const V3 p = body.transform_point({tip_x - s * f.len, 0.228f, f.z});
                 const float size = (0.035f + 0.075f * s) * (1.0f - 0.4f * t);
                 const float heat = f.heat * (1.0f - t) * (1.0f - 0.5f * s);
                 const V3 r = right * size;
@@ -667,13 +668,19 @@ int run_headless_capture(const std::string& out_dir) {
 
     ok = ok && capture("02_car_rear34_brake.ppm", 1280, 720, hero, hp + V3{-4.4f, 1.45f, 2.5f},
                        hp + V3{0.0f, 0.62f, 0.0f}, 0.85f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
+    ok = ok && capture("02b_car_rear_straight.ppm", 1280, 720, hero, hp + V3{-4.6f, 1.18f, 0.0f},
+                       hp + V3{0.0f, 0.60f, 0.0f}, 0.72f, 0.0f, 0, 1.5f, nullptr, nullptr, nullptr);
     hero.brake = 0.0;
     ok = ok && capture("03_car_front34_lights.ppm", 1280, 720, hero, hp + V3{4.4f, 1.35f, 2.4f},
                        hp + V3{0.2f, 0.58f, 0.0f}, 0.85f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
     ok = ok && capture("03b_car_front34_closed.ppm", 1280, 720, hero, hp + V3{4.4f, 1.35f, 2.4f},
                        hp + V3{0.2f, 0.58f, 0.0f}, 0.85f, 0.0f, 0, 1.5f, nullptr, nullptr, nullptr);
+    ok = ok && capture("03c_car_front_straight.ppm", 1280, 720, hero, hp + V3{4.6f, 1.05f, 0.0f},
+                       hp + V3{0.0f, 0.56f, 0.0f}, 0.72f, 0.0f, 0, 1.5f, nullptr, nullptr, nullptr);
     ok = ok && capture("04_car_side.ppm", 1280, 720, hero, hp + V3{0.0f, 0.95f, 4.7f},
                        hp + V3{0.0f, 0.62f, 0.0f}, 0.72f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
+    ok = ok && capture("04b_car_top34.ppm", 1280, 720, hero, hp + V3{3.2f, 2.25f, 3.1f},
+                       hp + V3{-0.1f, 0.75f, 0.0f}, 0.78f, 0.0f, 0, 1.5f, nullptr, nullptr, nullptr);
     ok = ok && capture("05_garage_wide_west.ppm", 1280, 720, hero, {-14.0f, 1.85f, 13.5f},
                        {-42.0f, 1.25f, 2.0f}, 1.12f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
     ok = ok && capture("06_garage_wide_east.ppm", 1280, 720, hero, {-26.0f, 1.95f, 18.0f},
