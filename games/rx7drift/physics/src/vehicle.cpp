@@ -389,7 +389,8 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
     const double t_full = t_na + s.boost * std::max(0.0, t_wot - t_na);
     double engine_torque = 0.0;
     double closed_drag = 0.0;  // the in-gear drag folded into engine_torque
-    if (s.shift_timer > 0.0) {
+    const bool shifting = s.shift_timer > 0.0;
+    if (shifting) {
         s.shift_timer = std::max(0.0, s.shift_timer - dt);
         closed_drag = 0.45 * e.engine_brake_nm * (s.engine_rpm / e.redline_rpm);
         engine_torque = -closed_drag;
@@ -542,8 +543,11 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
                                       : 0.0;
             // Off throttle and declutched, the engine sheds rpm against its own friction and
             // pumping, which have a large constant part; ramp it in above idle for the governor.
+            // Shifts keep their own tuned drag.
             double free_torque = engine_torque;
-            if (throttle <= 0.05) {
+            if (shifting && throttle <= 0.05 && omega_e0 > idle_omega) {
+                free_torque -= e.engine_brake_nm * 0.6 * (s.engine_rpm / e.redline_rpm);
+            } else if (!shifting && throttle <= 0.05) {
                 const double ramp = clamp01((s.engine_rpm - e.idle_rpm) / 250.0);
                 const double drag =
                     e.free_rev_drag_nm + e.free_rev_drag_per_rpm * std::max(s.engine_rpm, 0.0);

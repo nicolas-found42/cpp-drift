@@ -249,6 +249,33 @@ TEST_CASE(drift, declutched_engine_drops_from_redline_to_idle_in_about_two_secon
     CHECK(std::abs(s.state().engine_rpm - e.idle_rpm) < 30.0);
 }
 
+TEST_CASE(drift, braking_downshift_keeps_its_tuned_rpm_drop) {
+    // The free-rev friction curve is for a declutched engine at rest in neutral; the auto box's
+    // 160 ms shift window keeps its own lighter drag so braking downshifts do not chirp the rears.
+    Simulation s(VehicleParams{}, scen::skidpad());
+    scen::cruise_to(s, 25.0);
+    REQUIRE(s.state().gear >= 2);
+    const int start_gear = s.state().gear;
+    double before = 0.0;
+    double lowest = 1e9;
+    bool shifted = false;
+    for (int i = 0; i < static_cast<int>(Simulation::kHz) * 3 && !shifted; ++i) {
+        const double rpm = s.state().engine_rpm;
+        s.step({.brake = 0.6});
+        if (s.state().gear < start_gear) {
+            before = rpm;
+            while (s.state().shift_timer > 0.0) {
+                lowest = std::min(lowest, s.state().engine_rpm);
+                s.step({.brake = 0.6});
+            }
+            shifted = true;
+        }
+    }
+    REQUIRE(shifted);
+    CHECK_MSG(before - lowest < 300.0, "engine fell %.0f rpm during the downshift",
+              before - lowest);
+}
+
 TEST_CASE(drift, holding_brake_at_rest_reverses_in_auto_and_throttle_returns_to_first) {
     Simulation s(VehicleParams{}, scen::skidpad());
     REQUIRE(!s.state().manual);
