@@ -218,6 +218,20 @@ TEST_CASE(drift, rev_limiter_holds_an_unloaded_engine_below_the_hard_clamp) {
     CHECK(std::abs(local_velocity(s.state()).x) < 0.05);  // declutched: the car stays put
 }
 
+TEST_CASE(drift, holding_brake_at_rest_reverses_in_auto_and_throttle_returns_to_first) {
+    Simulation s(VehicleParams{}, scen::skidpad());
+    REQUIRE(!s.state().manual);
+    scen::run(s, {.brake = 1.0}, 2.0);
+    CHECK(s.state().gear == -1);
+    CHECK_MSG(local_velocity(s.state()).x < -1.0, "reverse vx %.2f", local_velocity(s.state()).x);
+    CHECK(s.state().engine_rpm < s.params().engine.limiter_rpm + 150.0);
+
+    // W brakes the reversing car to a stop, then selects 1st and drives forward.
+    scen::run(s, {.throttle = 1.0}, 3.0);
+    CHECK(s.state().gear == 1);
+    CHECK_MSG(local_velocity(s.state()).x > 1.0, "forward vx %.2f", local_velocity(s.state()).x);
+}
+
 TEST_CASE(drift, scoring_preserves_multiplier_across_s_turn_and_scores_high_angle_entry) {
     const VehicleParams vp{};
     DriftScore sc{};
