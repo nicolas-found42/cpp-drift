@@ -35,7 +35,7 @@ come in as SYSTEM includes.
 | Key | Action | Gamepad |
 |---|---|---|
 | W / Up | throttle | RT |
-| S / Down | brake (hold at a standstill to reverse) | LT |
+| S / Down | brake; in auto, hold at a standstill to reverse (in manual, Q from 1st at a standstill selects R) | LT |
 | A D / Left Right | steer | left stick |
 | Space | handbrake (auto-declutches) | A |
 | Left / Right Shift | clutch kick | X |

@@ -280,7 +280,7 @@ void build_hud(HudBatch& b, const HudState& s, std::uint32_t w, std::uint32_t h)
     // ---- help (bottom-left), word-wrapped to the room left of the tachometer --------------
     if (s.show_help) {
         static const char* lines[] = {
-            "W/UP THROTTLE  S/DOWN BRAKE (HOLD TO REVERSE)",
+            "W/UP THROTTLE  S/DOWN BRAKE (AUTO: HOLD TO REVERSE, MANUAL: Q)",
             "A D / LEFT RIGHT STEER  SPACE HANDBRAKE  SHIFT CLUTCH",
             "Q E SHIFT  T AUTO/MANUAL  V DIFF  C CAMERA  L LIGHTS  K PAINT",
             "R RESET  M MUTE  P PAUSE  F FULLSCREEN  G TELEMETRY  H HIDE HELP",
