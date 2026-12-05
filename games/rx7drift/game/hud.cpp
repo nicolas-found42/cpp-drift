@@ -181,6 +181,7 @@ void build_hud(HudBatch& b, const HudState& s, std::uint32_t w, std::uint32_t h)
         const int segs = 45;
         const double frac = std::clamp(s.rpm / s.rpm_max, 0.0, 1.0);
         const bool limiter = s.rpm > s.redline;
+        const bool blink_on = std::fmod(std::max(s.time_s, 0.0) * 8.0, 1.0) < 0.5;  // 8 Hz
         const float a0 = 3.14159265f * 1.15f;  // start (lower-left)
         const float a1 = -3.14159265f * 0.15f;  // end (lower-right)
         for (int i = 0; i < segs; ++i) {
@@ -194,7 +195,7 @@ void build_hud(HudBatch& b, const HudState& s, std::uint32_t w, std::uint32_t h)
             const bool lit = t0 < frac;
             Rgba c = seg_rpm >= s.redline ? kRed : (seg_rpm >= s.redline - 1500.0 ? kAmber : kWhite);
             if (!lit) c = {c.r * 0.25f, c.g * 0.25f, c.b * 0.25f, 0.8f};
-            if (limiter && lit && (static_cast<int>(s.fps) & 1)) c = kRed;
+            if (limiter && lit && blink_on) c = kRed;
             quad(b, tcx + std::cos(b0) * ri, tcy - std::sin(b0) * ri,
                  tcx + std::cos(b0) * ro, tcy - std::sin(b0) * ro,
                  tcx + std::cos(b1) * ro, tcy - std::sin(b1) * ro,
