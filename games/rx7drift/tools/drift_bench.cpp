@@ -1,5 +1,5 @@
-// Headless tuning bench: straight-line, braking, free-rev and held-drift figures for every engine
-// map and differential preset, so a physics change can be compared before and after.
+// Headless tuning bench: straight-line, braking, free-rev, lift turn-in and held-drift figures for
+// every engine map and differential preset, so a physics change can be compared before and after.
 // Usage: drift_bench [--csv]
 #include <array>
 #include <cmath>
@@ -21,7 +21,7 @@ struct Row {
     double v400{NAN};      // km/h at 400 m
     double brake_m{NAN};   // m, 100-0 km/h
     double free_rev{NAN};  // s, 8,000 rpm to idle with the clutch in
-    double turn_in{NAN};   // deg/s, yaw rate coasting at full lock from 5 m/s (diff-sensitive)
+    double turn_in{NAN};   // deg/s, 1 s coasting at full lock; cruise_to(5 m/s) enters at 6.8 m/s
     double beta{NAN};      // deg, mean body slip over the last 2 s of a held drift
     double drift_kmh{NAN};
     bool held{false};
