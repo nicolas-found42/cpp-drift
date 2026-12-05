@@ -7,11 +7,10 @@
 namespace drift {
 
 void update_drift_score(DriftScore& sc, const CarState& s, double dt, bool impact) noexcept {
-    const Vec2 vl = local_velocity(s);
     const double beta = body_slip_angle(s);
     const double beta_deg = std::abs(beta) * 180.0 / kPi;
     const double speed = length(s.vel);
-    sc.angle_deg = (vl.x > 0.0) ? beta_deg : 0.0;
+    sc.angle_deg = (speed > 1.0 && s.gear > 0 && beta_deg < 135.0) ? beta_deg : 0.0;
 
     if (impact) {
         sc.combo = 0.0;
@@ -22,24 +21,30 @@ void update_drift_score(DriftScore& sc, const CarState& s, double dt, bool impac
         return;
     }
 
-    sc.drifting = vl.x > 4.0 && beta_deg > 12.0 && beta_deg < 100.0;
+    // Gate on total speed (not vl.x) so high-angle entries (>70 deg) score properly, with
+    // small angle hysteresis to avoid low-angle boundary flicker.
+    const double min_angle = sc.drifting ? 10.0 : 12.0;
+    sc.drifting = s.gear > 0 && speed > 4.5 && beta_deg > min_angle && beta_deg < 115.0;
     if (sc.drifting) {
         sc.drift_time += dt;
         sc.idle_time = 0.0;
         sc.multiplier = std::min(5.0, 1.0 + 0.5 * std::floor(sc.drift_time / 2.0));
         sc.combo += beta_deg * speed * 0.1 * sc.multiplier * dt;
+    } else if (sc.combo > 0.0) {
+        // Freeze drift_time & multiplier through the 1.2 s transition grace window so S-turn
+        // direction switches keep chaining; reset only on bank-out.
+        sc.idle_time += dt;
+        if (sc.idle_time > 1.2) {
+            sc.total += sc.combo;
+            sc.best_combo = std::max(sc.best_combo, sc.combo);
+            sc.combo = 0.0;
+            sc.multiplier = 1.0;
+            sc.drift_time = 0.0;
+            sc.idle_time = 0.0;
+        }
     } else {
         sc.drift_time = 0.0;
-        if (sc.combo > 0.0) {
-            sc.idle_time += dt;
-            if (sc.idle_time > 1.2) {
-                sc.total += sc.combo;
-                sc.best_combo = std::max(sc.best_combo, sc.combo);
-                sc.combo = 0.0;
-                sc.multiplier = 1.0;
-                sc.idle_time = 0.0;
-            }
-        }
+        sc.multiplier = 1.0;
     }
 }
 
@@ -51,10 +56,16 @@ ControlInput shape_input(const ControlInput& prev, const ControlInput& raw, doub
     out.throttle = approach(prev.throttle, sanitize(raw.throttle, 0.0, 1.0), 7.0 * dt);
     out.brake = approach(prev.brake, sanitize(raw.brake, 0.0, 1.0), 9.0 * dt);
     out.handbrake = approach(prev.handbrake, sanitize(raw.handbrake, 0.0, 1.0), 20.0 * dt);
+    out.clutch = approach(prev.clutch, sanitize(raw.clutch, 0.0, 1.0), 25.0 * dt);
     const double target = sanitize(raw.steer, -1.0, 1.0);
-    // Returning toward centre (or crossing it for a counter-steer) is faster than winding on.
-    const bool returning = std::abs(target) < std::abs(prev.steer) || target * prev.steer < 0.0;
-    out.steer = approach(prev.steer, target, (returning ? 9.0 : 5.0) * dt);
+    if (raw.analog_steer) {
+        // Analog thumbstick bypasses keyboard slew lag; mild cubic blend gives center precision.
+        out.steer = std::clamp(0.65 * target + 0.35 * target * target * target, -1.0, 1.0);
+    } else {
+        // Returning toward centre (or crossing it for a counter-steer) is faster than winding on.
+        const bool returning = std::abs(target) < std::abs(prev.steer) || target * prev.steer < 0.0;
+        out.steer = approach(prev.steer, target, (returning ? 9.0 : 5.0) * dt);
+    }
     return out;
 }
 
@@ -100,7 +111,14 @@ void Simulation::step_dt(const ControlInput& raw, double dt) {
     shaped_ = shape_input(shaped_, raw, dt);
 
     CarState next = current_;
-    step_vehicle(params_, next, shaped_, dt);
+    std::array<double, kWheelCount> wheel_grip{1.0, 1.0, 1.0, 1.0};
+    if (garage_.surface_variation) {
+        for (std::size_t w = 0; w < kWheelCount; ++w) {
+            const Vec2 wp = next.pos + rotate(params_.wheel_offset(w), next.yaw);
+            wheel_grip[w] = surface_grip_at(garage_, wp);
+        }
+    }
+    step_vehicle(params_, next, shaped_, dt, wheel_grip);
 
     if (sweep_enabled_) {
         // Anti-tunneling: test intermediate poses no further apart than kMaxSweepStep (pillars

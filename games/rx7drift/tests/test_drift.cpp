@@ -1,6 +1,7 @@
 // (2b) Drift behaviour: peak-grip saturation into oversteer, sustainable slides, counter-steer
 // recovery, handbrake initiation and ABS.
 #include <cmath>
+#include <limits>
 
 #include "scenarios.hpp"
 #include "testing.hpp"
@@ -123,4 +124,341 @@ TEST_CASE(drift, abs_braking_keeps_fronts_rolling_and_steerable) {
     CHECK(min_front_slip > -0.2);  // never locked
     CHECK(length(s.state().pos - start) < 32.0);
     CHECK(std::abs(wrap_angle(s.state().yaw - yaw0)) > 0.15);  // steered while braking
+}
+
+TEST_CASE(drift, handbrake_under_full_throttle_declutches_and_locks_rears) {
+    Simulation s(VehicleParams{}, scen::skidpad());
+    scen::cruise_to(s, 13.0, 5.0);
+    scen::run(s, {.throttle = 1.0, .steer = 0.6}, 0.15);
+    scen::run(s, {.throttle = 1.0, .steer = 0.6, .handbrake = 1.0}, 0.5);
+    CHECK_MSG(std::abs(s.state().wheel_omega[RL]) < 1.0,
+              "rear wheel failed to lock under WOT+handbrake: omega=%.2f",
+              s.state().wheel_omega[RL]);
+    CHECK_MSG(deg(body_slip_angle(s.state())) < -12.0,
+              "WOT+handbrake failed to initiate rotation: beta=%.1f",
+              deg(body_slip_angle(s.state())));
+    CHECK(s.state().engine_rpm > 4500.0);  // stays spooled while declutched on throttle
+    CHECK(s.state().combined_slip[RL] > 1.5);  // monotonic deep-slide signal stays high
+}
+
+TEST_CASE(drift, manual_mode_braking_to_stop_does_not_auto_reverse) {
+    Simulation s(VehicleParams{}, scen::skidpad());
+    s.step({.toggle_auto = true});
+    REQUIRE(s.state().manual);
+    scen::cruise_to(s, 8.0, 4.0);
+    scen::run(s, {.brake = 1.0}, 3.0);
+    CHECK(s.state().manual);
+    CHECK(s.state().gear == 1);
+    CHECK(std::abs(local_velocity(s.state()).x) < 0.05);
+
+    // Explicit downshift at standstill enters reverse; W accelerates backward, S brakes.
+    s.step({.shift = -1});
+    CHECK(s.state().gear == -1);
+    scen::run(s, {.throttle = 1.0}, 1.0);
+    CHECK(local_velocity(s.state()).x < -2.0);
+    scen::run(s, {.brake = 1.0}, 2.0);
+    CHECK(std::abs(local_velocity(s.state()).x) < 0.1);
+}
+
+TEST_CASE(drift, countersteer_assist_is_continuous_across_deep_slide_vx_threshold) {
+    const VehicleParams vp{};
+    CarState above = make_rest_state(vp, {}, 0.0);
+    above.vel = {2.05, -8.0};
+    CarState below = make_rest_state(vp, {}, 0.0);
+    below.vel = {1.95, -8.0};
+    step_vehicle(vp, above, {.throttle = 0.5, .steer = 0.0}, 0.5);
+    step_vehicle(vp, below, {.throttle = 0.5, .steer = 0.0}, 0.5);
+    CHECK(above.steer_angle < -0.4);
+    CHECK(below.steer_angle < -0.4);
+    CHECK_MSG(std::abs(above.steer_angle - below.steer_angle) < 0.05,
+              "countersteer cliff across vx=2.0: %.3f vs %.3f", above.steer_angle,
+              below.steer_angle);
+
+    // Reverse gear suppresses countersteer assist cleanly.
+    CarState rev = make_rest_state(vp, {}, 0.0);
+    rev.gear = -1;
+    rev.vel = {-5.0, -2.0};
+    step_vehicle(vp, rev, {.steer = 0.0}, 0.5);
+    CHECK_NEAR(rev.steer_angle, 0.0, 1e-6);
+}
+
+TEST_CASE(drift, rev_limiter_cycles_at_clean_cadence_without_chatter) {
+    Simulation s(VehicleParams{}, scen::skidpad());
+    s.step({.toggle_auto = true});
+    int rising_edges = 0;
+    bool prev_cut = false;
+    double max_rpm = 0.0;
+    for (int i = 0; i < 4 * static_cast<int>(Simulation::kHz); ++i) {
+        s.step({.throttle = 1.0});
+        if (i >= 2 * static_cast<int>(Simulation::kHz)) {
+            const bool cut = s.state().limiter_cut_timer > 0.0;
+            if (cut && !prev_cut) ++rising_edges;
+            prev_cut = cut;
+            max_rpm = std::max(max_rpm, s.state().engine_rpm);
+        }
+    }
+    const double hz = static_cast<double>(rising_edges) / 2.0;
+    CHECK_MSG(hz >= 8.0 && hz <= 26.0, "rev limiter frequency %.1f Hz out of realistic range", hz);
+    CHECK(max_rpm <= s.params().engine.limiter_rpm + 250.0 + 1e-6);
+}
+
+TEST_CASE(drift, scoring_preserves_multiplier_across_s_turn_and_scores_high_angle_entry) {
+    const VehicleParams vp{};
+    DriftScore sc{};
+    CarState left = make_rest_state(vp, {}, 0.0);
+    left.vel = {10.0, -5.8};  // -30 deg left drift
+    for (int i = 0; i < 720; ++i) update_drift_score(sc, left, Simulation::kDt, false);  // 3.0 s
+    REQUIRE(sc.multiplier >= 1.5);
+    const double combo_before = sc.combo;
+
+    // 0.35 s straight cross-over (S-turn / manji transition within 1.2 s grace window).
+    CarState straight = make_rest_state(vp, {}, 0.0);
+    straight.vel = {11.0, 0.0};
+    for (int i = 0; i < 84; ++i) update_drift_score(sc, straight, Simulation::kDt, false);
+    CHECK(sc.combo == combo_before);
+    CHECK(sc.multiplier >= 1.5);
+
+    // Resume right drift: multiplier stays >= 1.5x instead of wiping to 1.0x.
+    CarState right = make_rest_state(vp, {}, 0.0);
+    right.vel = {10.0, 5.8};
+    for (int i = 0; i < 24; ++i) update_drift_score(sc, right, Simulation::kDt, false);
+    CHECK(sc.drifting);
+    CHECK(sc.multiplier >= 1.5);
+    CHECK(sc.combo > combo_before);
+
+    // High-angle 82 deg entry at 12 m/s (vl.x = 1.67 < 4.0) must still score as drifting.
+    DriftScore entry{};
+    CarState hi = make_rest_state(vp, {}, 0.0);
+    hi.vel = {1.67, -11.88};
+    update_drift_score(entry, hi, Simulation::kDt, false);
+    CHECK(entry.drifting);
+    CHECK_NEAR(entry.angle_deg, 82.0, 0.5);
+
+    // Full backward spin (150 deg) is not drifting.
+    CarState spun = make_rest_state(vp, {}, 0.0);
+    spun.vel = {-10.0, -5.8};
+    update_drift_score(entry, spun, Simulation::kDt, false);
+    CHECK(!entry.drifting);
+}
+
+TEST_CASE(drift, two_way_lsd_differentiates_in_tight_turns_and_locks_under_power) {
+    auto tight_turn = [](DiffType dt) {
+        VehicleParams p{};
+        p.diff = make_diff_preset(dt);
+        Simulation s(p, scen::skidpad());
+        scen::cruise_to(s, 5.0, 4.0);
+        // Coasting tight left turn: outer wheel RR travels a wider arc than inner wheel RL.
+        scen::run(s, {.throttle = 0.0, .steer = 1.0}, 1.0);
+        return s.state();
+    };
+    const CarState lsd = tight_turn(DiffType::TwoWayLsd);
+    const CarState torsen = tight_turn(DiffType::Torsen);
+    const CarState spool = tight_turn(DiffType::Spool);
+
+    // 2-Way LSD and OEM Torsen allow RR > RL off-throttle and turn tighter than a welded spool.
+    CHECK(lsd.wheel_omega[RR] > lsd.wheel_omega[RL] + 0.5);
+    CHECK(torsen.wheel_omega[RR] > torsen.wheel_omega[RL] + 0.8);
+    CHECK_NEAR(spool.wheel_omega[RR], spool.wheel_omega[RL], 1e-6);
+    CHECK(lsd.yaw_rate > spool.yaw_rate + 0.05);
+    CHECK(torsen.yaw_rate > spool.yaw_rate + 0.08);
+
+    // Under full-throttle power-over, 2-Way LSD locks both rears tightly (unlike Open diff).
+    auto power_turn = [](DiffType dt) {
+        VehicleParams p{};
+        p.diff = make_diff_preset(dt);
+        Simulation s(p, scen::skidpad());
+        scen::cruise_to(s, 12.0, 5.0);
+        scen::run(s, {.throttle = 1.0, .steer = 0.75}, 0.8);
+        return s.state();
+    };
+    const CarState lsd_pow = power_turn(DiffType::TwoWayLsd);
+    const CarState open_pow = power_turn(DiffType::Open);
+    CHECK(std::abs(lsd_pow.wheel_omega[RL] - lsd_pow.wheel_omega[RR]) < 1.5);
+    CHECK(std::abs(open_pow.wheel_omega[RL] - open_pow.wheel_omega[RR]) > 5.0);
+}
+
+TEST_CASE(drift, sequential_twin_turbo_boost_spools_and_dumps_on_lift) {
+    Simulation s(VehicleParams{}, scen::skidpad());
+    CHECK_NEAR(s.state().boost, 0.0, 1e-9);
+    // Cruise up in 2nd gear manually to ~5,500 rpm, verify boost spools progressively (not 1-tick).
+    s.step({.toggle_auto = true});
+    s.step({.shift = 1});
+    CarState c = s.state();
+    c.vel = {20.0, 0.0};
+    for (double& w : c.wheel_omega) w = 20.0 / s.params().wheel_radius;
+    c.engine_rpm = 5200.0;
+    c.boost = 0.0;
+    c.shift_timer = 0.0;
+    s.set_state(c);
+
+    s.step({.throttle = 1.0});
+    const double b_1tick = s.state().boost;
+    scen::run(s, {.throttle = 1.0}, 0.40);
+    const double b_spooled = s.state().boost;
+    CHECK(b_1tick < 0.15);      // real spool lag: not instantaneous
+    CHECK(b_spooled > 0.80);    // full twin-turbo boost built cleanly
+
+    // Lift off throttle: blow-off valve drops boost rapidly.
+    scen::run(s, {.throttle = 0.0}, 0.25);
+    CHECK(s.state().boost < 0.20);
+}
+
+TEST_CASE(drift, clutch_kick_revs_flywheel_and_breaks_rear_traction_on_release) {
+    Simulation s(VehicleParams{}, scen::skidpad());
+    s.step({.toggle_auto = true});
+    s.step({.shift = 1});  // 2nd gear
+    CarState c = s.state();
+    c.vel = {13.0, 0.0};
+    for (double& w : c.wheel_omega) w = 13.0 / s.params().wheel_radius;
+    c.engine_rpm = 3400.0;
+    c.shift_timer = 0.0;
+    s.set_state(c);
+
+    // Depress clutch + WOT + turn in: low-inertia 13B-REW revs freely above 6,000 rpm.
+    scen::run(s, {.throttle = 1.0, .steer = 0.7, .clutch = 1.0}, 0.22);
+    const double rpm_kicked = s.state().engine_rpm;
+    const double omega_before = 0.5 * (s.state().wheel_omega[RL] + s.state().wheel_omega[RR]);
+    CHECK(rpm_kicked > 5800.0);
+
+    // Dump clutch: flywheel angular momentum spikes rear wheelspin and initiates drift rotation.
+    scen::run(s, {.throttle = 1.0, .steer = 0.7, .clutch = 0.0}, 0.45);
+    const double omega_after = 0.5 * (s.state().wheel_omega[RL] + s.state().wheel_omega[RR]);
+    CHECK(omega_after > omega_before + 10.0);
+    CHECK(deg(body_slip_angle(s.state())) < -12.0);
+}
+
+TEST_CASE(drift, ackermann_steers_inner_wheel_sharper_and_analog_steer_bypasses_digital_slew) {
+    Simulation s(VehicleParams{}, scen::skidpad());
+    scen::cruise_to(s, 6.0, 3.0);
+    // Left turn: inner wheel FL must steer sharper than outer wheel FR, both within max_steer.
+    scen::run(s, {.throttle = 0.15, .steer = 0.8}, 0.5);
+    CHECK(s.state().front_steer[FL] > s.state().front_steer[FR] + 0.01);
+    CHECK(s.state().front_steer[FL] <= s.params().max_steer + 1e-9);
+    // Positive steer with leftward front Fy produces negative SAT opposing slip angle.
+    CHECK(s.state().sat_nm < -20.0);
+
+    // Analog stick input bypasses keyboard 5.0/s digital steer slew in shape_input.
+    const ControlInput prev{};
+    const ControlInput dig = shape_input(prev, {.steer = 1.0, .analog_steer = false}, Simulation::kDt);
+    const ControlInput ana = shape_input(prev, {.steer = 1.0, .analog_steer = true}, Simulation::kDt);
+    CHECK(dig.steer < 0.05);
+    CHECK_NEAR(ana.steer, 1.0, 1e-9);
+    const ControlInput ana_half =
+        shape_input(prev, {.steer = 0.5, .analog_steer = true}, Simulation::kDt);
+    CHECK(ana_half.steer > 0.35 && ana_half.steer < 0.45);  // cubic center precision
+}
+
+TEST_CASE(drift, trail_braking_and_scandinavian_flick_initiate_rotation) {
+    // Trail-braking turn-in: forward load transfer + rear braking slip rotates tail cleanly.
+    Simulation tb(VehicleParams{}, scen::skidpad());
+    scen::cruise_to(tb, 16.0, 6.0);
+    double peak_tb = 0.0;
+    for (int i = 0; i < static_cast<int>(1.0 * Simulation::kHz); ++i) {
+        tb.step({.brake = 0.75, .steer = 0.7});
+        peak_tb = std::max(peak_tb, std::abs(deg(body_slip_angle(tb.state()))));
+    }
+    CHECK_MSG(peak_tb > 10.0, "trail-braking peak |beta| %.2f deg", peak_tb);
+
+    // Scandinavian flick (feint right, snap left): 2nd-order roll rebound initiates rotation
+    // without touching the handbrake and transfers more peak sprung roll than an overdamped body.
+    auto run_flick = [](double roll_zeta) {
+        VehicleParams p{};
+        p.roll_zeta = roll_zeta;
+        Simulation fk(p, scen::skidpad());
+        scen::cruise_to(fk, 16.0, 6.0);
+        scen::run(fk, {.throttle = 0.25, .steer = -0.8, .analog_steer = true}, 0.35);
+        double peak_b = 0.0;
+        double peak_roll = 0.0;
+        for (int i = 0; i < static_cast<int>(1.2 * Simulation::kHz); ++i) {
+            fk.step({.throttle = 0.85, .steer = 1.0, .analog_steer = true});
+            peak_b = std::max(peak_b, std::abs(deg(body_slip_angle(fk.state()))));
+            peak_roll = std::max(peak_roll, fk.state().accel_lat);
+        }
+        return std::pair{peak_b, peak_roll};
+    };
+    const auto [peak_fk, roll_fk] = run_flick(VehicleParams{}.roll_zeta);
+    const auto [peak_od, roll_od] = run_flick(1.50);
+    CHECK_MSG(peak_fk > 25.0, "Scandinavian flick peak |beta| %.2f deg", peak_fk);
+    CHECK_MSG(roll_fk > roll_od + 0.5, "2nd-order flick roll %.2f vs overdamped %.2f", roll_fk,
+              roll_od);
+    CHECK(peak_fk > peak_od);
+}
+
+TEST_CASE(drift, lsd_variants_reverse_boost_valley_and_nan_surface_resilience) {
+    // 1.5-Way LSD locks lighter under overrun deceleration than 2-Way LSD.
+    auto decel_turn = [](DiffType dt) {
+        VehicleParams p{};
+        p.diff = make_diff_preset(dt);
+        Simulation s(p, scen::skidpad());
+        scen::cruise_to(s, 14.0, 5.0);
+        scen::run(s, {.throttle = 0.0, .steer = 1.0, .analog_steer = true}, 0.8);
+        return s.state();
+    };
+    const CarState lsd2 = decel_turn(DiffType::TwoWayLsd);
+    const CarState lsd15 = decel_turn(DiffType::OnePointFiveWayLsd);
+    CHECK(std::abs(lsd15.diff_lock_nm) < std::abs(lsd2.diff_lock_nm));
+
+    // Split-mu (RL on 0.05 ice, RR on 1.0 concrete): 2-Way preload beats Torsen traction collapse.
+    auto split_mu = [](DiffType dt) {
+        VehicleParams p{};
+        p.diff = make_diff_preset(dt);
+        CarState s = make_rest_state(p, {}, 0.0);
+        s.vel = {8.0, 0.0};
+        for (double& w : s.wheel_omega) w = 8.0 / p.wheel_radius;
+        s.engine_rpm = 3800.0;
+        for (int i = 0; i < 60; ++i) {
+            step_vehicle(p, s, {.throttle = 1.0}, Simulation::kDt, {1.0, 1.0, 0.05, 1.0});
+        }
+        return s;
+    };
+    CHECK(split_mu(DiffType::TwoWayLsd).vel.x > split_mu(DiffType::Torsen).vel.x + 0.05);
+
+    // Reverse acceleration uses accel_lock (not decel_lock) and handbrake locks rears cleanly.
+    {
+        VehicleParams p{};
+        p.diff = make_diff_preset(DiffType::OnePointFiveWayLsd);
+        CarState c = make_rest_state(p, {}, 0.0);
+        c.gear = -1;
+        c.manual = true;
+        c.vel = {-4.0, 0.0};
+        for (double& w : c.wheel_omega) w = -4.0 / p.wheel_radius;
+        c.engine_rpm = 3600.0;
+        // Split-mu in reverse (RL=0.15, RR=1.0) under WOT forces diff to hit accel_lock cap.
+        for (int i = 0; i < 30; ++i) {
+            step_vehicle(p, c, {.throttle = 1.0}, Simulation::kDt, {1.0, 1.0, 0.15, 1.0});
+        }
+        // Reverse accel lock cap exceeds preload + decel_lock * |axle_torque|.
+        CHECK(std::abs(c.diff_lock_nm) > 250.0);
+        for (int i = 0; i < 120; ++i) {
+            step_vehicle(p, c, {.throttle = 1.0, .handbrake = 1.0}, Simulation::kDt);
+        }
+        CHECK(std::abs(c.wheel_omega[RL]) < 0.5);
+    }
+
+    // Sequential 4,500 rpm transition valley (~13% dip between 3,500 and 5,800 rpm).
+    auto steady_boost = [](double rpm) {
+        VehicleParams p{};
+        CarState c = make_rest_state(p, {}, 0.0);
+        c.gear = 3;
+        for (int i = 0; i < 480; ++i) {
+            c.engine_rpm = rpm;
+            step_vehicle(p, c, {.throttle = 1.0, .clutch = 1.0}, Simulation::kDt);
+        }
+        return c.boost;
+    };
+    const double b35 = steady_boost(3500.0);
+    const double b45 = steady_boost(4500.0);
+    const double b58 = steady_boost(5800.0);
+    CHECK(b35 > b45 + 0.08 && b58 > b45 + 0.08);
+
+    // NaN/Inf surface_grip and ControlInput stay strictly finite without resetting healthy motion.
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    VehicleParams vp{};
+    CarState st = make_rest_state(vp, {5.0, 2.0}, 0.3);
+    st.vel = {6.0, 0.0};
+    step_vehicle(vp, st, {.throttle = 0.5, .steer = 0.2, .analog_steer = true}, Simulation::kDt,
+                 {nan, inf, -inf, 1.0});
+    CHECK(is_finite(st.pos) && is_finite(st.vel) && std::isfinite(st.sat_nm) &&
+          std::isfinite(st.boost) && length(st.vel) > 5.0);
 }

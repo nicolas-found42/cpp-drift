@@ -29,7 +29,7 @@ public:
     bool is_open() const { return device_ != 0; }
 
     // Thread-safe setters (called from the game thread every frame).
-    void set_engine(float rpm, float throttle, bool limiter);
+    void set_engine(float rpm, float throttle, bool limiter, float boost = 0.0f);
     void set_tires(float screech, float pitch);
     void trigger_impact(float strength);
     void set_muted(bool muted) { muted_.store(muted, std::memory_order_relaxed); }
@@ -47,6 +47,7 @@ private:
 
     std::atomic<float> rpm_{950.0f};
     std::atomic<float> throttle_{0.0f};
+    std::atomic<float> boost_in_{0.0f};
     std::atomic<bool> limiter_{false};
     std::atomic<float> screech_{0.0f};
     std::atomic<float> screech_pitch_{0.5f};
@@ -64,6 +65,7 @@ private:
     int rotor_{0};
     float pop_env_{0.0f};
     float boost_{0.0f};
+    float boost_peak_{0.0f};
     float bov_env_{0.0f};
     float prev_thr_{0.0f};
     float whine_phase_{0.0f};

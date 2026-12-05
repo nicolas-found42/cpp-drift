@@ -51,6 +51,71 @@ Vec2 support_average(const std::array<Vec2, 4>& pts, Vec2 axis, bool take_min) n
     return count > 0 ? sum / static_cast<double>(count) : pts[0];
 }
 
+/// Clip a 2D segment [p0, p1] to the half-space dot(p, n) <= max_d (Sutherland-Hodgman).
+int clip_segment_to_plane(Vec2 p0, Vec2 p1, Vec2 n, double max_d, Vec2 out[2]) noexcept {
+    const double d0 = dot(p0, n) - max_d;
+    const double d1 = dot(p1, n) - max_d;
+    int count = 0;
+    if (d0 <= 0.0) out[count++] = p0;
+    if (d1 <= 0.0) out[count++] = p1;
+    if ((d0 < 0.0 && d1 > 0.0) || (d0 > 0.0 && d1 < 0.0)) {
+        const double t = d0 / (d0 - d1);
+        out[count++] = lerp(p0, p1, std::clamp(t, 0.0, 1.0));
+    }
+    return count;
+}
+
+/// 2D Box2D-style incident-edge clipping against the reference face side planes so fender/bumper
+/// clips yield contact points strictly on the overlapping segment rather than a box midpoint.
+Vec2 clipped_contact_point(const OBB& ref_box, Vec2 ref_normal, const OBB& inc_box) noexcept {
+    const auto ref_axes = ref_box.axes();
+    const bool use_x = std::abs(dot(ref_normal, ref_axes[0])) > 0.5;
+    const double ref_extent = use_x ? ref_box.half.x : ref_box.half.y;
+    const Vec2 side_axis = use_x ? ref_axes[1] : ref_axes[0];
+    const double side_extent = use_x ? ref_box.half.y : ref_box.half.x;
+    const double ref_plane = dot(ref_box.center, ref_normal) + ref_extent;
+    const double side_center = dot(ref_box.center, side_axis);
+
+    // Incident edge: face of inc_box whose outward normal is most anti-parallel to ref_normal.
+    const auto inc_axes = inc_box.axes();
+    const double d0 = dot(inc_axes[0], -ref_normal);
+    const double d1 = dot(inc_axes[1], -ref_normal);
+    Vec2 face_center{};
+    Vec2 face_half_vec{};
+    if (std::abs(d0) >= std::abs(d1)) {
+        const Vec2 inc_n = (d0 >= 0.0) ? inc_axes[0] : -inc_axes[0];
+        face_center = inc_box.center + inc_n * inc_box.half.x;
+        face_half_vec = inc_axes[1] * inc_box.half.y;
+    } else {
+        const Vec2 inc_n = (d1 >= 0.0) ? inc_axes[1] : -inc_axes[1];
+        face_center = inc_box.center + inc_n * inc_box.half.y;
+        face_half_vec = inc_axes[0] * inc_box.half.x;
+    }
+    const Vec2 seg0 = face_center - face_half_vec;
+    const Vec2 seg1 = face_center + face_half_vec;
+
+    Vec2 clip1[2]{};
+    const int n1 = clip_segment_to_plane(seg0, seg1, side_axis, side_center + side_extent, clip1);
+    if (n1 < 2) return (n1 == 1) ? clip1[0] : face_center;
+
+    Vec2 clip2[2]{};
+    const int n2 = clip_segment_to_plane(clip1[0], clip1[1], -side_axis, -side_center + side_extent,
+                                         clip2);
+    if (n2 == 0) return face_center;
+    if (n2 == 1) return clip2[0];
+
+    Vec2 sum{};
+    int kept = 0;
+    for (int i = 0; i < n2; ++i) {
+        if (dot(clip2[i], ref_normal) <= ref_plane + 1e-6) {
+            sum += clip2[i];
+            ++kept;
+        }
+    }
+    if (kept > 0) return sum / static_cast<double>(kept);
+    return (dot(clip2[0], ref_normal) <= dot(clip2[1], ref_normal)) ? clip2[0] : clip2[1];
+}
+
 }  // namespace
 
 Contact collide_obb_obb(const OBB& car, const OBB& obstacle) noexcept {
@@ -90,11 +155,11 @@ Contact collide_obb_obb(const OBB& car, const OBB& obstacle) noexcept {
     c.depth = best_depth;
     c.normal = best_axis;
     if (best_index < 2) {
-        // Obstacle face: car's deepest corner(s) along -normal.
-        c.point = support_average(car_pts, c.normal, /*take_min=*/true);
+        // Obstacle owns the reference face (outward normal == +c.normal); clip car incident edge.
+        c.point = clipped_contact_point(obstacle, c.normal, car);
     } else {
-        // Car face: obstacle's deepest corner(s) along +normal.
-        c.point = support_average(obs_pts, c.normal, /*take_min=*/false);
+        // Car owns the reference face (outward normal == -c.normal); clip obstacle incident edge.
+        c.point = clipped_contact_point(car, -c.normal, obstacle);
     }
     return c;
 }
@@ -125,7 +190,11 @@ ImpulseResult apply_contact_impulse(RigidBody2D& body, const Contact& c, double 
     const double rn = cross(r, n);
     const double k_n = body.inv_mass + rn * rn * body.inv_inertia;
     if (!(k_n > 0.0)) return out;
-    const double jn = -(1.0 + std::clamp(restitution, 0.0, 1.0)) * vn / k_n;
+    // Suppress micro-bounce chatter on gentle scraping contacts while keeping full restitution
+    // on genuine impacts (plastic below 1.0 m/s approach, full restitution above 2.5 m/s).
+    const double rest_scale = std::clamp((-vn - 1.0) / 1.5, 0.0, 1.0);
+    const double eff_restitution = std::clamp(restitution, 0.0, 1.0) * rest_scale;
+    const double jn = -(1.0 + eff_restitution) * vn / k_n;
     body.vel += n * (jn * body.inv_mass);
     body.yaw_rate += rn * jn * body.inv_inertia;
     out.normal_impulse = jn;

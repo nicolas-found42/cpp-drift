@@ -38,10 +38,15 @@ struct Garage {
     std::vector<Vec2> lights;  ///< ceiling fixture positions (x, y on plan)
     Vec2 spawn_pos{};
     double spawn_yaw{0.0};
+    bool surface_variation{false};  ///< enable B2F epoxy stall & damp sheen grip map
 };
 
 /// Deterministic, procedurally laid-out garage.
 Garage make_tokyo_garage();
+
+/// Deterministic floor grip multiplier at world plan coordinates (1.0 on uniform test pads;
+/// slightly lower in smooth painted parking bays and damp epoxy sheen patches in Tokyo B2F).
+double surface_grip_at(const Garage& g, Vec2 world_pt) noexcept;
 
 /// Deepest contact between the car box and any wall or obstacle (hit == false if none).
 Contact deepest_contact(const Garage& g, const OBB& car) noexcept;

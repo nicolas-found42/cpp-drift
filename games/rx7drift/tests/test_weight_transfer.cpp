@@ -151,3 +151,37 @@ TEST_CASE(weight_transfer, simulated_cornering_loads_outer_side_and_conserves_ea
     CHECK(l[FR] > l[FL]);
     CHECK(l[RR] > l[RL]);
 }
+
+TEST_CASE(weight_transfer, second_order_roll_overshoots_on_step_and_conserves_load) {
+    // Steady-state geometric + sprung split matches exact roll moment m*a_y*h.
+    const auto steady = compute_dynamic_wheel_loads(kP, 0.0, 8.0, 8.0);
+    const double moment = kP.mass * 8.0 * kP.cg_height;
+    CHECK_NEAR((steady[FR] - steady[FL]) * 0.5 * kP.track_front +
+                   (steady[RR] - steady[RL]) * 0.5 * kP.track_rear,
+               moment, 1e-6);
+    CHECK_NEAR(sum4(steady), kWeight, 1e-9);
+
+    // Pure instantaneous lateral acceleration (sprung roll still 0) still transfers roll-center load.
+    const auto geo_only = compute_dynamic_wheel_loads(kP, 0.0, 0.0, 8.0);
+    CHECK(geo_only[FR] > geo_only[FL] + 100.0);
+    CHECK(geo_only[RR] > geo_only[RL] + 150.0);
+    CHECK_NEAR(sum4(geo_only), kWeight, 1e-9);
+
+    // Counter-phase feint-snap flick excites 2nd-order sprung roll past peak instantaneous
+    // lateral acceleration (impossible for a 1st-order filter) while conserving total load.
+    Simulation s(VehicleParams{}, scen::skidpad());
+    scen::cruise_to(s, 15.0, 5.0);
+    scen::run(s, {.throttle = 0.2, .steer = -0.7, .analog_steer = true}, 0.28);
+    double peak_lat = 0.0;
+    double peak_inst = 0.0;
+    for (int i = 0; i < static_cast<int>(1.0 * Simulation::kHz); ++i) {
+        s.step({.throttle = 0.2, .steer = 0.7, .analog_steer = true});
+        CHECK_NEAR(sum4(s.state().load), kWeight, 1e-6);
+        peak_lat = std::max(peak_lat, s.state().accel_lat);
+        peak_inst = std::max(peak_inst, s.state().inst_accel_lat);
+    }
+    CHECK(peak_inst > 6.0);
+    CHECK_MSG(peak_lat > peak_inst * 1.08,
+              "2nd-order roll failed to overshoot input peak: sprung=%.2f inst=%.2f", peak_lat,
+              peak_inst);
+}

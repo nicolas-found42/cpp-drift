@@ -152,7 +152,8 @@ TEST_CASE(geometry, fd3s_kouki_taillights_exhaust_and_popups_match_spec) {
     CHECK(closed_max_y < 0.78f);     // closed lid sits flush with sloping front fender
     CHECK(open_lens_max_y > 0.78f);  // raised headlamp lens clears fender crest cleanly
 
-    // Full-lock (+/-0.64 rad) steered front 235 mm tire must clear the recessed inner wheel-well wall.
+    // Full-lock (+/-VehicleParams::max_steer, 0.72 rad) steered front 235 mm tire must clear the
+    // recessed inner wheel-well wall.
     const std::vector<gfx::Vertex> front_wheel =
         gfx::build_wheel(static_cast<float>(vp.wheel_radius), 0.235f, true);
     const drift::Vec2 fr_off = vp.wheel_offset(drift::FR);
