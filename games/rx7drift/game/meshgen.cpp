@@ -770,8 +770,9 @@ std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
             for (int j = 0; j < kBodyProf - 1; ++j) {
                 const V3 a = P(i, j), b = P(i + 1, j), c = P(i + 1, j + 1), d = P(i, j + 1);
                 if (j <= 2) {
-                    // Underbody, inner sill, and wheel-well arch liner: crisp flat matte black.
-                    mb.quad(a, b, c, d, trim, mat::Trim);
+                    // Underbody, inner sill, and wheel-well arch liner: skip collapsed arch edges.
+                    if (length(cross(b - a, c - a)) > 1e-8f) mb.tri_auto(a, b, c, trim, mat::Trim);
+                    if (length(cross(c - a, d - a)) > 1e-8f) mb.tri_auto(a, c, d, trim, mat::Trim);
                     continue;
                 }
                 if (in_cockpit && j >= 9) {
@@ -818,7 +819,10 @@ std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
         c = c * (1.0f / static_cast<float>(ring.size()));
         const V3 n{dir_x, 0.0f, 0.0f};
         for (std::size_t k = 0; k < ring.size(); ++k) {
-            mb.tri(c, ring[k], ring[(k + 1) % ring.size()], n, paint, mat::Paint);
+            const V3& a = ring[k];
+            const V3& b = ring[(k + 1) % ring.size()];
+            if (length(b - a) < 1e-5f) continue;
+            mb.tri(c, a, b, n, paint, mat::Paint);
         }
     }
 
@@ -1357,7 +1361,7 @@ std::vector<Vertex> build_wheel(float radius, float width, bool outer_positive_z
             mb.vertex(p01, n0, rubber, mat::Rubber);
         }
     }
-    mb.annulus(axis * -hw, -axis, u, 0.0f, rim_r, segs, dark, mat::Trim);  // inner backing
+    mb.disc(axis * -hw, -axis, u, rim_r, segs, dark, mat::Trim);  // inner backing
 
     // Machined 17" outer lip + deep recessed barrel.
     mb.annulus(axis * (hw + 0.002f), axis, u, rim_r - 0.026f, rim_r + 0.002f, segs, rim,
@@ -1406,11 +1410,11 @@ std::vector<Vertex> build_brake_caliper(bool outer_positive_z, bool front) {
     const float hw = front ? 0.1175f : 0.1275f;
     const Color spirit_red{0.82f, 0.032f, 0.022f};
     // Mount trailing on front hubs (-X) and leading on rear hubs (+X) around the 314 mm rotor.
-    const float cx = front ? -0.132f : 0.128f;
+    const float cx = front ? -0.126f : 0.124f;
     const float cz = s * (hw - 0.044f);
-    const float len_y = front ? 0.072f : 0.056f;
-    mb.box({cx, 0.015f, cz}, {0.032f, len_y, 0.020f}, spirit_red, mat::Caliper);
-    mb.box({cx * 0.96f, 0.015f, cz - s * 0.018f}, {0.024f, len_y * 0.85f, 0.012f},
+    const float len_y = front ? 0.066f : 0.054f;
+    mb.box({cx, 0.012f, cz}, {0.030f, len_y, 0.020f}, spirit_red, mat::Caliper);
+    mb.box({cx * 0.96f, 0.012f, cz - s * 0.018f}, {0.022f, len_y * 0.85f, 0.012f},
            {0.25f, 0.02f, 0.02f}, mat::Trim);
     return mb.verts;
 }
