@@ -26,6 +26,8 @@ struct EngineParams {
     double engine_inertia{0.095};     ///< kg m^2, lightweight 13B-REW rotating assembly + flywheel
     double clutch_torque_nm{520.0};   ///< Nm, friction clutch torque capacity (~1.5x peak)
     double engine_brake_nm{28.0};     ///< Nm, authentic 1.3L Wankel low closed-throttle pumping drag
+    double free_rev_drag_nm{23.5};    ///< Nm, closed-throttle friction + pumping at 0 rpm, clutch in
+    double free_rev_drag_per_rpm{0.00296};  ///< Nm/rpm slope (docs/rotary-free-rev-research.md §4.4)
     double drivetrain_efficiency{0.86};
     double boost_spool_low{0.16};     ///< s, primary turbo spool time constant at low rpm
     double boost_spool_high{0.075};   ///< s, twin-turbo re-spool time constant above 5,000 rpm
