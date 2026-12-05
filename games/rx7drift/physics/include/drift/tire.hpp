@@ -6,21 +6,33 @@
 namespace drift {
 
 struct TireParams {
-    double mu{1.05};          ///< peak friction coefficient
-    double shape_c{1.35};     ///< Pacejka C: sliding/peak ratio = sin(C*pi/2) ~= 0.85
-    double kappa_peak{0.11};  ///< longitudinal slip ratio at peak force
-    double tan_alpha_peak{0.15}; ///< tan(slip angle) at peak lateral force (~8.5 deg)
-    double v_low{2.5};        ///< m/s: low-speed regularization of slip denominators
+    double mu{0.98};                  ///< nominal peak lateral friction at nominal_load (B2F concrete)
+    double mu_long_scale{1.05};       ///< longitudinal-to-lateral peak friction ratio (friction ellipse)
+    double shape_c{1.36};             ///< Pacejka C: sliding/peak ratio = sin(C*pi/2) ~= 0.84
+    double shape_e{-0.50};            ///< Pacejka E (<= 1): progressive breakaway curvature
+    double kappa_peak{0.11};          ///< longitudinal slip ratio at peak force
+    double tan_alpha_peak{0.15};      ///< nominal tan(slip angle) at peak lateral force (~8.5 deg)
+    double nominal_load{3188.25};     ///< N, reference load (1/4 static FD3S weight)
+    double load_sensitivity{0.14};    ///< -p_D2: fractional mu drop per +100% load above nominal
+    double mu_load_floor{0.60};       ///< min load-sensitivity multiplier under extreme overload
+    double mu_load_ceil{1.15};        ///< max load-sensitivity multiplier under light load
+    double peak_slip_load_gain{0.14}; ///< tan_alpha_peak shift per +100% load (sub-linear C_alpha)
+    double relax_length_y{0.18};      ///< m, 17" 40/45-series lateral relaxation length (SAE 950311)
+    double v_low{0.6};                ///< m/s: low-speed regularization of slip denominators
 };
 
-/// Pacejka B chosen so that the normalized curve peaks at exactly s = 1.
-inline double magic_b(const TireParams& p) noexcept {
-    return std::tan(kPi / (2.0 * p.shape_c));
-}
+/// Pacejka B solved so that the normalized curve (including curvature E) peaks at exactly s = 1.
+double magic_b(const TireParams& p) noexcept;
 
 /// Normalized magic formula: 0 at s = 0, exactly 1 at s = 1, tends to sin(C*pi/2) as s -> inf.
 /// Defined (odd-symmetric) for negative s.
 double magic_formula(double s, const TireParams& p) noexcept;
+
+/// Load-sensitive peak lateral friction mu(Fz), decreasing with normal load (Pacejka p_D2).
+double effective_mu(double fz, const TireParams& p) noexcept;
+
+/// Load-sensitive peak lateral slip tan(alpha_peak)(Fz), broadening slightly under heavy load.
+double effective_tan_alpha_peak(double fz, const TireParams& p) noexcept;
 
 /// Ratio of fully-sliding to peak force.
 inline double sliding_ratio(const TireParams& p) noexcept {

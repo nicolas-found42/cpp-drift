@@ -82,7 +82,72 @@ Garage make_tokyo_garage() {
 
     g.spawn_pos = {-33.0, -19.0};
     g.spawn_yaw = 0.0;
+    g.surface_variation = true;
     return g;
+}
+
+namespace {
+
+double fract_d(double x) noexcept { return x - std::floor(x); }
+
+double smoothstep_d(double e0, double e1, double x) noexcept {
+    const double t = clamp01((x - e0) / (e1 - e0));
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// Mirrors game/shaders.hpp:64-94 floor sheen field so glossy damp concrete patches match physics.
+double floor_hash21(double px, double py) noexcept {
+    px = fract_d(px * 123.34);
+    py = fract_d(py * 456.21);
+    const double d = px * (px + 45.32) + py * (py + 45.32);
+    px += d;
+    py += d;
+    return fract_d(px * py);
+}
+
+double floor_vnoise(double px, double py) noexcept {
+    const double ix = std::floor(px);
+    const double iy = std::floor(py);
+    const double fx = px - ix;
+    const double fy = py - iy;
+    const double a = floor_hash21(ix, iy);
+    const double b = floor_hash21(ix + 1.0, iy);
+    const double c = floor_hash21(ix, iy + 1.0);
+    const double d = floor_hash21(ix + 1.0, iy + 1.0);
+    const double ux = fx * fx * (3.0 - 2.0 * fx);
+    const double uy = fy * fy * (3.0 - 2.0 * fy);
+    return lerp(lerp(a, b, ux), lerp(c, d, ux), uy);
+}
+
+double floor_fbm(double px, double py) noexcept {
+    double s = 0.0;
+    double a = 0.5;
+    for (int i = 0; i < 4; ++i) {
+        s += a * floor_vnoise(px, py);
+        px = px * 2.03 + 17.1;
+        py = py * 2.03 + 9.7;
+        a *= 0.5;
+    }
+    return s;
+}
+
+}  // namespace
+
+double surface_grip_at(const Garage& g, Vec2 world_pt) noexcept {
+    if (!g.surface_variation || !is_finite(world_pt)) return 1.0;
+    const double ay = std::abs(world_pt.y);
+    const double ax = std::abs(world_pt.x);
+    // Smooth painted parking bays along perimeter (|y| > 21) and center island (|y| < 5, |x| <= 28).
+    const double outer_bay = smoothstep_d(20.6, 21.4, ay) * (1.0 - smoothstep_d(35.0, 36.0, ax));
+    const double inner_bay =
+        (1.0 - smoothstep_d(4.6, 5.4, ay)) * (1.0 - smoothstep_d(27.5, 28.5, ax));
+    const double bay_factor = lerp(1.0, 0.93, std::max(outer_bay, inner_bay));
+
+    // Match shader world mapping P.xz = (world.x, -world.y) for epoxy sheen / damp patches.
+    const double n = floor_fbm(world_pt.x * 0.12 + 7.3, -world_pt.y * 0.12 + 1.9);
+    const double sheen = smoothstep_d(0.50, 0.82, n);
+    const double sheen_factor = lerp(1.0, 0.82, sheen);
+    return bay_factor * sheen_factor;
 }
 
 Contact deepest_contact(const Garage& g, const OBB& car) noexcept {

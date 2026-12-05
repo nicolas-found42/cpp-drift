@@ -17,7 +17,8 @@ bool state_is_finite(const CarState& s) noexcept {
         return false;
     }
     for (std::size_t w = 0; w < kWheelCount; ++w) {
-        if (!is_finite(s.wheel_omega[w]) || !is_finite(s.wheel_angle[w]) || !is_finite(s.load[w])) {
+        if (!is_finite(s.wheel_omega[w]) || !is_finite(s.wheel_angle[w]) || !is_finite(s.load[w]) ||
+            !is_finite(s.tire_deflection_y[w])) {
             return false;
         }
     }
@@ -146,8 +147,8 @@ double body_slip_angle(const CarState& s) noexcept {
     return std::atan2(vl.y, vl.x);
 }
 
-void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw,
-                  double dt) noexcept {
+void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, double dt,
+                  const std::array<double, kWheelCount>& surface_grip) noexcept {
     if (!(dt > 0.0) || !std::isfinite(dt)) return;
     const EngineParams& e = p.engine;
 
@@ -254,15 +255,28 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw,
     // ---------------------------------------------------------------- wheel kinematics
     std::array<Vec2, kWheelCount> v_wheel{};
     std::array<WheelContact, kWheelCount> contact{};
+    std::array<double, kWheelCount> relaxed_tan_alpha{};
     for (std::size_t w = 0; w < kWheelCount; ++w) {
         const Vec2 r = p.wheel_offset(w);
         const Vec2 v_body = v_local + cross(s.yaw_rate, r);
         const double delta = (w < 2) ? s.steer_angle : 0.0;
         v_wheel[w] = rotate(v_body, -delta);
         const TireParams& tp = (w < 2) ? p.tire_front : p.tire_rear;
-        const Slip slip0 = compute_slip(v_wheel[w].x, v_wheel[w].y,
-                                        s.wheel_omega[w] * p.wheel_radius, tp);
-        const TireForce f0 = compute_tire_force(slip0, s.load[w], tp);
+        // Exact-exponential stretched-string lateral deflection (Bernard & Clover SAE 950311).
+        const double sigma_y = std::max(tp.relax_length_y, 1e-3);
+        const double v_eff = std::hypot(v_wheel[w].x, std::max(tp.v_low, 1e-3));
+        const double lam = v_eff / sigma_y;
+        const double e_rel = std::exp(-lam * dt);
+        const double u_ss = -sigma_y * v_wheel[w].y / v_eff;
+        const double u_max = sigma_y * 12.0;
+        const double u_y = std::clamp(u_ss + (s.tire_deflection_y[w] - u_ss) * e_rel, -u_max, u_max);
+        s.tire_deflection_y[w] = u_y;
+        relaxed_tan_alpha[w] = -u_y / sigma_y;
+
+        Slip slip0 =
+            compute_slip(v_wheel[w].x, v_wheel[w].y, s.wheel_omega[w] * p.wheel_radius, tp);
+        slip0.tan_alpha = relaxed_tan_alpha[w];
+        const TireForce f0 = compute_tire_force(slip0, s.load[w], tp, surface_grip[w]);
         contact[w] = {f0.kx_secant, v_wheel[w].x, slip0.denom};
     }
 
@@ -309,9 +323,19 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw,
     double yaw_moment = 0.0;
     for (std::size_t w = 0; w < kWheelCount; ++w) {
         const TireParams& tp = (w < 2) ? p.tire_front : p.tire_rear;
-        const Slip slip = compute_slip(v_wheel[w].x, v_wheel[w].y,
-                                       s.wheel_omega[w] * p.wheel_radius, tp);
-        const TireForce f = compute_tire_force(slip, s.load[w], tp);
+        Slip slip = compute_slip(v_wheel[w].x, v_wheel[w].y, s.wheel_omega[w] * p.wheel_radius, tp);
+        slip.tan_alpha = relaxed_tan_alpha[w];
+        TireForce f = compute_tire_force(slip, s.load[w], tp, surface_grip[w]);
+        // Load-scaled low-speed carcass damping fades cleanly to zero above 2 m/s (or sliding
+        // sideways above 1.5 m/s) so creeping standstill decays monotonically without ringing.
+        const double damp_vx = 1.0 - clamp01(std::abs(v_wheel[w].x) / 2.0);
+        const double damp_vy = 1.0 - clamp01(std::abs(v_wheel[w].y) / 1.5);
+        const double low_damp = damp_vx * damp_vx * damp_vy;
+        if (low_damp > 0.0 && s.load[w] > 0.0) {
+            const double fy_damp = -5.0 * s.load[w] * low_damp * v_wheel[w].y;
+            const double max_fy = effective_mu(s.load[w], tp) * std::max(0.0, surface_grip[w]) * s.load[w];
+            f.fy = std::clamp(f.fy + fy_damp, -max_fy, max_fy);
+        }
         const double delta = (w < 2) ? s.steer_angle : 0.0;
         const Vec2 fb = rotate({f.fx, f.fy}, delta);
         force_body += fb;

@@ -105,7 +105,14 @@ void Simulation::step_dt(const ControlInput& raw, double dt) {
     shaped_ = shape_input(shaped_, raw, dt);
 
     CarState next = current_;
-    step_vehicle(params_, next, shaped_, dt);
+    std::array<double, kWheelCount> wheel_grip{1.0, 1.0, 1.0, 1.0};
+    if (garage_.surface_variation) {
+        for (std::size_t w = 0; w < kWheelCount; ++w) {
+            const Vec2 wp = next.pos + rotate(params_.wheel_offset(w), next.yaw);
+            wheel_grip[w] = surface_grip_at(garage_, wp);
+        }
+    }
+    step_vehicle(params_, next, shaped_, dt, wheel_grip);
 
     if (sweep_enabled_) {
         // Anti-tunneling: test intermediate poses no further apart than kMaxSweepStep (pillars

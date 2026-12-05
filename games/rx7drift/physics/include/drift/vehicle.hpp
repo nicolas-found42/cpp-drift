@@ -58,8 +58,19 @@ struct VehicleParams {
     double half_length{2.143};        ///< collision OBB (4.285 m x 1.760 m)
     double half_width{0.880};
     TireParams tire_front{};
-    TireParams tire_rear{.mu = 1.00, .shape_c = 1.38, .kappa_peak = 0.11,
-                         .tan_alpha_peak = 0.15, .v_low = 2.5};
+    TireParams tire_rear{.mu = 0.94,
+                         .mu_long_scale = 1.05,
+                         .shape_c = 1.39,
+                         .shape_e = -0.55,
+                         .kappa_peak = 0.11,
+                         .tan_alpha_peak = 0.15,
+                         .nominal_load = 3188.25,
+                         .load_sensitivity = 0.15,
+                         .mu_load_floor = 0.60,
+                         .mu_load_ceil = 1.15,
+                         .peak_slip_load_gain = 0.14,
+                         .relax_length_y = 0.18,
+                         .v_low = 0.6};
     EngineParams engine{};
 
     double cg_to_rear() const noexcept { return wheelbase - cg_to_front; }
@@ -95,7 +106,8 @@ struct CarState {
     std::array<double, kWheelCount> slip_ratio{};
     std::array<double, kWheelCount> slip_angle{};     ///< rad
     std::array<double, kWheelCount> utilization{};    ///< 0..1 friction use
-    std::array<double, kWheelCount> combined_slip{};  ///< normalized combined slip (1 == peak)
+    std::array<double, kWheelCount> combined_slip{};    ///< normalized combined slip (1 == peak)
+    std::array<double, kWheelCount> tire_deflection_y{};///< m, lateral carcass deflection (SAE 950311)
     double accel_long{0.0};      ///< filtered body-frame accelerations used for load transfer
     double accel_lat{0.0};
     double engine_rpm{950.0};
@@ -130,8 +142,10 @@ inline Vec2 local_velocity(const CarState& s) noexcept { return rotate(s.vel, -s
 double body_slip_angle(const CarState& s) noexcept;
 
 /// One fixed step of vehicle dynamics (no collision). Deterministic: identical inputs give
-/// bit-identical outputs.
-void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& in, double dt) noexcept;
+/// bit-identical outputs. `surface_grip` scales per-wheel road friction (1.0 on uniform concrete).
+void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& in, double dt,
+                  const std::array<double, kWheelCount>& surface_grip = {1.0, 1.0, 1.0,
+                                                                         1.0}) noexcept;
 
 /// Interpolate render-relevant fields between two physics states (alpha in [0,1]).
 CarState interpolate(const CarState& a, const CarState& b, double alpha) noexcept;

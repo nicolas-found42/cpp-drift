@@ -5,10 +5,45 @@
 
 namespace drift {
 
+double magic_b(const TireParams& p) noexcept {
+    const double c = std::clamp(p.shape_c, 1.01, 1.99);
+    const double e = std::min(p.shape_e, 0.99);
+    const double y_star = std::tan(kPi / (2.0 * c));
+    if (std::abs(e) < 1e-12) return y_star;
+    // Solve g(B) = B - E * (B - atan(B)) = y_star; g'(B) = (1 - E) + E/(1 + B^2) > 0 for all B >= 0.
+    double b = y_star / std::max(1.0 - e, 0.25);
+    for (int i = 0; i < 10; ++i) {
+        const double g = b - e * (b - std::atan(b));
+        const double dg = (1.0 - e) + e / (1.0 + b * b);
+        b = std::max(0.0, b - (g - y_star) / dg);
+    }
+    return b;
+}
+
 double magic_formula(double s, const TireParams& p) noexcept {
     if (!std::isfinite(s)) return 0.0;
+    const double c = std::clamp(p.shape_c, 1.01, 1.99);
+    const double e = std::min(p.shape_e, 0.99);
     const double b = magic_b(p);
-    return std::sin(p.shape_c * std::atan(b * s));
+    const double bs = b * s;
+    const double shaped = bs - e * (bs - std::atan(bs));
+    return std::sin(c * std::atan(shaped));
+}
+
+double effective_mu(double fz, const TireParams& p) noexcept {
+    if (!(fz > 0.0) || !std::isfinite(fz)) return 0.0;
+    const double fz0 = std::max(p.nominal_load, 1.0);
+    const double dfz = (fz - fz0) / fz0;
+    const double mult =
+        std::clamp(1.0 - p.load_sensitivity * dfz, p.mu_load_floor, p.mu_load_ceil);
+    return std::max(0.0, p.mu * mult);
+}
+
+double effective_tan_alpha_peak(double fz, const TireParams& p) noexcept {
+    const double fz0 = std::max(p.nominal_load, 1.0);
+    const double dfz = (std::isfinite(fz) && fz > 0.0) ? (fz - fz0) / fz0 : 0.0;
+    const double mult = std::clamp(1.0 + p.peak_slip_load_gain * dfz, 0.75, 1.50);
+    return std::max(p.tan_alpha_peak * mult, 1e-3);
 }
 
 Slip compute_slip(double vx, double vy, double wheel_surface_speed, const TireParams& p) noexcept {
@@ -29,30 +64,35 @@ TireForce compute_tire_force(const Slip& slip, double fz, const TireParams& p,
                              double grip_scale) noexcept {
     TireForce f{};
     if (!(fz > 0.0) || !std::isfinite(fz) || !std::isfinite(slip.kappa) ||
-        !std::isfinite(slip.tan_alpha)) {
+        !std::isfinite(slip.tan_alpha) || !std::isfinite(grip_scale)) {
         return f;
     }
-    const double max_force = std::max(0.0, p.mu * grip_scale) * fz;
+    const double mu_lat = effective_mu(fz, p) * std::max(0.0, grip_scale);
+    const double mu_long = mu_lat * std::max(p.mu_long_scale, 0.1);
+    const double max_fy = mu_lat * fz;
+    const double max_fx = mu_long * fz;
+    const double ta_peak = effective_tan_alpha_peak(fz, p);
     const double sx = slip.kappa / p.kappa_peak;
-    const double sy = slip.tan_alpha / p.tan_alpha_peak;
+    const double sy = slip.tan_alpha / ta_peak;
     const double s = std::hypot(sx, sy);
-    const double slope0 = p.shape_c * magic_b(p);  // d(MF)/ds at s = 0
+    const double c = std::clamp(p.shape_c, 1.01, 1.99);
+    const double slope0 = c * magic_b(p);  // d(MF)/ds at s = 0 (independent of E)
 
-    // F(s)/s, evaluated without dividing by ~0 near the origin.
-    double f_over_s = 0.0;
+    // MF(s)/s evaluated without dividing by ~0 near the origin.
+    double mf_over_s = 0.0;
     double mf = 0.0;
     if (s < 1e-6) {
-        f_over_s = max_force * slope0;
+        mf_over_s = slope0;
         mf = slope0 * s;
     } else {
         mf = magic_formula(s, p);
-        f_over_s = max_force * mf / s;
+        mf_over_s = mf / s;
     }
-    f.fx = f_over_s * sx;
-    f.fy = -f_over_s * sy;  // lateral force opposes sliding
+    f.fx = max_fx * mf_over_s * sx;
+    f.fy = -max_fy * mf_over_s * sy;  // lateral force opposes sliding
     f.combined_slip = s;
     f.utilization = std::clamp(mf, 0.0, 1.0);
-    f.kx_secant = std::max(f_over_s / p.kappa_peak, 1e-6);
+    f.kx_secant = std::max(max_fx * mf_over_s / p.kappa_peak, 1e-6);
     return f;
 }
 
