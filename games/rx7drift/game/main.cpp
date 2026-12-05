@@ -372,10 +372,10 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
     rf.frame.camera_pos[1] = eye.y;
     rf.frame.camera_pos[2] = eye.z;
     rf.frame.camera_pos[3] = time_s;
-    rf.frame.fog[0] = 0.012f;
-    rf.frame.fog[1] = 0.013f;
-    rf.frame.fog[2] = 0.016f;
-    rf.frame.fog[3] = 0.022f;
+    rf.frame.fog[0] = 0.014f;
+    rf.frame.fog[1] = 0.018f;
+    rf.frame.fog[2] = 0.024f;
+    rf.frame.fog[3] = 0.014f;
 
     const V3 car_pos = gfx::from_plan(car.pos.x, car.pos.y, 0.0f);
     const float yaw = static_cast<float>(car.yaw);
@@ -412,12 +412,20 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
         rf.frame.lights[n][0] = lp.x;
         rf.frame.lights[n][1] = lp.y;
         rf.frame.lights[n][2] = lp.z;
-        rf.frame.lights[n][3] = 4.6f * (i == 13 ? flicker : 1.0f);
+        // JIS Z 9110 contrast: brighter over main drive lanes (+/-9.25) than outer stalls (+/-19.0).
+        const float lane_intensity = std::abs(lights[i].y) < 12.0 ? 27.0f : 19.0f;
+        rf.frame.lights[n][3] = lane_intensity * (i == 13 ? flicker : 1.0f);
     }
     rf.frame.params[0] = static_cast<float>(count);
     rf.frame.params[1] = static_cast<float>(std::clamp(car.brake, 0.0, 1.0));
     rf.frame.params[2] = flicker;
-    rf.frame.params[3] = 1.15f;
+    rf.frame.params[3] = 1.18f;
+    rf.frame.extra[0] = car.gear < 0 ? 1.0f : 0.0f;
+    // Default FD3S Vintage Red (NU) linear albedo + subtle base sheen under clearcoat.
+    rf.frame.paint_color[0] = 0.52f;
+    rf.frame.paint_color[1] = 0.024f;
+    rf.frame.paint_color[2] = 0.020f;
+    rf.frame.paint_color[3] = 0.16f;
 
     rf.car_ground = gfx::translate(car_pos) * gfx::rotate_y(yaw);
     const float pitch = std::clamp(static_cast<float>(car.accel_long) * 0.0045f, -0.05f, 0.05f);

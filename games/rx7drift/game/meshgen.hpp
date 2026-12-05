@@ -35,6 +35,12 @@ inline constexpr float Shadow = 11.0f;
 inline constexpr float Smoke = 12.0f;
 inline constexpr float Flicker = 13.0f;
 inline constexpr float Trim = 14.0f;
+inline constexpr float GlossTrim = 15.0f;
+inline constexpr float ReverseLamp = 16.0f;
+inline constexpr float Chmsl = 17.0f;
+inline constexpr float HeadLamp = 18.0f;
+inline constexpr float TrenchGrate = 19.0f;
+inline constexpr float Caliper = 20.0f;
 }  // namespace mat
 
 struct Color {

@@ -109,7 +109,7 @@ bool Renderer::init_device_and_resources(const drift::Garage& garage,
     const float r = static_cast<float>(car.wheel_radius);
     wheel_left_buf_ = upload_static(build_wheel(r, 0.235f, false), wheel_left_count_);
     wheel_right_buf_ = upload_static(build_wheel(r, 0.235f, true), wheel_right_count_);
-    shadow_buf_ = upload_static(build_shadow_quad(2.45f, 1.20f), shadow_count_);
+    shadow_buf_ = upload_static(build_shadow_quad(2.50f, 1.30f), shadow_count_);
     return garage_buf_ != nullptr && body_buf_ != nullptr;
 }
 

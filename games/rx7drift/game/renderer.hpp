@@ -18,9 +18,9 @@
 
 namespace gfx {
 
-inline constexpr int kMaxLights = 16;
+inline constexpr int kMaxLights = 20;
 
-/// Matches `struct FrameUniforms` in MSL (400 bytes).
+/// Matches `struct FrameUniforms` in MSL (496 bytes).
 struct alignas(16) FrameUniforms {
     float view_proj[16];
     float camera_pos[4];
@@ -28,9 +28,11 @@ struct alignas(16) FrameUniforms {
     float head_pos[4];
     float head_dir[4];
     float params[4];
+    float extra[4];
+    float paint_color[4];
     float lights[kMaxLights][4];
 };
-static_assert(sizeof(FrameUniforms) == 400, "FrameUniforms must match MSL");
+static_assert(sizeof(FrameUniforms) == 496, "FrameUniforms must match MSL");
 
 /// Matches `struct ObjectUniforms` in MSL (80 bytes).
 struct alignas(16) ObjectUniforms {
@@ -53,7 +55,7 @@ struct RenderFrame {
     const std::vector<Vertex>* skids{nullptr};
     const std::vector<Vertex>* smoke{nullptr};
     const HudBatch* hud{nullptr};
-    float clear_rgb[3]{0.010f, 0.011f, 0.013f};
+    float clear_rgb[3]{0.014f, 0.018f, 0.024f};
 };
 
 class Renderer {

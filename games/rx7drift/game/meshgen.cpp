@@ -144,25 +144,19 @@ std::vector<Vertex> build_garage(const drift::Garage& g) {
     const float x0 = static_cast<float>(g.min_x), x1 = static_cast<float>(g.max_x);
     const float zN = static_cast<float>(-g.max_y), zS = static_cast<float>(-g.min_y);
     const float H = static_cast<float>(g.ceiling_height);
-    const Color concrete{0.42f, 0.42f, 0.41f};
-    const Color ceiling{0.36f, 0.37f, 0.38f};
-    const Color wall{0.60f, 0.60f, 0.58f};
-    const Color band{0.13f, 0.24f, 0.26f};
-    const Color yellow{0.86f, 0.62f, 0.07f};
-    const Color white{0.86f, 0.86f, 0.83f};
+    const Color concrete{0.145f, 0.152f, 0.162f};
+    const Color ceiling{0.19f, 0.20f, 0.215f};
+    const Color wall{0.31f, 0.32f, 0.33f};
+    const Color band{0.065f, 0.160f, 0.182f};
+    const Color yellow{0.84f, 0.58f, 0.045f};
+    const Color white{0.84f, 0.85f, 0.82f};
 
     // Floor (slightly oversized so wall bases never show a seam) and ceiling.
+    // Expansion joints are shaded analytically via fwidth() in scene_fs.
     mb.quad({x0 - 1, 0, zS + 1}, {x1 + 1, 0, zS + 1}, {x1 + 1, 0, zN - 1}, {x0 - 1, 0, zN - 1},
             concrete, mat::Concrete);
     mb.quad({x0 - 1, H, zN - 1}, {x1 + 1, H, zN - 1}, {x1 + 1, H, zS + 1}, {x0 - 1, H, zS + 1},
             ceiling, mat::Matte);
-
-    // Expansion joints in the slab (below the paint layers).
-    const Color joint{0.17f, 0.17f, 0.17f};
-    for (float x = x0 + 6.0f; x < x1; x += 6.0f) {
-        mb.quad({x - 0.02f, 0.003f, zS}, {x + 0.02f, 0.003f, zS}, {x + 0.02f, 0.003f, zN},
-                {x - 0.02f, 0.003f, zN}, joint, mat::FloorPaint);
-    }
 
     // Perimeter walls (inward-facing), lower teal band, yellow stripe, bay numbers.
     struct WallDef { V3 a, b, n; };
@@ -208,7 +202,7 @@ std::vector<Vertex> build_garage(const drift::Garage& g) {
     mb.text("B2F", {x1 - 0.03f, 1.7f, -1.4f}, {0, 0, 1}, {0, 1, 0}, 0.13f, yellow, mat::Matte);
 
     // Ceiling beams: longitudinal over the pillar rows, shallower cross beams.
-    const Color beam{0.40f, 0.40f, 0.41f};
+    const Color beam{0.24f, 0.25f, 0.265f};
     for (const float py : {-13.5f, 0.0f, 13.5f}) {
         mb.box({0.5f * (x0 + x1), 2.97f, -py}, {0.5f * (x1 - x0), 0.22f, 0.25f}, beam, mat::Matte);
     }
@@ -225,7 +219,8 @@ std::vector<Vertex> build_garage(const drift::Garage& g) {
     }
 
     // Pillars: hazard-striped base, concrete shaft, blue band with level + bay label.
-    const Color blue{0.07f, 0.20f, 0.52f};
+    const Color pillar_concrete{0.30f, 0.31f, 0.32f};
+    const Color blue{0.055f, 0.16f, 0.42f};
     int pillar_index = 0;
     for (const drift::Obstacle& o : g.obstacles) {
         const V3 c = from_plan(o.box.center.x, o.box.center.y, 0.0f);
@@ -235,7 +230,7 @@ std::vector<Vertex> build_garage(const drift::Garage& g) {
         const M4 xf = translate(c) * rotate_y(yaw);
         if (o.kind == drift::ObstacleKind::Pillar) {
             mb.box({0, 0.5f, 0}, {hx, 0.5f, hz}, {0.9f, 0.7f, 0.1f}, mat::Hazard, xf);
-            mb.box({0, 0.5f * (1.0f + H), 0}, {hx, 0.5f * (H - 1.0f), hz}, concrete, mat::Matte, xf);
+            mb.box({0, 0.5f * (1.0f + H), 0}, {hx, 0.5f * (H - 1.0f), hz}, pillar_concrete, mat::Matte, xf);
             mb.box({0, 2.1f, 0}, {hx + 0.012f, 0.28f, hz + 0.012f}, blue, mat::Matte, xf);
             char label[8];
             std::snprintf(label, sizeof label, "%c%d", 'A' + (pillar_index % 6), pillar_index / 6 + 1);
@@ -443,7 +438,7 @@ std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
     MeshBuilder mb;
     const float af = static_cast<float>(p.cg_to_front);
     const float ar = static_cast<float>(-p.cg_to_rear());
-    const Color paint{0.62f, 0.035f, 0.03f};  // Vintage Red
+    const Color paint{1.0f, 1.0f, 1.0f};  // modulated by FrameUniforms::paint_color in scene_fs
     const float xr = -2.1425f, xf = 2.1425f;
     constexpr int kStations = 120;
 
