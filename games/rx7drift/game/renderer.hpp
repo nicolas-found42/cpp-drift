@@ -95,12 +95,12 @@ private:
     bool init_device_and_resources(const drift::Garage& garage, const drift::VehicleParams& car,
                                    std::string& error);
     void allocate_targets(std::uint32_t width, std::uint32_t height);
-    void encode_frame(MTL::CommandBuffer* cmd, MTL::Texture* resolve_target, const RenderFrame& f,
+    bool encode_frame(MTL::CommandBuffer* cmd, MTL::Texture* resolve_target, const RenderFrame& f,
                       int slot);
     MTL::Buffer* upload_static(const std::vector<Vertex>& v, NS::UInteger& count);
     MTL::RenderPipelineState* make_pipeline(MTL::Library* lib, const char* vs, const char* fs,
                                             bool blend, std::string& error);
-    void ensure_dynamic_capacity(int slot, std::size_t bytes);
+    bool ensure_dynamic_capacity(int slot, std::size_t bytes);
     void draw_mesh(MTL::RenderCommandEncoder* enc, MTL::Buffer* buf, NS::UInteger offset,
                    NS::UInteger count, const M4& model, float alpha = 1.0f);
 

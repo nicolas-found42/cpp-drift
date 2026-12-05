@@ -514,7 +514,7 @@ fragment float4 scene_fs(VOut in [[stage_in]],
 
         // 20 nearest 1.2 m fluorescent tube area lights (cooler ~4600K commercial tint).
         const float3 tube_color = float3(0.92, 0.98, 1.00);
-        const int count = int(fu.params.x + 0.5);
+        const int count = clamp(int(fu.params.x + 0.5), 0, 20);
         for (int i = 0; i < count; ++i) {
             eval_tube_light(P, N, V, R, fu.lights[i].xyz, fu.lights[i].w, tube_color,
                             c_diff, f0, alpha, clearcoat, cc_alpha, diff_acc, spec_acc);
@@ -543,20 +543,23 @@ fragment float4 scene_fs(VOut in [[stage_in]],
 
         // Atmospheric red taillight/brake ground bounce + white reverse-lamp bounce behind the car.
         {
-            const float3 hd = normalize(fu.head_dir.xyz);
-            const float3 tail = fu.head_pos.xyz - hd * fu.head_dir.w + float3(0.0, 0.25, 0.0);
+            const float2 fwd_xz = fu.head_dir.xz;
+            const float fwd_len = max(length(fwd_xz), 1e-4);
+            const float3 fwd_h = float3(fwd_xz.x / fwd_len, 0.0, fwd_xz.y / fwd_len);
+            const float3 tail = fu.head_pos.xyz - fwd_h * fu.head_dir.w + float3(0.0, 0.08, 0.0);
+            const float3 rear_aim = normalize(-fwd_h + float3(0.0, -0.22, 0.0));
             const float3 Lv = tail - P;
             const float d2 = dot(Lv, Lv);
             if (d2 < 36.0) {
                 const float3 L = Lv * rsqrt(max(d2, 1e-5));
-                const float rear_cone = smoothstep(-0.1, 0.6, dot(-L, -hd));
+                const float rear_cone = smoothstep(0.05, 0.70, dot(-L, rear_aim));
                 const float ndl = saturate(dot(N, L));
-                const float tail_power = 0.85 + 3.4 * fu.params.y;
+                const float tail_power = 0.95 + 3.8 * fu.params.y;
                 diff_acc += (c_diff / kPi) * float3(1.0, 0.04, 0.025) *
-                            (ndl * rear_cone * tail_power / (0.6 + 1.8 * d2));
+                            (ndl * rear_cone * tail_power / (0.55 + 1.45 * d2));
                 if (fu.extra.x > 0.02) {
                     diff_acc += (c_diff / kPi) * float3(0.95, 0.97, 1.0) *
-                                (ndl * rear_cone * (2.6 * fu.extra.x) / (0.6 + 1.6 * d2));
+                                (ndl * rear_cone * (3.2 * fu.extra.x) / (0.55 + 1.35 * d2));
                 }
             }
         }

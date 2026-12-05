@@ -1,6 +1,7 @@
 #include "renderer.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <vector>
@@ -84,6 +85,9 @@ bool Renderer::init_device_and_resources(const drift::Garage& garage,
         error = "MSL compile failed: " + describe(err);
         return false;
     }
+    if (err != nullptr) {
+        std::fprintf(stderr, "MSL compile warning: %s\n", describe(err).c_str());
+    }
     scene_opaque_ = make_pipeline(lib, "scene_vs", "scene_fs", false, error);
     scene_blend_ = make_pipeline(lib, "scene_vs", "scene_fs", true, error);
     hud_pipeline_ = make_pipeline(lib, "hud_vs", "hud_fs", true, error);
@@ -102,6 +106,10 @@ bool Renderer::init_device_and_resources(const drift::Garage& garage,
     dsd->setDepthCompareFunction(MTL::CompareFunctionAlways);
     depth_off_ = device_->newDepthStencilState(dsd);
     dsd->release();
+    if (depth_write_ == nullptr || depth_test_only_ == nullptr || depth_off_ == nullptr) {
+        error = "failed to create Metal depth-stencil states";
+        return false;
+    }
 
     // ---- procedural geometry ---------------------------------------------------------------
     garage_buf_ = upload_static(build_garage(garage), garage_count_);
@@ -120,7 +128,17 @@ bool Renderer::init_device_and_resources(const drift::Garage& garage,
     caliper_buf_[2] = upload_static(build_brake_caliper(false, false), caliper_count_[2]);
     caliper_buf_[3] = upload_static(build_brake_caliper(true, false), caliper_count_[3]);
     shadow_buf_ = upload_static(build_shadow_quad(2.50f, 1.30f), shadow_count_);
-    return garage_buf_ != nullptr && body_buf_ != nullptr;
+    const bool meshes_ok =
+        garage_buf_ != nullptr && body_buf_ != nullptr && glass_buf_ != nullptr &&
+        pod_buf_[0] != nullptr && pod_buf_[1] != nullptr && wheel_buf_[0] != nullptr &&
+        wheel_buf_[1] != nullptr && wheel_buf_[2] != nullptr && wheel_buf_[3] != nullptr &&
+        caliper_buf_[0] != nullptr && caliper_buf_[1] != nullptr && caliper_buf_[2] != nullptr &&
+        caliper_buf_[3] != nullptr && shadow_buf_ != nullptr;
+    if (!meshes_ok) {
+        error = "failed to upload procedural mesh buffers to Metal";
+        return false;
+    }
+    return true;
 }
 
 void Renderer::shutdown() {
@@ -131,6 +149,7 @@ void Renderer::shutdown() {
         }
     }
     for (MTL::Buffer*& b : dynamic_) release(b);
+    dynamic_capacity_.fill(0);
     release(garage_buf_);
     release(body_buf_);
     release(glass_buf_);
@@ -197,8 +216,8 @@ MTL::RenderPipelineState* Renderer::make_pipeline(MTL::Library* lib, const char*
 }
 
 void Renderer::allocate_targets(std::uint32_t w, std::uint32_t h) {
-    width_ = w;
-    height_ = h;
+    width_ = 0;
+    height_ = 0;
     // Older textures stay retained by any in-flight command buffers until GPU completion.
     release(depth_);
     release(msaa_color_);
@@ -229,6 +248,17 @@ void Renderer::allocate_targets(std::uint32_t w, std::uint32_t h) {
         od->setStorageMode(MTL::StorageModePrivate);
         offscreen_color_ = device_->newTexture(od);
     }
+
+    const bool ok = depth_ != nullptr && (sample_count_ <= 1 || msaa_color_ != nullptr) &&
+                    (layer_ != nullptr || offscreen_color_ != nullptr);
+    if (ok) {
+        width_ = w;
+        height_ = h;
+    } else {
+        release(depth_);
+        release(msaa_color_);
+        release(offscreen_color_);
+    }
 }
 
 void Renderer::set_drawable_size(std::uint32_t w, std::uint32_t h) {
@@ -244,13 +274,16 @@ void Renderer::set_drawable_size(std::uint32_t w, std::uint32_t h) {
     allocate_targets(w, h);
 }
 
-void Renderer::ensure_dynamic_capacity(int slot, std::size_t bytes) {
+bool Renderer::ensure_dynamic_capacity(int slot, std::size_t bytes) {
     const auto s = static_cast<std::size_t>(slot);
-    if (dynamic_[s] != nullptr && dynamic_capacity_[s] >= bytes) return;
+    if (dynamic_[s] != nullptr && dynamic_capacity_[s] >= bytes) return true;
     release(dynamic_[s]);
+    dynamic_capacity_[s] = 0;
     const std::size_t cap = align_up(std::max<std::size_t>(bytes + bytes / 2, 1u << 20), 4096);
     dynamic_[s] = device_->newBuffer(static_cast<NS::UInteger>(cap), MTL::ResourceStorageModeShared);
+    if (dynamic_[s] == nullptr) return false;
     dynamic_capacity_[s] = cap;
+    return true;
 }
 
 void Renderer::draw_mesh(MTL::RenderCommandEncoder* enc, MTL::Buffer* buf, NS::UInteger offset,
@@ -265,8 +298,12 @@ void Renderer::draw_mesh(MTL::RenderCommandEncoder* enc, MTL::Buffer* buf, NS::U
     enc->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(0), count);
 }
 
-void Renderer::encode_frame(MTL::CommandBuffer* cmd, MTL::Texture* resolve_target,
+bool Renderer::encode_frame(MTL::CommandBuffer* cmd, MTL::Texture* resolve_target,
                             const RenderFrame& f, int slot) {
+    if (cmd == nullptr || resolve_target == nullptr || depth_ == nullptr ||
+        (sample_count_ > 1 && msaa_color_ == nullptr)) {
+        return false;
+    }
     const auto s = static_cast<std::size_t>(slot);
 
     // ---- upload per-frame geometry: skids | smoke | HUD -----------------------------------
@@ -275,13 +312,15 @@ void Renderer::encode_frame(MTL::CommandBuffer* cmd, MTL::Texture* resolve_targe
     const std::size_t hud_bytes = f.hud ? f.hud->verts.size() * sizeof(HudVertex) : 0;
     const std::size_t off_smoke = align_up(skid_bytes, 256);
     const std::size_t off_hud = off_smoke + align_up(smoke_bytes, 256);
-    ensure_dynamic_capacity(slot, off_hud + hud_bytes + 256);
+    if (!ensure_dynamic_capacity(slot, off_hud + hud_bytes + 256)) return false;
     auto* base = static_cast<unsigned char*>(dynamic_[s]->contents());
+    if (base == nullptr) return false;
     if (skid_bytes) std::memcpy(base, f.skids->data(), skid_bytes);
     if (smoke_bytes) std::memcpy(base + off_smoke, f.smoke->data(), smoke_bytes);
     if (hud_bytes) std::memcpy(base + off_hud, f.hud->verts.data(), hud_bytes);
 
     MTL::RenderPassDescriptor* rpd = MTL::RenderPassDescriptor::renderPassDescriptor();
+    if (rpd == nullptr) return false;
     MTL::RenderPassColorAttachmentDescriptor* color = rpd->colorAttachments()->object(0);
     if (sample_count_ > 1 && msaa_color_ != nullptr) {
         color->setTexture(msaa_color_);
@@ -300,6 +339,7 @@ void Renderer::encode_frame(MTL::CommandBuffer* cmd, MTL::Texture* resolve_targe
     depth->setClearDepth(0.0);  // reverse-Z: 0 is the far plane
 
     MTL::RenderCommandEncoder* enc = cmd->renderCommandEncoder(rpd);
+    if (enc == nullptr) return false;
     enc->setViewport(MTL::Viewport{0.0, 0.0, static_cast<double>(width_),
                                    static_cast<double>(height_), 0.0, 1.0});
     // Meshes are lit double-sided in the shader, so no culling: robust to winding order.
@@ -345,6 +385,7 @@ void Renderer::encode_frame(MTL::CommandBuffer* cmd, MTL::Texture* resolve_targe
     }
 
     enc->endEncoding();
+    return true;
 }
 
 bool Renderer::render(const RenderFrame& f) {
@@ -363,7 +404,7 @@ bool Renderer::render(const RenderFrame& f) {
 
     MTL::CommandBuffer* cmd = queue_->commandBuffer();
     if (cmd == nullptr) return false;
-    encode_frame(cmd, drawable->texture(), f, slot_);
+    if (!encode_frame(cmd, drawable->texture(), f, slot_)) return false;
     cmd->presentDrawable(drawable);
     cmd->commit();
     in_flight_[s] = cmd->retain();
@@ -375,6 +416,10 @@ bool Renderer::render_to_ppm(const RenderFrame& f, std::uint32_t w, std::uint32_
                              const std::string& path, std::string& error) {
     if (device_ == nullptr || queue_ == nullptr) {
         error = "renderer not initialized";
+        return false;
+    }
+    if (layer_ != nullptr) {
+        error = "renderer initialized for windowed presentation, not offscreen capture";
         return false;
     }
     if (w == 0 || h == 0) {
@@ -402,9 +447,18 @@ bool Renderer::render_to_ppm(const RenderFrame& f, std::uint32_t w, std::uint32_
         error = "failed to create Metal command buffer";
         return false;
     }
-    encode_frame(cmd, offscreen_color_, f, 0);
+    if (!encode_frame(cmd, offscreen_color_, f, 0)) {
+        readback->release();
+        error = "failed to encode offscreen Metal render pass";
+        return false;
+    }
 
     MTL::BlitCommandEncoder* blit = cmd->blitCommandEncoder();
+    if (blit == nullptr) {
+        readback->release();
+        error = "failed to create Metal blit encoder";
+        return false;
+    }
     blit->copyFromTexture(offscreen_color_, 0, 0, MTL::Origin{0, 0, 0}, MTL::Size{w, h, 1},
                           readback, 0, static_cast<NS::UInteger>(row_bytes),
                           static_cast<NS::UInteger>(row_bytes * static_cast<std::size_t>(h)));

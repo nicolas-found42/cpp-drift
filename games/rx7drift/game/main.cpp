@@ -490,6 +490,7 @@ int run_headless_capture(const std::string& out_dir) {
         }
     }
 
+    int captured = 0;
     auto capture = [&](const std::string& name, std::uint32_t w, std::uint32_t h,
                        const drift::CarState& car, V3 eye, V3 look, float fov, float headlight_open,
                        std::size_t paint_idx, float time_s, const std::vector<gfx::Vertex>* skids,
@@ -500,7 +501,11 @@ int run_headless_capture(const std::string& out_dir) {
                                                           paint_idx, skids, smoke, hud);
         const bool ok = renderer.render_to_ppm(rf, w, h, out_dir + "/" + name, err);
         pool->release();
-        if (!ok) std::fprintf(stderr, "capture '%s' failed: %s\n", name.c_str(), err.c_str());
+        if (!ok) {
+            std::fprintf(stderr, "capture '%s' failed: %s\n", name.c_str(), err.c_str());
+        } else {
+            ++captured;
+        }
         return ok;
     };
 
@@ -558,6 +563,25 @@ int run_headless_capture(const std::string& out_dir) {
                        hp + V3{0.0f, 0.62f, 0.0f}, 0.95f, 1.0f, 2, 1.5f, nullptr, nullptr,
                        &hud_narrow);
 
+    // Chaste White at full 0.64 rad steering lock, Brilliant Black from TV security camera,
+    // and 400x300 tiny viewport HUD stress check (all 5 factory paints exercised).
+    drift::CarState full_lock = hero;
+    full_lock.steer_angle = sim.params().max_steer;
+    ok = ok && capture("12_paint_white_full_lock.ppm", 1280, 720, full_lock,
+                       hp + V3{3.6f, 0.95f, 2.3f}, hp + V3{0.55f, 0.48f, 0.1f}, 0.82f, 0.5f, 3,
+                       1.5f, nullptr, nullptr, nullptr);
+    ok = ok && capture("13_paint_black_tv_cam.ppm", 1280, 720, hero, {-12.0f, 2.5f, 22.0f},
+                       hp + V3{0.0f, 0.6f, 0.0f}, 1.08f, 1.0f, 4, 1.5f, nullptr, nullptr, nullptr);
+    gfx::HudBatch hud_tiny;
+    gfx::HudState hst = hs;
+    hst.muted = true;
+    hst.controller = true;
+    hst.paint_name = kFactoryPaints[4].name;
+    gfx::build_hud(hud_tiny, hst, 400, 300);
+    ok = ok && capture("14_hud_tiny_400x300.ppm", 400, 300, hero, hp + V3{-5.5f, 1.85f, 0.0f},
+                       hp + V3{1.2f, 0.75f, 0.0f}, 1.08f, 1.0f, 4, 1.5f, nullptr, nullptr,
+                       &hud_tiny);
+
     // Scripted drift with real skids and tire smoke.
     SkidMarks dskids;
     Smoke dsmoke;
@@ -603,7 +627,7 @@ int run_headless_capture(const std::string& out_dir) {
         pool->release();
     }
     if (ok) {
-        std::printf("Captured 12 headless Metal frames (%ux MSAA) to %s\n",
+        std::printf("Captured %d headless Metal frames (%ux MSAA) to %s\n", captured,
                     renderer.sample_count(), out_dir.c_str());
     }
     return ok ? 0 : 1;
@@ -612,14 +636,21 @@ int run_headless_capture(const std::string& out_dir) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--capture") == 0) {
-            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+    if (argc > 1) {
+        if (argc == 2 && (std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0)) {
+            std::printf("usage: %s [--capture <output-dir>] [--help]\n", argv[0]);
+            return 0;
+        }
+        if (std::strcmp(argv[1], "--capture") == 0) {
+            if (argc != 3 || argv[2][0] == '\0' || argv[2][0] == '-') {
                 std::fprintf(stderr, "usage: %s --capture <output-dir>\n", argv[0]);
                 return 2;
             }
-            return run_headless_capture(argv[i + 1]);
+            return run_headless_capture(argv[2]);
         }
+        std::fprintf(stderr, "unknown option '%s'\nusage: %s [--capture <output-dir>] [--help]\n",
+                     argv[1], argv[0]);
+        return 2;
     }
     SDL_SetMainReady();
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMECONTROLLER) != 0) {
