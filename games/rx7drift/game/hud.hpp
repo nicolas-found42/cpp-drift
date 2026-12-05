@@ -1,6 +1,7 @@
 // hud.hpp — screen-space HUD built from coloured quads (no textures, no font files).
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -16,6 +17,14 @@ static_assert(sizeof(HudVertex) == 24, "HudVertex layout must match the MSL stru
 
 struct Rgba {
     float r, g, b, a;
+};
+
+/// One tyre's live readout for the telemetry overlay (FL, FR, RL, RR order).
+struct HudWheel {
+    double load_n{0};        ///< normal load, N
+    double utilization{0};   ///< 0..1 share of available friction in use
+    double combined_slip{0}; ///< 1 == peak grip; above it the tyre is sliding
+    double slip_angle{0};    ///< rad
 };
 
 struct HudState {
@@ -40,6 +49,12 @@ struct HudState {
     bool controller{false};
     double impact_flash{0};  ///< 0..1
     double time_s{0};        ///< wall-clock seconds, drives blinking indicators
+    bool show_telemetry{false};
+    std::array<HudWheel, 4> wheels{};
+    double diff_lock_nm{0};
+    double steer_angle{0};   ///< road-wheel angle, rad (+ left)
+    double yaw_rate{0};      ///< rad/s (+ left)
+    double forward_speed{0}; ///< m/s along the heading (negative when reversing)
     const char* camera_name{"CHASE"};
     const char* paint_name{"VINTAGE RED"};
     const char* diff_name{"2-WAY LSD"};
