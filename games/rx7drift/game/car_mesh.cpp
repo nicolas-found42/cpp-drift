@@ -126,8 +126,8 @@ constexpr float kArchRadiusRear = 0.356f;
 
 constexpr int kRearSegs = 28;
 constexpr int kMidSegs = 128;
-constexpr int kFrontSegs = 28;
-constexpr int kStations = kRearSegs + kMidSegs + kFrontSegs;  // 184 longitudinal intervals
+constexpr int kFrontSegs = 40;
+constexpr int kStations = kRearSegs + kMidSegs + kFrontSegs;  // 196 longitudinal intervals
 constexpr int kSideProf = 18;                                 // 0..18: rocker -> belt shoulder
 constexpr int kTopProf = 10;                                  // 18..28: shoulder -> centerline
 constexpr int kProfPts = kSideProf + kTopProf + 1;            // 29 points per half-section
@@ -150,14 +150,14 @@ float fd3s_base_hw(float x, float af, float ar) {
 
 /// Upper fender / beltline shoulder height y(x).
 float body_yh(float x) {
-    static const std::array<float, 15> kx{-2.1425f, -2.06f, -1.85f, -1.58f, -1.2125f, -0.82f,
-                                          -0.30f,   0.10f,  0.42f,  0.82f,  1.2125f,  1.58f,
-                                          1.85f,    2.02f,  2.1425f};
-    // Low sleek FD3S nose crest (0.50 m -> 0.56 m -> 0.785 m fender arch), subtly rising haunch
-    // over rear wheel (0.905 m), gracefully rolling rear deck (0.885 m -> 0.835 m).
-    static const std::array<float, 15> kyh{0.815f, 0.855f, 0.892f, 0.908f, 0.902f, 0.872f,
-                                           0.842f, 0.822f, 0.806f, 0.786f, 0.790f, 0.720f,
-                                           0.618f, 0.548f, 0.495f};
+    static const std::array<float, 14> kx{-2.1425f, -2.06f, -1.85f, -1.58f, -1.2125f, -0.82f,
+                                          -0.30f,   0.10f,  0.42f,  0.82f,  1.2125f,  1.56f,
+                                          1.88f,    2.1425f};
+    // Low sleek FD3S nose crest sloping monotonically from front wheel arch (0.788 m) to nose
+    // tip (0.495 m), subtly rising rear haunch (0.905 m), gracefully rolling rear deck.
+    static const std::array<float, 14> kyh{0.815f, 0.855f, 0.892f, 0.908f, 0.902f, 0.872f,
+                                           0.842f, 0.822f, 0.806f, 0.786f, 0.788f, 0.720f,
+                                           0.608f, 0.495f};
     return curve(kx, kyh, x);
 }
 
@@ -236,9 +236,9 @@ V3 eval_lower_shell_pt(const StationParam& sp, int j, float af, float ar) {
     float x = x0;
     if (sp.front_w > 0.0f) {
         const float t_chin = smooth01(0.42f, 0.0f, v_side);
-        const float t_hood = smooth01(0.45f, 1.0f, v_side);
+        const float t_hood = smooth01(0.46f, 1.0f, v_side);
         const float dx_f =
-            -0.068f * std::pow(t_chin, 1.45f) - 0.135f * std::pow(t_hood, 1.40f);
+            -0.062f * std::pow(t_chin, 1.50f) - 0.102f * std::pow(t_hood, 1.65f);
         x += sp.front_w * dx_f;
     }
     if (sp.rear_w > 0.0f) {
@@ -518,8 +518,8 @@ float eval_nose_surface_x(float y, float az, float af, float ar) {
     const float yh = body_yh(1.98f);
     const float v_side = std::clamp((y - yb) / std::max(yh - yb, 0.12f), 0.0f, 1.0f);
     const float t_chin = smooth01(0.42f, 0.0f, v_side);
-    const float t_hood = smooth01(0.45f, 1.0f, v_side);
-    const float dx_f = -0.068f * std::pow(t_chin, 1.45f) - 0.135f * std::pow(t_hood, 1.40f);
+    const float t_hood = smooth01(0.46f, 1.0f, v_side);
+    const float dx_f = -0.062f * std::pow(t_chin, 1.50f) - 0.102f * std::pow(t_hood, 1.65f);
     const float end_round = 1.0f - 0.06f * std::pow(1.0f - std::sin(v_side * kPiF), 1.6f);
     const float w_ratio = std::clamp(az / std::max(hw_f * end_round, 0.01f), 0.0f, 0.999f);
     const float cos_phi = std::pow(w_ratio, 1.0f / 0.74f);
@@ -527,6 +527,273 @@ float eval_nose_surface_x(float y, float az, float af, float ar) {
     const float x0 = kFrontJoin + (kFrontTip - kFrontJoin) * sin_phi;
     const float front_w = smooth01(1.42f, 1.94f, x0);
     return x0 + front_w * dx_f;
+}
+
+V3 eval_nose_normal(float y, float z, float af, float ar) {
+    const float az = std::abs(z);
+    const float dz_e = 0.006f;
+    const float dy_e = 0.006f;
+    const float xa = eval_nose_surface_x(y, std::max(0.0f, az - dz_e), af, ar);
+    const float xb = eval_nose_surface_x(y, az + dz_e, af, ar);
+    const float dxdz = (xb - xa) / (2.0f * dz_e);
+    const float ya = eval_nose_surface_x(y - dy_e, az, af, ar);
+    const float yb = eval_nose_surface_x(y + dy_e, az, af, ar);
+    const float dxdy = (yb - ya) / (2.0f * dy_e);
+    const float sz = (z < 0.0f) ? -1.0f : 1.0f;
+    return normalize({1.0f, -dxdy, -dxdz * sz});
+}
+
+/// Evaluates exact upper front fender / hood surface Y at (x, |z|) matching eval_lower_shell_pt
+/// to sub-millimeter precision (both on the hood deck and onto the upper fender shoulder roll).
+float eval_hood_surface_y(float x, float az, float af, float ar) {
+    // Invert exact top-deck longitudinal pull x = x0 - 0.102 * front_w(x0) by bisection.
+    float lo = std::clamp(x, 0.5f, kFrontTip - 0.002f);
+    float hi = std::min(x + 0.12f, kFrontTip - 0.001f);
+    for (int it = 0; it < 12; ++it) {
+        const float mid = 0.5f * (lo + hi);
+        const float fx = mid - 0.102f * smooth01(1.42f, 1.94f, mid);
+        if (fx < x) lo = mid;
+        else hi = mid;
+    }
+    const float x0 = 0.5f * (lo + hi);
+    const float front_w = smooth01(1.42f, 1.94f, x0);
+    const float hw_full = fd3s_base_hw(x0, af, ar);
+    float w_end = 1.0f;
+    if (x0 > kFrontJoin) {
+        const float sin_phi = std::clamp((x0 - kFrontJoin) / (kFrontTip - kFrontJoin), 0.0f, 0.999f);
+        const float cos_phi = std::sqrt(std::max(1.0f - sin_phi * sin_phi, 0.0f));
+        w_end = std::pow(cos_phi, 0.74f);
+    }
+    const float hw = hw_full * w_end;
+    const float z_shoulder = std::max(std::min(hw * 0.828f, 0.880f), 0.12f);
+    const float yb = body_yb(x0);
+    const float yh = body_yh(x0);
+
+    if (az <= z_shoulder) {
+        const float u = std::clamp(1.0f - az / z_shoulder, 0.0f, 1.0f);
+        const float hood_mask = smooth01(0.32f, 0.76f, x0) * (1.0f - smooth01(1.68f, 1.98f, x0));
+        const float fender_crest = 0.018f * std::sin(std::min(u * 2.1f, 1.0f) * kPiF) * hood_mask;
+        const float valley = -0.008f * std::exp(-std::pow((u - 0.42f) / 0.24f, 2.0f)) * hood_mask;
+        const float center_dome = 0.010f * smooth01(0.50f, 1.0f, u) * hood_mask;
+        const float base_crown = 0.024f * std::sin(u * 0.5f * kPiF) * (1.0f - 0.25f * front_w);
+        return yh + base_crown + fender_crest + valley + center_dome;
+    }
+
+    // Outside z_shoulder: invert the exact upper bodyside shoulder roll curve (t in [0.45, 1.0])
+    // so closed pop-up outer corners track the curved fender shoulder with zero lift or gap!
+    static const std::array<float, 8> kt{0.00f, 0.10f, 0.24f, 0.42f, 0.60f, 0.78f, 0.91f, 1.00f};
+    const float waist_mask = smooth01(-1.05f, -0.55f, x0) * (1.0f - smooth01(0.50f, 0.95f, x0));
+    const float lower_tuck = mixf(0.935f, 0.855f, waist_mask);
+    const std::array<float, 8> kz{lower_tuck, mixf(lower_tuck, 0.975f, 0.48f), 0.985f, 1.000f,
+                                  0.992f,     0.955f,                          0.892f, 0.828f};
+    float t_lo = 0.45f, t_hi = 1.0f;
+    for (int it = 0; it < 12; ++it) {
+        const float tm = 0.5f * (t_lo + t_hi);
+        const float ym = yb + (yh - yb) * tm;
+        float zf = curve(kt, kz, tm);
+        if (front_w > 0.0f) {
+            const float end_round = 1.0f - 0.06f * std::pow(1.0f - std::sin(tm * kPiF), 1.6f);
+            zf *= mixf(1.0f, end_round, front_w);
+        }
+        const float dx = (x - af) / 0.46f;
+        const float dy = (ym - 0.56f) / 0.26f;
+        const float swell = std::exp(-(dx * dx * 1.9f + dy * dy * 1.4f));
+        zf = std::min(1.015f, zf + 0.022f * swell * (1.0f - front_w));
+        const float zm = std::min(hw * zf, 0.880f);
+        if (zm > az) t_lo = tm;
+        else t_hi = tm;
+    }
+    return yb + (yh - yb) * (0.5f * (t_lo + t_hi));
+}
+
+/// Signed distance for a 2D rounded rectangle centered at (cx, cy) with half-extents (hx, hy)
+/// and corner radius `r`. Negative inside opening, positive outside.
+float sdf_rbox(float x, float y, float cx, float cy, float hx, float hy, float r) {
+    const float qx = std::abs(x - cx) - (hx - r);
+    const float qy = std::abs(y - cy) - (hy - r);
+    return std::hypot(std::max(qx, 0.0f), std::max(qy, 0.0f)) + std::min(std::max(qx, qy), 0.0f) -
+           r;
+}
+
+/// Series 8 central smiling radiator/intercooler opening SDF (negative inside opening).
+float sdf_s8_center_mouth(float y, float z) {
+    // Subtle smiling trapezoid: slightly wider near the top brow than at the bottom chin.
+    const float t_y = std::clamp((y - 0.205f) / 0.125f, 0.0f, 1.0f);
+    const float hz = mixf(0.335f, 0.375f, t_y);
+    return sdf_rbox(z, y, 0.0f, 0.268f, hz, 0.062f, 0.036f);
+}
+
+/// Series 8 outboard oil-cooler / brake duct opening SDF (negative inside opening).
+float sdf_s8_oil_duct(float y, float az) {
+    return sdf_rbox(az, y, 0.592f, 0.260f, 0.122f, 0.047f, 0.026f);
+}
+
+/// Series 8 almond / cat-eye combination lamp pocket SDF (negative inside pocket).
+float sdf_s8_almond_lamp(float y, float az) {
+    // Swept almond contour: narrow inboard tip at az=0.43, arched upper brow peaking at az=0.60,
+    // gracefully lifted outboard tail at az=0.73 (matches Mazda Museum Spirit R macro).
+    const float u = (az - 0.580f) / 0.145f;
+    if (std::abs(u) >= 1.18f) return 0.10f;
+    const float u_cl = std::clamp(u, -0.995f, 0.995f);
+    const float env = std::pow(std::max(1.0f - u_cl * u_cl, 0.0f), 0.62f);
+    const float yc = 0.382f + 0.015f * u_cl;
+    const float half_h = 0.042f * env;
+    const float dy = std::abs(y - yc) - half_h;
+    const float dz = (std::abs(u) - 1.0f) * 0.145f;
+    return std::max(dy, dz);
+}
+
+/// Rounded-teardrop FD3S pop-up headlight lid cutout SDF in (x, |z|); negative inside cutout.
+float sdf_popup_lid(float x, float az, float inset = 0.0f) {
+    const float x0 = kHeadlightHingeX + inset;
+    const float x1 = 1.775f - inset;
+    const float z0 = 0.392f + inset;
+    const float z1 = 0.678f - inset;
+    // Gently tapered & heavily rounded front-outer teardrop corner hugging the upper fender curve.
+    const float tx = std::clamp((x - x0) / std::max(x1 - x0, 0.01f), 0.0f, 1.0f);
+    const float z_in = z0 + 0.024f * tx;
+    const float z_out = z1 - 0.044f * tx * tx;
+    const float cx = 0.5f * (x0 + x1);
+    const float cz = 0.5f * (z_in + z_out);
+    const float hx = 0.5f * (x1 - x0);
+    const float hz = 0.5f * (z_out - z_in);
+    // Larger corner radius on the front corners (0.088 m) than rear hinge corners (0.020 m).
+    const float r = mixf(0.020f, 0.088f, smooth01(0.32f, 0.85f, tx));
+    return sdf_rbox(x, az, cx, cz, hx, hz, std::min(r, std::min(hx, hz) - 0.002f));
+}
+
+/// Clips a list of triangles against the exterior (sdf >= 0) of an arbitrary 3D SDF.
+template <typename SdfFn>
+void clip_tris_outside_sdf(std::vector<std::array<ClipVert, 3>>& tris, SdfFn&& sdf_fn) {
+    std::vector<std::array<ClipVert, 3>> out;
+    out.reserve(tris.size());
+    for (const auto& tri : tris) {
+        const std::array<float, 3> d{sdf_fn(tri[0].p), sdf_fn(tri[1].p), sdf_fn(tri[2].p)};
+        if (d[0] >= 0.0f && d[1] >= 0.0f && d[2] >= 0.0f) {
+            out.push_back(tri);
+            continue;
+        }
+        if (d[0] <= 0.0f && d[1] <= 0.0f && d[2] <= 0.0f) continue;
+        std::array<ClipVert, 4> poly{};
+        int count = 0;
+        for (int k = 0; k < 3; ++k) {
+            const int kn = (k + 1) % 3;
+            const bool in_k = d[static_cast<std::size_t>(k)] >= 0.0f;
+            const bool in_n = d[static_cast<std::size_t>(kn)] >= 0.0f;
+            if (in_k) poly[static_cast<std::size_t>(count++)] = tri[static_cast<std::size_t>(k)];
+            if (in_k != in_n) {
+                const float dk = d[static_cast<std::size_t>(k)];
+                const float dn = d[static_cast<std::size_t>(kn)];
+                const float t = std::clamp(dk / (dk - dn), 0.0f, 1.0f);
+                ClipVert cv{};
+                cv.p = lerp(tri[static_cast<std::size_t>(k)].p,
+                            tri[static_cast<std::size_t>(kn)].p, t);
+                cv.n = normalize(lerp(tri[static_cast<std::size_t>(k)].n,
+                                      tri[static_cast<std::size_t>(kn)].n, t));
+                poly[static_cast<std::size_t>(count++)] = cv;
+            }
+        }
+        for (int k = 1; k + 1 < count; ++k) {
+            out.push_back({poly[0], poly[static_cast<std::size_t>(k)],
+                           poly[static_cast<std::size_t>(k + 1)]});
+        }
+    }
+    tris.swap(out);
+}
+
+/// Emits a 3D concave circular parabolic reflector bowl + central chrome bulb dome along `axis`.
+void add_reflector_bowl(MeshBuilder& mb, V3 rim_center, V3 out_axis, float radius, float depth,
+                        int segs, Color col, float m, bool add_bulb) {
+    const V3 ref = std::abs(out_axis.y) < 0.9f ? V3{0, 1, 0} : V3{1, 0, 0};
+    const V3 u = normalize(cross(out_axis, ref));
+    const V3 v = cross(out_axis, u);
+    constexpr int kRings = 5;
+    for (int ir = 0; ir < kRings; ++ir) {
+        const float t0 = static_cast<float>(ir) / static_cast<float>(kRings);
+        const float t1 = static_cast<float>(ir + 1) / static_cast<float>(kRings);
+        const float r0 = radius * (1.0f - t0);
+        const float r1 = radius * (1.0f - t1);
+        const float d0 = depth * (1.0f - (1.0f - t0) * (1.0f - t0));
+        const float d1 = depth * (1.0f - (1.0f - t1) * (1.0f - t1));
+        for (int i = 0; i < segs; ++i) {
+            const float a0 = 2.0f * kPiF * static_cast<float>(i) / static_cast<float>(segs);
+            const float a1 = 2.0f * kPiF * static_cast<float>(i + 1) / static_cast<float>(segs);
+            const V3 dir0 = u * std::cos(a0) + v * std::sin(a0);
+            const V3 dir1 = u * std::cos(a1) + v * std::sin(a1);
+            const V3 p00 = rim_center - out_axis * d0 + dir0 * r0;
+            const V3 p10 = rim_center - out_axis * d0 + dir1 * r0;
+            const V3 p11 = rim_center - out_axis * d1 + dir1 * r1;
+            const V3 p01 = rim_center - out_axis * d1 + dir0 * r1;
+            const float slope0 = 2.0f * depth * (1.0f - t0) / std::max(radius, 1e-4f);
+            const float slope1 = 2.0f * depth * (1.0f - t1) / std::max(radius, 1e-4f);
+            const V3 n00 = normalize(out_axis - dir0 * slope0);
+            const V3 n10 = normalize(out_axis - dir1 * slope0);
+            const V3 n11 = normalize(out_axis - dir1 * slope1);
+            const V3 n01 = normalize(out_axis - dir0 * slope1);
+            if (length(cross(p10 - p00, p11 - p00)) > 1e-10f) {
+                mb.vertex(p00, n00, col, m);
+                mb.vertex(p10, n10, col, m);
+                mb.vertex(p11, n11, col, m);
+            }
+            if (r1 > 1e-5f && length(cross(p11 - p00, p01 - p00)) > 1e-10f) {
+                mb.vertex(p00, n00, col, m);
+                mb.vertex(p11, n11, col, m);
+                mb.vertex(p01, n01, col, m);
+            }
+        }
+    }
+    if (add_bulb) {
+        add_ellipsoid(mb, rim_center - out_axis * (depth * 0.62f),
+                      {radius * 0.28f, radius * 0.28f, radius * 0.28f}, 6, 10,
+                      {0.92f, 0.94f, 0.98f}, mat::Chrome);
+    }
+}
+
+/// Emits a smooth 3D recessed painted-to-dark intake tunnel following an arbitrary closed loop
+/// on the curved front bumper surface.
+void add_bumper_recess_tunnel(MeshBuilder& mb, const std::vector<std::pair<float, float>>& loop_zy,
+                              float depth, float af, float ar, Color paint, Color dark,
+                              bool dark_inner_wall) {
+    const std::size_t n = loop_zy.size();
+    // 3 smooth painted fillet rings rolling 24 mm inward, then deep dark duct tunnel to `depth`.
+    const std::array<float, 5> depths{0.0f, 0.008f, 0.018f, 0.028f, depth};
+    const std::array<float, 5> scales{1.0f, 0.985f, 0.960f, 0.940f, 0.880f};
+    float cz = 0.0f, cy = 0.0f;
+    for (const auto& [z, y] : loop_zy) {
+        cz += z;
+        cy += y;
+    }
+    cz /= static_cast<float>(n);
+    cy /= static_cast<float>(n);
+
+    auto ring_pt = [&](std::size_t i, std::size_t r) -> V3 {
+        const float z = mixf(cz, loop_zy[i].first, scales[r]);
+        const float y = mixf(cy, loop_zy[i].second, scales[r]);
+        const float x = eval_nose_surface_x(y, std::abs(z), af, ar) - depths[r];
+        return {x, y, z};
+    };
+    for (std::size_t r = 0; r + 1 < depths.size(); ++r) {
+        const bool is_dark = dark_inner_wall && r >= 2;
+        const Color col = is_dark ? dark : paint;
+        const float mat_id = is_dark ? mat::Trim : mat::Paint;
+        for (std::size_t i = 0; i < n; ++i) {
+            const std::size_t in = (i + 1) % n;
+            const V3 a = ring_pt(i, r), b = ring_pt(in, r);
+            const V3 c = ring_pt(in, r + 1), d = ring_pt(i, r + 1);
+            if (length(cross(b - a, c - a)) > 1e-10f) mb.tri_auto(a, b, c, col, mat_id);
+            if (length(cross(c - a, d - a)) > 1e-10f) mb.tri_auto(a, c, d, col, mat_id);
+        }
+    }
+    // Back closing wall deep inside the recess so light never passes through the nose.
+    const V3 back_c{eval_nose_surface_x(cy, std::abs(cz), af, ar) - depth, cy, cz};
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::size_t in = (i + 1) % n;
+        const V3 a = ring_pt(i, depths.size() - 1);
+        const V3 b = ring_pt(in, depths.size() - 1);
+        if (length(cross(a - back_c, b - back_c)) > 1e-10f) {
+            mb.tri(back_c, a, b, {1, 0, 0}, dark, mat::Trim);
+        }
+    }
 }
 
 /// Evaluates rear tail surface X at height y and lateral distance |z| on the curved rear fascia.
@@ -657,11 +924,8 @@ std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
                     if (length(cross(c - a, d - a)) > 1e-9f) mb.tri_auto(a, c, d, interior, mat::Trim);
                     continue;
                 }
-                // Dark shadow pocket strictly beneath the pop-up headlight lids.
-                const bool in_pod_pocket =
-                    (xm > 1.47f && xm < 1.75f && j >= kSideProf + 1 && j <= kSideProf + 4);
-                const Color col = in_pod_pocket ? trim : paint;
-                const float m = in_pod_pocket ? mat::Trim : mat::Paint;
+                const Color col = paint;
+                const float m = mat::Paint;
                 const ClipVert va{a, N(i, j)}, vb{b, N(i + 1, j)};
                 const ClipVert vc{c, N(i + 1, j + 1)}, vd{d, N(i, j + 1)};
 
@@ -670,12 +934,40 @@ std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
                     j < kSideProf && std::abs(xm - af) < kArchRadiusFront + 0.08f;
                 const bool near_r =
                     j < kSideProf && std::abs(xm - ar) < kArchRadiusRear + 0.08f;
+                const bool on_front_bumper = j < kSideProf && xm > 1.66f;
+                const bool on_popup_zone = j >= kSideProf - 4 && xm > 1.38f && xm < 1.92f;
                 if (near_f) {
                     emit_clipped_outside_arch(mb, va, vb, vc, af, kArchY, kArchRadiusFront, col, m);
                     emit_clipped_outside_arch(mb, va, vc, vd, af, kArchY, kArchRadiusFront, col, m);
                 } else if (near_r) {
                     emit_clipped_outside_arch(mb, va, vb, vc, ar, kArchY, kArchRadiusRear, col, m);
                     emit_clipped_outside_arch(mb, va, vc, vd, ar, kArchY, kArchRadiusRear, col, m);
+                } else if (on_front_bumper || on_popup_zone) {
+                    std::vector<std::array<ClipVert, 3>> tris;
+                    tris.push_back({va, vb, vc});
+                    tris.push_back({va, vc, vd});
+                    if (on_front_bumper) {
+                        clip_tris_outside_sdf(
+                            tris, [](const V3& pt) { return sdf_s8_center_mouth(pt.y, pt.z); });
+                        clip_tris_outside_sdf(tris, [](const V3& pt) {
+                            return sdf_s8_oil_duct(pt.y, std::abs(pt.z));
+                        });
+                        clip_tris_outside_sdf(tris, [](const V3& pt) {
+                            return sdf_s8_almond_lamp(pt.y, std::abs(pt.z));
+                        });
+                    }
+                    if (on_popup_zone) {
+                        clip_tris_outside_sdf(tris, [](const V3& pt) {
+                            return sdf_popup_lid(pt.x, std::abs(pt.z), 0.0f);
+                        });
+                    }
+                    for (const auto& t : tris) {
+                        if (length(cross(t[1].p - t[0].p, t[2].p - t[0].p)) > 1e-10f) {
+                            mb.vertex(t[0].p, t[0].n, col, m);
+                            mb.vertex(t[1].p, t[1].n, col, m);
+                            mb.vertex(t[2].p, t[2].n, col, m);
+                        }
+                    }
                 } else {
                     if (length(cross(b - a, c - a)) > 1e-10f) {
                         mb.vertex(va.p, va.n, col, m);
@@ -812,73 +1104,237 @@ std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
         mb.box({-0.14f, 1.08f, 0.0f}, {0.02f, 0.028f, 0.095f}, trim, mat::Trim);
     }
 
-    // ---- 7. Curved Series 8 front bumper chin lip, central mouth, side ducts & combo lamps --
+    // ---- 7. Series 8 ('99-spec / Spirit R) front fascia: 3D recessed three-intake bumper,
+    //         almond dual-round combination lamps, flared urethane chin lip, Flying-M crest,
+    //         and dark recessed pop-up headlamp bays -----------------------------------------
     {
-        // Smoothly curved 20-segment OEM Series 8 front chin lip hugging the elliptical nose.
-        constexpr int kLipSegs = 20;
-        const float y0 = 0.142f, y1 = 0.178f;
+        // Sculpted 36-segment OEM Series 8 front chin lip wrapping around nose with corner winglets.
+        constexpr int kLipSegs = 36;
+        const std::array<std::array<float, 2>, 5> lip_prof{{
+            {0.000f, 0.140f},
+            {0.036f, 0.144f},
+            {0.044f, 0.158f},
+            {0.034f, 0.178f},
+            {-0.025f, 0.184f},
+        }};  // {protrusion_along_normal, y}
+        auto lip_pt = [&](int k, std::size_t r) -> V3 {
+            const float t = -1.0f + 2.0f * static_cast<float>(k) / static_cast<float>(kLipSegs);
+            const float z_base = t * 0.835f;
+            const float az = std::abs(z_base);
+            const float flare = 1.0f + 0.045f * smooth01(0.55f, 1.0f, std::abs(t));
+            const float y = lip_prof[r][1] + 0.012f * smooth01(0.75f, 1.0f, std::abs(t)) *
+                                                 (r >= 2 ? 1.0f : 0.0f);
+            const V3 n = eval_nose_normal(y, z_base, af, ar);
+            const float x0 = eval_nose_surface_x(y, az, af, ar);
+            const float p_out = lip_prof[r][0] * flare;
+            const float x = std::min(x0 + n.x * p_out, kFrontTip - 0.002f);
+            const float z = std::clamp(z_base + n.z * p_out, -0.875f, 0.875f);
+            return {x, y, z};
+        };
+        const Color urethane{0.042f, 0.045f, 0.052f};
         for (int k = 0; k < kLipSegs; ++k) {
-            const float t0 = -1.0f + 2.0f * static_cast<float>(k) / static_cast<float>(kLipSegs);
-            const float t1 =
-                -1.0f + 2.0f * static_cast<float>(k + 1) / static_cast<float>(kLipSegs);
-            const float z0 = t0 * 0.81f, z1 = t1 * 0.81f;
-            const float x0_in = eval_nose_surface_x(y1, std::abs(z0), af, ar) - 0.035f;
-            const float x1_in = eval_nose_surface_x(y1, std::abs(z1), af, ar) - 0.035f;
-            const float x0_out = std::min(eval_nose_surface_x(y0, std::abs(z0), af, ar) + 0.032f,
-                                          kFrontTip - 0.005f);
-            const float x1_out = std::min(eval_nose_surface_x(y0, std::abs(z1), af, ar) + 0.032f,
-                                          kFrontTip - 0.005f);
-            const float zo0 = z0 * 1.035f, zo1 = z1 * 1.035f;
-            mb.quad({x0_out, y0, zo0}, {x1_out, y0, zo1}, {x1_out, y1, zo1}, {x0_out, y1, zo0},
-                    trim, mat::Trim);
-            mb.quad({x0_out, y1, zo0}, {x1_out, y1, zo1}, {x1_in, y1, z1}, {x0_in, y1, z0}, trim,
-                    mat::Trim);
+            for (std::size_t r = 0; r + 1 < lip_prof.size(); ++r) {
+                const V3 a = lip_pt(k, r), b = lip_pt(k + 1, r);
+                const V3 c = lip_pt(k + 1, r + 1), d = lip_pt(k, r + 1);
+                if (length(cross(b - a, c - a)) > 1e-10f) mb.tri_auto(a, b, c, urethane, mat::Trim);
+                if (length(cross(c - a, d - a)) > 1e-10f) mb.tri_auto(a, c, d, urethane, mat::Trim);
+            }
         }
 
-        // Helper for curved strips conforming tightly to the superelliptical front nose.
-        auto curved_nose_strip = [&](float z_a, float z_b, float y_lo, float y_hi, float proud,
-                                     int steps, Color col, float m) {
-            auto sample = [&](float z, float y) -> V3 {
-                const float az = std::abs(z);
-                const float x0s = eval_nose_surface_x(y, az, af, ar);
-                const float dz_e = 0.005f;
-                const float xa = eval_nose_surface_x(y, std::max(0.0f, az - dz_e), af, ar);
-                const float xb = eval_nose_surface_x(y, az + dz_e, af, ar);
-                const float dxdz = (xb - xa) / (2.0f * dz_e);
-                const float sign_z = (z < 0.0f) ? -1.0f : 1.0f;
-                const V3 n = normalize({1.0f, 0.0f, -dxdz * sign_z});
-                return {x0s + n.x * proud, y, z + n.z * proud};
-            };
-            for (int k = 0; k < steps; ++k) {
-                const float za = mixf(z_a, z_b, static_cast<float>(k) / static_cast<float>(steps));
-                const float zb =
-                    mixf(z_a, z_b, static_cast<float>(k + 1) / static_cast<float>(steps));
-                mb.quad(sample(za, y_lo), sample(zb, y_lo), sample(zb, y_hi), sample(za, y_hi), col,
-                        m);
+        // Helper generating a smooth rounded-rectangle (z, y) boundary loop.
+        auto make_rbox_loop = [](float cz, float cy, float hz, float hy, float rad, float top_flare,
+                                 int segs) {
+            std::vector<std::pair<float, float>> pts;
+            pts.reserve(static_cast<std::size_t>(segs));
+            for (int k = 0; k < segs; ++k) {
+                const float a = 2.0f * kPiF * static_cast<float>(k) / static_cast<float>(segs);
+                const float ca = std::cos(a), sa = std::sin(a);
+                // Rounded-box boundary ray projection (exact superellipse approximation).
+                const float z_core = (hz - rad) * std::clamp(ca * 2.2f, -1.0f, 1.0f);
+                const float y_core = (hy - rad) * std::clamp(sa * 2.2f, -1.0f, 1.0f);
+                const float dz = ca * rad;
+                const float dy = sa * rad;
+                const float y_val = cy + y_core + dy;
+                const float t_y = std::clamp((y_val - (cy - hy)) / (2.0f * hy), 0.0f, 1.0f);
+                const float z_val = cz + (z_core + dz) * mixf(1.0f - top_flare, 1.0f + top_flare, t_y);
+                pts.emplace_back(z_val, y_val);
             }
+            return pts;
         };
 
-        // Curved central radiator / intercooler mouth + aluminum core fins.
-        curved_nose_strip(-0.36f, 0.36f, 0.210f, 0.335f, 0.005f, 12, trim, mat::Trim);
-        for (int row = 0; row < 4; ++row) {
-            const float y = 0.232f + 0.025f * static_cast<float>(row);
-            curved_nose_strip(-0.33f, 0.33f, y - 0.005f, y + 0.005f, 0.009f, 10,
-                              {0.44f, 0.47f, 0.52f}, mat::Metal);
+        // 1) Central recessed Series 8 radiator / intercooler mouth + brushed aluminum FMIC core.
+        const auto mouth_loop = make_rbox_loop(0.0f, 0.268f, 0.356f, 0.062f, 0.036f, 0.055f, 36);
+        add_bumper_recess_tunnel(mb, mouth_loop, 0.145f, af, ar, paint, trim, true);
+        // Brushed aluminum front-mount intercooler core & dark mesh grille recessed 110 mm inside.
+        const float x_ic = eval_nose_surface_x(0.268f, 0.0f, af, ar) - 0.112f;
+        mb.box({x_ic - 0.018f, 0.268f, 0.0f}, {0.016f, 0.056f, 0.315f}, {0.10f, 0.11f, 0.13f},
+               mat::Metal);
+        for (int row = 0; row < 6; ++row) {
+            const float y = 0.224f + 0.0175f * static_cast<float>(row);
+            mb.box({x_ic + 0.002f, y, 0.0f}, {0.008f, 0.0030f, 0.315f}, {0.26f, 0.28f, 0.32f},
+                   mat::Metal);
         }
-        // Flanking oil-cooler ducts & curved combination lamp pods.
+        // Subtle twin Series 8 lower air-guide divider fins inside central mouth (spirit_r_1.jpg).
+        for (const float dz : {-0.145f, 0.145f}) {
+            mb.box({x_ic + 0.032f, 0.262f, dz}, {0.046f, 0.048f, 0.010f}, trim, mat::Trim);
+        }
+
+        // 2) Twin recessed outboard oil-cooler ducts + Almond / Cat-Eye dual-round combo lamps!
         for (const float zs : {1.0f, -1.0f}) {
-            curved_nose_strip(zs * 0.44f, zs * 0.67f, 0.222f, 0.312f, 0.005f, 6, trim, mat::Trim);
-            curved_nose_strip(zs * 0.42f, zs * 0.69f, 0.348f, 0.415f, 0.005f, 6, dark_acrylic,
-                              mat::GlossTrim);
-            curved_nose_strip(zs * 0.435f, zs * 0.555f, 0.358f, 0.405f, 0.009f, 4,
-                              {0.96f, 0.97f, 0.92f}, mat::HeadLamp);
-            curved_nose_strip(zs * 0.565f, zs * 0.675f, 0.358f, 0.405f, 0.009f, 4,
-                              {0.92f, 0.46f, 0.03f}, mat::GlossTrim);
+            auto duct_loop = make_rbox_loop(zs * 0.592f, 0.260f, 0.122f, 0.047f, 0.026f, 0.0f, 28);
+            if (zs < 0.0f) std::reverse(duct_loop.begin(), duct_loop.end());
+            add_bumper_recess_tunnel(mb, duct_loop, 0.125f, af, ar, paint, trim, true);
+            // Curved matte-black recessed oil-cooler shroud + 4 curved louver slats strictly inside
+            // the nose curvature (zero axis-aligned protrusion at the swept outer bumper corner).
+            {
+                constexpr int kOcSegs = 6;
+                const Color oc_dark{0.012f, 0.013f, 0.016f};
+                const Color oc_slat{0.022f, 0.024f, 0.028f};
+                for (int k = 0; k < kOcSegs; ++k) {
+                    const float z0 = mixf(0.495f, 0.682f, static_cast<float>(k) / kOcSegs);
+                    const float z1 = mixf(0.495f, 0.682f, static_cast<float>(k + 1) / kOcSegs);
+                    const float xb0 = eval_nose_surface_x(0.260f, z0, af, ar) - 0.092f;
+                    const float xb1 = eval_nose_surface_x(0.260f, z1, af, ar) - 0.092f;
+                    mb.quad({xb0, 0.218f, zs * z0}, {xb1, 0.218f, zs * z1},
+                            {xb1, 0.304f, zs * z1}, {xb0, 0.304f, zs * z0}, oc_dark, mat::Trim);
+                    for (int row = 0; row < 4; ++row) {
+                        const float y = 0.232f + 0.0185f * static_cast<float>(row);
+                        const float xf0 = eval_nose_surface_x(y, z0, af, ar) - 0.060f;
+                        const float xf1 = eval_nose_surface_x(y, z1, af, ar) - 0.060f;
+                        const float xr0 = xf0 - 0.026f;
+                        const float xr1 = xf1 - 0.026f;
+                        mb.quad({xf0, y - 0.003f, zs * z0}, {xf1, y - 0.003f, zs * z1},
+                                {xf1, y + 0.003f, zs * z1}, {xf0, y + 0.003f, zs * z0}, oc_slat,
+                                mat::Trim);
+                        mb.quad({xr0, y + 0.003f, zs * z0}, {xr1, y + 0.003f, zs * z1},
+                                {xf1, y + 0.003f, zs * z1}, {xf0, y + 0.003f, zs * z0}, oc_dark,
+                                mat::Trim);
+                    }
+                }
+            }
+
+            // Almond / cat-eye combination lamp perimeter loop (matches sdf_s8_almond_lamp!).
+            std::vector<std::pair<float, float>> almond_loop;
+            constexpr int kAlmN = 40;
+            almond_loop.reserve(kAlmN);
+            for (int k = 0; k < kAlmN; ++k) {
+                const float a = 2.0f * kPiF * static_cast<float>(k) / static_cast<float>(kAlmN);
+                const float u = std::cos(a);
+                const float az = 0.580f + 0.145f * u;
+                const float env = std::pow(std::max(1.0f - u * u, 0.0f), 0.62f);
+                const float yc = 0.382f + 0.015f * u;
+                const float y = yc + 0.042f * env * (std::sin(a) >= 0.0f ? 1.0f : -1.0f);
+                almond_loop.emplace_back(zs * az, y);
+            }
+            if (zs < 0.0f) std::reverse(almond_loop.begin(), almond_loop.end());
+            const Color lamp_mask{0.045f, 0.048f, 0.056f};
+            add_bumper_recess_tunnel(mb, almond_loop, 0.052f, af, ar, paint, lamp_mask, true);
+
+            // Thin chrome inner accent bezel outlining the almond combination housing.
+            for (std::size_t k = 0; k < almond_loop.size(); ++k) {
+                const std::size_t kn = (k + 1) % almond_loop.size();
+                const float z0 = almond_loop[k].first, y0 = almond_loop[k].second;
+                const float z1 = almond_loop[kn].first, y1 = almond_loop[kn].second;
+                const float x0 = eval_nose_surface_x(y0, std::abs(z0), af, ar) - 0.009f;
+                const float x1 = eval_nose_surface_x(y1, std::abs(z1), af, ar) - 0.009f;
+                mb.quad({x0, y0, z0}, {x1, y1, z1}, {x1 - 0.008f, y1, z1}, {x0 - 0.008f, y0, z0},
+                        chrome, mat::Chrome);
+            }
+
+            // TWO deep 3D circular parabolic reflector bowls inside the almond housing (spirit_r_7.jpg):
+            // - Inboard circle (az = 0.525, y = 0.390): mirror-chrome clear driving/position lamp
+            // - Outboard circle (az = 0.628, y = 0.399): jewel-like faceted deep amber turn signal
+            const V3 n_in = eval_nose_normal(0.390f, zs * 0.525f, af, ar);
+            const V3 c_in{eval_nose_surface_x(0.390f, 0.525f, af, ar) - 0.020f, 0.390f,
+                          zs * 0.525f};
+            add_reflector_bowl(mb, c_in, n_in, 0.0305f, 0.030f, 20, chrome, mat::Chrome, true);
+            mb.annulus(c_in + n_in * 0.002f, n_in, {0, 1, 0}, 0.0295f, 0.0325f, 20, chrome,
+                       mat::Chrome);
+
+            const V3 n_out = eval_nose_normal(0.399f, zs * 0.628f, af, ar);
+            const V3 c_out{eval_nose_surface_x(0.399f, 0.628f, af, ar) - 0.020f, 0.399f,
+                           zs * 0.628f};
+            add_reflector_bowl(mb, c_out, n_out, 0.0315f, 0.030f, 20, {0.98f, 0.38f, 0.014f},
+                               mat::ReflectorAmber, false);
+            mb.annulus(c_out + n_out * 0.002f, n_out, {0, 1, 0}, 0.0305f, 0.0335f, 20, chrome,
+                       mat::Chrome);
+
+            // Sloped recessed matte-black headlamp bay following exact fender contour; deeper
+            // forward of the front wheel arch (x > 1.58) to house the full sculpted bezel pod.
+            {
+                constexpr int kBaySegs = 36;
+                const float cx_b = 0.5f * (kHeadlightHingeX + 1.775f);
+                const float cz_b = 0.5f * (0.392f + 0.678f);
+                std::vector<std::pair<float, float>> bay_rim;
+                bay_rim.reserve(kBaySegs);
+                for (int k = 0; k < kBaySegs; ++k) {
+                    const float a = 2.0f * kPiF * static_cast<float>(k) / static_cast<float>(kBaySegs);
+                    const float ca = std::cos(a), sa = std::sin(a);
+                    float lo = 0.0f, hi = 0.24f;
+                    for (int it = 0; it < 16; ++it) {
+                        const float mid = 0.5f * (lo + hi);
+                        if (sdf_popup_lid(cx_b + ca * mid, cz_b + sa * mid, 0.0f) < 0.0f) lo = mid;
+                        else hi = mid;
+                    }
+                    const float r = 0.5f * (lo + hi);
+                    bay_rim.emplace_back(cx_b + ca * r, cz_b + sa * r);
+                }
+                const Color bay_black{0.008f, 0.009f, 0.011f};
+                const V3 floor_c{cx_b, 0.555f, zs * cz_b};
+                for (int k = 0; k < kBaySegs; ++k) {
+                    const int kn = (k + 1) % kBaySegs;
+                    const auto [x0, z0] = bay_rim[static_cast<std::size_t>(k)];
+                    const auto [x1, z1] = bay_rim[static_cast<std::size_t>(kn)];
+                    const float y0 = eval_hood_surface_y(x0, z0, af, ar) - 0.002f;
+                    const float y1 = eval_hood_surface_y(x1, z1, af, ar) - 0.002f;
+                    const float b0y = (x0 < 1.58f) ? std::max(y0 - 0.072f, 0.655f) : (y0 - 0.125f);
+                    const float b1y = (x1 < 1.58f) ? std::max(y1 - 0.072f, 0.655f) : (y1 - 0.125f);
+                    const V3 t0{x0, y0, zs * z0}, t1{x1, y1, zs * z1};
+                    const V3 b0{x0, b0y, zs * z0}, b1{x1, b1y, zs * z1};
+                    mb.quad(t0, t1, b1, b0, bay_black, mat::Trim);
+                    if (length(cross(b0 - floor_c, b1 - floor_c)) > 1e-10f) {
+                        mb.tri(floor_c, b0, b1, {0, 1, 0}, bay_black, mat::Trim);
+                    }
+                }
+            }
         }
-        // Chrome Mazda emblem on the rounded nose crest.
-        const float x_em = eval_nose_surface_x(0.495f, 0.0f, af, ar) - 0.028f;
-        mb.annulus({x_em, 0.502f, 0.0f}, normalize({0.58f, 0.81f, 0.0f}), {0, 0, 1}, 0.022f,
-                   0.030f, 18, chrome, mat::Chrome);
+
+        // 3) Sculpted open 3D bright-chrome Mazda Flying-M nose emblem (no dark backing disc:
+        //    body paint shows cleanly through the emblem just like spirit_r_1.jpg!).
+        {
+            const float y_em = 0.506f;
+            const float x_em = eval_nose_surface_x(y_em, 0.0f, af, ar) - 0.011f;
+            const V3 n_em = normalize({0.58f, 0.81f, 0.0f});
+            const V3 u_z{0.0f, 0.0f, 1.0f};
+            const V3 v_up = cross(u_z, n_em);
+            const V3 c_em{x_em, y_em, 0.0f};
+            constexpr int kEmSegs = 28;
+            for (int k = 0; k < kEmSegs; ++k) {
+                const float a0 = 2.0f * kPiF * static_cast<float>(k) / kEmSegs;
+                const float a1 = 2.0f * kPiF * static_cast<float>(k + 1) / kEmSegs;
+                auto oval = [&](float a, float sc, float h) {
+                    return c_em + n_em * h + u_z * (0.036f * sc * std::cos(a)) +
+                           v_up * (0.027f * sc * std::sin(a));
+                };
+                // Beveled 3-facet 3D chrome oval ring (catches front, side & overhead reflections).
+                const V3 b0o = oval(a0, 1.04f, 0.001f), b1o = oval(a1, 1.04f, 0.001f);
+                const V3 t0o = oval(a0, 0.94f, 0.0065f), t1o = oval(a1, 0.94f, 0.0065f);
+                const V3 t0i = oval(a0, 0.81f, 0.0065f), t1i = oval(a1, 0.81f, 0.0065f);
+                const V3 b0i = oval(a0, 0.74f, 0.001f), b1i = oval(a1, 0.74f, 0.001f);
+                mb.quad(b0o, b1o, t1o, t0o, chrome, mat::Chrome);
+                mb.quad(t0o, t1o, t1i, t0i, chrome, mat::Chrome);
+                mb.quad(t0i, t1i, b1i, b0i, chrome, mat::Chrome);
+            }
+            for (const float sv : {-1.0f, 1.0f}) {
+                const V3 p0 = c_em + n_em * 0.0070f + u_z * (sv * 0.028f) + v_up * 0.009f;
+                const V3 p1 = c_em + n_em * 0.0070f + u_z * (sv * 0.002f) - v_up * 0.017f;
+                const V3 p2 = c_em + n_em * 0.0070f + u_z * (sv * 0.000f) - v_up * 0.008f;
+                const V3 p3 = c_em + n_em * 0.0070f + u_z * (sv * 0.024f) + v_up * 0.014f;
+                mb.quad(p0, p1, p2, p3, chrome, mat::Chrome);
+                mb.quad(p0 - n_em * 0.005f, p1 - n_em * 0.005f, p1, p0, chrome, mat::Chrome);
+                mb.quad(p3, p2, p2 - n_em * 0.005f, p3 - n_em * 0.005f, chrome, mat::Chrome);
+            }
+        }
     }
 
     // ---- 8. Sculpted aerodynamic teardrop door mirrors (anchored cleanly on beltline) -------
@@ -1144,54 +1600,249 @@ std::vector<Vertex> build_car_glass(const drift::VehicleParams& /*p*/) {
             }
         }
     }
+
+    // Flush compound-curved crystal-clear acrylic cover lenses over the Series 8 almond combo lamps.
+    {
+        const float af = 1.2125f, ar = -1.2125f;
+        for (const float zs : {1.0f, -1.0f}) {
+            constexpr int kU = 14;
+            constexpr int kV = 6;
+            auto lens_pt = [&](int iu, int iv) -> V3 {
+                const float u = -0.96f + 1.92f * static_cast<float>(iu) / static_cast<float>(kU);
+                const float v = -0.94f + 1.88f * static_cast<float>(iv) / static_cast<float>(kV);
+                const float az = 0.580f + 0.145f * u;
+                const float env = std::pow(std::max(1.0f - u * u, 0.0f), 0.62f);
+                const float yc = 0.382f + 0.015f * u;
+                const float y = yc + 0.042f * env * v;
+                const V3 n = eval_nose_normal(y, zs * az, af, ar);
+                const float x = eval_nose_surface_x(y, az, af, ar);
+                return V3{x, y, zs * az} + n * 0.0025f;
+            };
+            for (int iu = 0; iu < kU; ++iu) {
+                for (int iv = 0; iv < kV; ++iv) {
+                    const V3 a = lens_pt(iu, iv), b = lens_pt(iu + 1, iv);
+                    const V3 c = lens_pt(iu + 1, iv + 1), d = lens_pt(iu, iv + 1);
+                    const V3 na = eval_nose_normal(a.y, a.z, af, ar);
+                    const V3 nb = eval_nose_normal(b.y, b.z, af, ar);
+                    const V3 nc = eval_nose_normal(c.y, c.z, af, ar);
+                    const V3 nd = eval_nose_normal(d.y, d.z, af, ar);
+                    if (length(cross(b - a, c - a)) > 1e-10f) {
+                        mb.vertex(a, na, glass, mat::LampGlass);
+                        mb.vertex(b, nb, glass, mat::LampGlass);
+                        mb.vertex(c, nc, glass, mat::LampGlass);
+                    }
+                    if (length(cross(c - a, d - a)) > 1e-10f) {
+                        mb.vertex(a, na, glass, mat::LampGlass);
+                        mb.vertex(c, nc, glass, mat::LampGlass);
+                        mb.vertex(d, nd, glass, mat::LampGlass);
+                    }
+                }
+            }
+        }
+    }
     return mb.verts;
 }
 
-std::vector<Vertex> build_headlight_pod(bool /*right_side*/) {
+std::vector<Vertex> build_headlight_pod(bool right_side) {
     MeshBuilder mb;
+    const float sz = right_side ? 1.0f : -1.0f;
+    const float af = 1.2125f, ar = -1.2125f;
+    const V3 hinge{kHeadlightHingeX, kHeadlightHingeY, sz * kHeadlightHingeZ};
+
     const Color paint{1.0f, 1.0f, 1.0f};
-    const Color trim{0.025f, 0.026f, 0.030f};
-    const Color bezel{0.55f, 0.57f, 0.60f};
-    const Color lens{1.0f, 0.96f, 0.86f};
+    const Color shroud{0.012f, 0.013f, 0.016f};
+    const Color chrome{0.92f, 0.94f, 0.97f};
+    const Color lens{1.0f, 0.96f, 0.88f};
 
-    const float hw_r = 0.136f;
-    const float hw_f = 0.128f;
-    const V3 r0{0.0f, 0.006f, -hw_r}, r1{0.0f, 0.006f, hw_r};
-    const V3 m0{0.155f, -0.026f, -mixf(hw_r, hw_f, 0.5f)},
-        m1{0.155f, -0.026f, mixf(hw_r, hw_f, 0.5f)};
-    const V3 f0{0.315f, -0.086f, -hw_f}, f1{0.315f, -0.086f, hw_f};
-    const V3 rb0{0.0f, -0.010f, -hw_r}, rb1{0.0f, -0.010f, hw_r};
-    const V3 fb0{0.305f, -0.100f, -hw_f}, fb1{0.305f, -0.100f, hw_f};
-    const V3 b0{0.220f, -0.215f, -hw_f + 0.008f}, b1{0.220f, -0.215f, hw_f - 0.008f};
+    // ---- 1. Flush compound-curved rounded-teardrop painted lid (exact 0.4 mm fender match!) -
+    constexpr int kNx = 16;
+    constexpr int kNz = 14;
+    const float kGap = 0.0028f;
+    const float x_lo = kHeadlightHingeX + kGap;
+    const float x_hi = 1.775f - kGap;
+    const float z_lo = 0.392f + kGap;
+    const float z_hi = 0.678f - kGap;
 
-    mb.quad(r0, m0, m1, r1, paint, mat::Paint);
-    mb.quad(m0, f0, f1, m1, paint, mat::Paint);
-    mb.quad(r0, rb0, fb0, m0, paint, mat::Paint);
-    mb.tri_auto(m0, fb0, f0, paint, mat::Paint);
-    mb.quad(m1, f1, fb1, rb1, paint, mat::Paint);
-    mb.tri_auto(r1, m1, rb1, paint, mat::Paint);
-    mb.quad(f0, fb0, fb1, f1, paint, mat::Paint);
-    mb.quad(r1, rb1, rb0, r0, paint, mat::Paint);
-
-    mb.tri_auto(rb0, b0, fb0, trim, mat::Trim);
-    mb.tri_auto(rb1, fb1, b1, trim, mat::Trim);
-    mb.quad(rb0, rb1, b1, b0, trim, mat::Trim);
-
-    mb.quad(fb0, b0, b1, fb1, trim, mat::Trim);
-    const V3 d_down = b0 - fb0;
-    const V3 f_nrm = normalize(cross(fb1 - fb0, d_down));
-    const V3 out_off = f_nrm * (f_nrm.x < 0.0f ? -0.004f : 0.004f);
-    const auto inset_quad = [&](float su0, float su1, float sv0, float sv1, float lift, Color col,
-                                float m) {
-        auto pt = [&](float u, float v) {
-            const V3 top = lerp(fb0, fb1, u);
-            const V3 bot = lerp(b0, b1, u);
-            return lerp(top, bot, v) + out_off * lift;
-        };
-        mb.quad(pt(su0, sv0), pt(su0, sv1), pt(su1, sv1), pt(su1, sv0), col, m);
+    auto lid_local_pt = [&](float x, float az, float dy) -> V3 {
+        const float y = eval_hood_surface_y(x, az, af, ar) + dy;
+        return V3{x, y, sz * az} - hinge;
     };
-    inset_quad(0.08f, 0.92f, 0.12f, 0.88f, 1.0f, bezel, mat::Metal);
-    inset_quad(0.13f, 0.87f, 0.19f, 0.81f, 1.8f, lens, mat::HeadLamp);
+    auto lid_nrm = [&](float x, float az) -> V3 {
+        const float e = 0.007f;
+        const float dydx =
+            (eval_hood_surface_y(x + e, az, af, ar) - eval_hood_surface_y(x - e, az, af, ar)) /
+            (2.0f * e);
+        const float dydz =
+            (eval_hood_surface_y(x, az + e, af, ar) - eval_hood_surface_y(x, az - e, af, ar)) /
+            (2.0f * e);
+        return normalize({-dydx, 1.0f, -dydz * sz});
+    };
+
+    // Emit top painted lid surface analytically clipped to the rounded-teardrop SDF!
+    for (int ix = 0; ix < kNx; ++ix) {
+        for (int iz = 0; iz < kNz; ++iz) {
+            const float xa = mixf(x_lo, x_hi, static_cast<float>(ix) / static_cast<float>(kNx));
+            const float xb = mixf(x_lo, x_hi, static_cast<float>(ix + 1) / static_cast<float>(kNx));
+            const float za = mixf(z_lo, z_hi, static_cast<float>(iz) / static_cast<float>(kNz));
+            const float zb = mixf(z_lo, z_hi, static_cast<float>(iz + 1) / static_cast<float>(kNz));
+            const ClipVert va{lid_local_pt(xa, za, 0.0004f), lid_nrm(xa, za)};
+            const ClipVert vb{lid_local_pt(xb, za, 0.0004f), lid_nrm(xb, za)};
+            const ClipVert vc{lid_local_pt(xb, zb, 0.0004f), lid_nrm(xb, zb)};
+            const ClipVert vd{lid_local_pt(xa, zb, 0.0004f), lid_nrm(xa, zb)};
+            std::vector<std::array<ClipVert, 3>> tris{{va, vb, vc}, {va, vc, vd}};
+            // Keep strictly inside the rounded-teardrop lid (flip sign -> -sdf_popup_lid >= 0).
+            clip_tris_outside_sdf(tris, [&](const V3& lp) {
+                const V3 cp = lp + hinge;
+                return -sdf_popup_lid(cp.x, std::abs(cp.z), kGap);
+            });
+            for (const auto& t : tris) {
+                if (length(cross(t[1].p - t[0].p, t[2].p - t[0].p)) > 1e-10f) {
+                    mb.vertex(t[0].p, t[0].n, paint, mat::Paint);
+                    mb.vertex(t[1].p, t[1].n, paint, mat::Paint);
+                    mb.vertex(t[2].p, t[2].n, paint, mat::Paint);
+                }
+            }
+        }
+    }
+
+    // Smooth rolled painted perimeter lip around the rounded-teardrop lid edge (9 mm thickness).
+    constexpr int kPerim = 40;
+    std::vector<std::pair<float, float>> lid_rim;
+    lid_rim.reserve(kPerim);
+    for (int k = 0; k < kPerim; ++k) {
+        const float a = 2.0f * kPiF * static_cast<float>(k) / static_cast<float>(kPerim);
+        const float ca = std::cos(a), sa = std::sin(a);
+        const float cx = 0.5f * (x_lo + x_hi);
+        const float cz = 0.5f * (z_lo + z_hi);
+        float lo = 0.0f, hi = 0.24f;
+        for (int it = 0; it < 16; ++it) {
+            const float mid = 0.5f * (lo + hi);
+            if (sdf_popup_lid(cx + ca * mid, cz + sa * mid, kGap) < 0.0f) lo = mid;
+            else hi = mid;
+        }
+        const float r = 0.5f * (lo + hi);
+        lid_rim.emplace_back(cx + ca * r, cz + sa * r);
+    }
+    for (int k = 0; k < kPerim; ++k) {
+        const int kn = (k + 1) % kPerim;
+        const auto [x0, z0] = lid_rim[static_cast<std::size_t>(k)];
+        const auto [x1, z1] = lid_rim[static_cast<std::size_t>(kn)];
+        const V3 t0 = lid_local_pt(x0, z0, 0.0004f);
+        const V3 t1 = lid_local_pt(x1, z1, 0.0004f);
+        const V3 b0 = lid_local_pt(x0, z0, -0.009f);
+        const V3 b1 = lid_local_pt(x1, z1, -0.009f);
+        if (length(cross(t1 - t0, b1 - t0)) > 1e-10f) mb.tri_auto(t0, t1, b1, paint, mat::Paint);
+        if (length(cross(b1 - t0, b0 - t0)) > 1e-10f) mb.tri_auto(t0, b1, b0, paint, mat::Paint);
+    }
+
+    // ---- 2. Contoured thick matte-black FD3S pop-up bezel shroud + upper/side seal skirt +
+    //         tall 166x92 mm fluted glass headlamp (matches Mazda Museum spirit_r_11.jpg!) ----
+    // Lowered 18 mm so every outer corner sits strictly beneath the sloping closed fender lid!
+    const float cos_o = std::cos(kHeadlightOpenRad);
+    const float sin_o = std::sin(kHeadlightOpenRad);
+    const V3 face_c{0.258f, -0.180f, 0.0f};
+    const V3 face_n = normalize({cos_o, -sin_o, 0.0f});  // dead horizontal +X when opened 0.60 rad
+    const V3 face_u{0.0f, 0.0f, 1.0f};
+    const V3 face_v = normalize(cross(face_u, face_n));  // points vertically up when open
+
+    auto rrect = [&](float hw_z, float hh_v, float cr, int idx, int total) -> std::pair<float, float> {
+        const float a = 2.0f * kPiF * static_cast<float>(idx) / static_cast<float>(total);
+        const float ca = std::cos(a), sa = std::sin(a);
+        const float cz = (hw_z - cr) * std::clamp(ca * 2.4f, -1.0f, 1.0f);
+        const float cv = (hh_v - cr) * std::clamp(sa * 2.4f, -1.0f, 1.0f);
+        return {cz + ca * cr, cv + sa * cr};
+    };
+
+    // Thick sculpted matte-black rounded bezel shroud (outer 208x112 mm -> inner 166x92 mm).
+    constexpr int kBezSegs = 32;
+    const std::array<std::array<float, 4>, 4> bez_rings{{
+        {0.104f, 0.056f, 0.022f, -0.028f},
+        {0.102f, 0.054f, 0.021f, 0.005f},
+        {0.090f, 0.048f, 0.017f, 0.009f},
+        {0.083f, 0.045f, 0.015f, -0.009f},
+    }};
+    auto bez_pt = [&](int k, std::size_t r) -> V3 {
+        const auto [u, v] = rrect(bez_rings[r][0], bez_rings[r][1], bez_rings[r][2], k, kBezSegs);
+        return face_c + face_u * u + face_v * v + face_n * bez_rings[r][3];
+    };
+    for (std::size_t r = 0; r + 1 < bez_rings.size(); ++r) {
+        for (int k = 0; k < kBezSegs; ++k) {
+            const int kn = (k + 1) % kBezSegs;
+            const V3 a = bez_pt(k, r), b = bez_pt(kn, r);
+            const V3 c = bez_pt(kn, r + 1), d = bez_pt(k, r + 1);
+            if (length(cross(b - a, c - a)) > 1e-10f) mb.tri_auto(a, b, c, shroud, mat::Trim);
+            if (length(cross(c - a, d - a)) > 1e-10f) mb.tri_auto(a, c, d, shroud, mat::Trim);
+        }
+    }
+
+    // Smooth matte-black wedge housing sealing shroud cleanly back to hinge + lid underside skirt
+    // so side profiles (04_car_side, 07_wheel_arch_closeup) show ONE solid contoured pod!
+    const V3 rear_l{0.015f, -0.018f, -0.104f};
+    const V3 rear_r{0.015f, -0.018f, 0.104f};
+    for (int k = 0; k < kBezSegs; ++k) {
+        const int kn = (k + 1) % kBezSegs;
+        const V3 p0 = bez_pt(k, 0), p1 = bez_pt(kn, 0);
+        const V3 anchor0 = (p0.z >= 0.0f) ? rear_r : rear_l;
+        const V3 anchor1 = (p1.z >= 0.0f) ? rear_r : rear_l;
+        if (length(cross(p1 - p0, anchor1 - p0)) > 1e-10f) {
+            mb.tri_auto(p0, p1, anchor1, shroud, mat::Trim);
+        }
+        if (anchor0.z != anchor1.z && length(cross(anchor1 - p0, anchor0 - p0)) > 1e-10f) {
+            mb.tri_auto(p0, anchor1, anchor0, shroud, mat::Trim);
+        }
+    }
+    for (int k = 0; k < kPerim; ++k) {
+        const int kn = (k + 1) % kPerim;
+        const auto [x0, z0] = lid_rim[static_cast<std::size_t>(k)];
+        const auto [x1, z1] = lid_rim[static_cast<std::size_t>(kn)];
+        const float tx0 = std::clamp((x0 - x_lo) / (x_hi - x_lo), 0.0f, 1.0f);
+        const float tx1 = std::clamp((x1 - x_lo) / (x_hi - x_lo), 0.0f, 1.0f);
+        const V3 t0 = lid_local_pt(x0, z0, -0.008f);
+        const V3 t1 = lid_local_pt(x1, z1, -0.008f);
+        const float drop0 = mixf(0.014f, 0.044f, tx0);
+        const float drop1 = mixf(0.014f, 0.044f, tx1);
+        const V3 s0 = {t0.x - 0.008f * tx0, t0.y - drop0, t0.z * 0.90f};
+        const V3 s1 = {t1.x - 0.008f * tx1, t1.y - drop1, t1.z * 0.90f};
+        if (length(cross(t1 - t0, s1 - t0)) > 1e-10f) mb.tri_auto(t0, t1, s1, shroud, mat::Trim);
+        if (length(cross(s1 - t0, s0 - t0)) > 1e-10f) mb.tri_auto(t0, s1, s0, shroud, mat::Trim);
+    }
+
+    // Two subtle dark-steel bezel alignment screw buttons on each side cheek (spirit_r_11.jpg).
+    for (const float cs : {-1.0f, 1.0f}) {
+        for (const float fv : {-0.018f, 0.018f}) {
+            const V3 sc = face_c + face_u * (cs * 0.103f) + face_v * fv - face_n * 0.008f;
+            mb.disc(sc, {0.0f, 0.0f, cs}, face_v, 0.0048f, 10, {0.20f, 0.21f, 0.23f}, mat::Metal);
+        }
+    }
+
+    // Recessed chrome reflector rim + gently bowed rounded-rectangle fluted glass headlamp lens!
+    for (int k = 0; k < kBezSegs; ++k) {
+        const int kn = (k + 1) % kBezSegs;
+        const auto [u0, v0] = rrect(0.083f, 0.045f, 0.015f, k, kBezSegs);
+        const auto [u1, v1] = rrect(0.083f, 0.045f, 0.015f, kn, kBezSegs);
+        const auto [i0, j0] = rrect(0.079f, 0.042f, 0.013f, k, kBezSegs);
+        const auto [i1, j1] = rrect(0.079f, 0.042f, 0.013f, kn, kBezSegs);
+        const V3 o0 = face_c + face_u * u0 + face_v * v0 - face_n * 0.009f;
+        const V3 o1 = face_c + face_u * u1 + face_v * v1 - face_n * 0.009f;
+        const V3 m0 = face_c + face_u * i0 + face_v * j0 - face_n * 0.004f;
+        const V3 m1 = face_c + face_u * i1 + face_v * j1 - face_n * 0.004f;
+        mb.quad(o0, o1, m1, m0, chrome, mat::Chrome);
+
+        // Gently domed multi-ring fluted glass headlamp lens (bowed 9 mm at center).
+        const V3 l_center = face_c + face_n * 0.005f;
+        const V3 l_mid0 = lerp(m0, l_center, 0.52f) + face_n * 0.005f;
+        const V3 l_mid1 = lerp(m1, l_center, 0.52f) + face_n * 0.005f;
+        mb.vertex(m0, normalize(face_n + (m0 - face_c) * 1.5f), lens, mat::HeadLamp);
+        mb.vertex(m1, normalize(face_n + (m1 - face_c) * 1.5f), lens, mat::HeadLamp);
+        mb.vertex(l_mid1, normalize(face_n + (l_mid1 - face_c) * 0.85f), lens, mat::HeadLamp);
+        mb.vertex(m0, normalize(face_n + (m0 - face_c) * 1.5f), lens, mat::HeadLamp);
+        mb.vertex(l_mid1, normalize(face_n + (l_mid1 - face_c) * 0.85f), lens, mat::HeadLamp);
+        mb.vertex(l_mid0, normalize(face_n + (l_mid0 - face_c) * 0.85f), lens, mat::HeadLamp);
+
+        mb.vertex(l_mid0, normalize(face_n + (l_mid0 - face_c) * 0.85f), lens, mat::HeadLamp);
+        mb.vertex(l_mid1, normalize(face_n + (l_mid1 - face_c) * 0.85f), lens, mat::HeadLamp);
+        mb.vertex(l_center, face_n, lens, mat::HeadLamp);
+    }
 
     return mb.verts;
 }
