@@ -262,3 +262,20 @@ TEST_CASE(tire_slip, garage_surface_grip_map_is_bounded_and_deterministic) {
     CHECK(lane_sum / static_cast<double>(lane_n) > stall_sum / static_cast<double>(stall_n) + 0.04);
     CHECK_NEAR(surface_grip_at(g, {std::numeric_limits<double>::quiet_NaN(), 0.0}), 1.0, 1e-12);
 }
+
+TEST_CASE(tire_slip, pneumatic_trail_collapses_near_peak_slip_angle) {
+    const double fz = kT.nominal_load;
+    const TireForce f0 = compute_tire_force({.kappa = 0.0, .tan_alpha = 0.0, .denom = 10.0}, fz, kT);
+    const TireForce f_small =
+        compute_tire_force({.kappa = 0.0, .tan_alpha = -0.05, .denom = 10.0}, fz, kT);
+    const TireForce f_peak =
+        compute_tire_force({.kappa = 0.0, .tan_alpha = -kT.tan_alpha_peak, .denom = 10.0}, fz, kT);
+    CHECK_NEAR(f0.pneumatic_trail_m, kT.pneumatic_trail, 1e-12);
+    CHECK_NEAR(f0.mz, 0.0, 1e-12);
+    // At small negative slip angle (leftward Fy > 0), trail is positive and Mz opposes steering (< 0).
+    CHECK(f_small.fy > 0.0);
+    CHECK(f_small.pneumatic_trail_m > 0.015);
+    CHECK(f_small.mz < -15.0);
+    // By peak slip angle (~8.5 deg), pneumatic trail has collapsed past zero.
+    CHECK(f_peak.pneumatic_trail_m < 0.005);
+}

@@ -90,6 +90,12 @@ TireForce compute_tire_force(const Slip& slip, double fz, const TireParams& p,
     }
     f.fx = max_fx * mf_over_s * sx;
     f.fy = -max_fy * mf_over_s * sy;  // lateral force opposes sliding
+    // Pacejka pneumatic trail peaks at t_p0 at 0 deg, crosses zero near peak lateral slip, and
+    // decays smoothly toward zero at full slide (never reversing to -t_p0).
+    const double u_t = std::abs(slip.tan_alpha) / ta_peak;
+    f.pneumatic_trail_m =
+        p.pneumatic_trail * std::cos(1.75 * std::atan(1.15 * u_t)) * std::exp(-0.75 * u_t);
+    f.mz = -f.pneumatic_trail_m * f.fy;
     f.combined_slip = s;
     f.utilization = std::clamp(mf, 0.0, 1.0);
     f.kx_secant = std::max(max_fx * mf_over_s / p.kappa_peak, 1e-6);

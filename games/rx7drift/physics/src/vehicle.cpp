@@ -12,9 +12,11 @@ constexpr double kRadPerSecToRpm = 60.0 / kTau;
 
 bool state_is_finite(const CarState& s) noexcept {
     if (!is_finite(s.pos) || !is_finite(s.vel) || !is_finite(s.yaw) || !is_finite(s.yaw_rate) ||
-        !is_finite(s.steer_angle) || !is_finite(s.engine_rpm) || !is_finite(s.clutch_rpm) ||
-        !is_finite(s.boost) || !is_finite(s.clutch_engage) || !is_finite(s.diff_lock_nm) ||
-        !is_finite(s.accel_long) || !is_finite(s.accel_lat)) {
+        !is_finite(s.steer_angle) || !is_finite(s.front_steer[0]) || !is_finite(s.front_steer[1]) ||
+        !is_finite(s.engine_rpm) || !is_finite(s.clutch_rpm) || !is_finite(s.boost) ||
+        !is_finite(s.clutch_engage) || !is_finite(s.diff_lock_nm) || !is_finite(s.accel_long) ||
+        !is_finite(s.accel_lat) || !is_finite(s.accel_long_rate) || !is_finite(s.accel_lat_rate) ||
+        !is_finite(s.inst_accel_lat) || !is_finite(s.sat_nm)) {
         return false;
     }
     for (std::size_t w = 0; w < kWheelCount; ++w) {
@@ -192,6 +194,60 @@ std::array<double, kWheelCount> compute_wheel_loads(const VehicleParams& p, doub
     return load;
 }
 
+std::array<double, kWheelCount> compute_dynamic_wheel_loads(const VehicleParams& p,
+                                                            double a_long_sprung,
+                                                            double a_lat_sprung,
+                                                            double a_lat_inst) noexcept {
+    const double total = p.mass * kGravity;
+    const double l = p.wheelbase;
+    const double a = p.cg_to_front;
+    const double b = p.cg_to_rear();
+    const double front_static = 0.5 * total * b / l;
+    const double rear_static = 0.5 * total * a / l;
+    std::array<double, kWheelCount> load{front_static, front_static, rear_static, rear_static};
+
+    constexpr double kMaxAccel = 4.0 * kGravity;
+    const double ax = std::isfinite(a_long_sprung) ? std::clamp(a_long_sprung, -kMaxAccel, kMaxAccel) : 0.0;
+    const double ay_s = std::isfinite(a_lat_sprung) ? std::clamp(a_lat_sprung, -kMaxAccel, kMaxAccel) : 0.0;
+    const double ay_i = std::isfinite(a_lat_inst) ? std::clamp(a_lat_inst, -kMaxAccel, kMaxAccel) : 0.0;
+
+    // Longitudinal: sprung pitch moment m * ax * h / L.
+    const double d_long = p.mass * ax * p.cg_height / l;
+    load[FL] -= 0.5 * d_long;
+    load[FR] -= 0.5 * d_long;
+    load[RL] += 0.5 * d_long;
+    load[RR] += 0.5 * d_long;
+
+    // Lateral: instantaneous roll-center geometric transfer + sprung elastic roll transfer.
+    // Steady-state sum of axle roll moments equals m * a_lat * cg_height identically.
+    const double h_rc_f = std::clamp(p.rc_height_front, 0.0, p.cg_height);
+    const double h_rc_r = std::clamp(p.rc_height_rear, 0.0, p.cg_height);
+    const double h_rc_cg = (b / l) * h_rc_f + (a / l) * h_rc_r;
+    const double h_arm = std::max(0.0, p.cg_height - h_rc_cg);
+    const double d_front = (p.mass * (b / l) * ay_i * h_rc_f +
+                            p.front_roll_share * p.mass * ay_s * h_arm) /
+                           p.track_front;
+    const double d_rear = (p.mass * (a / l) * ay_i * h_rc_r +
+                           (1.0 - p.front_roll_share) * p.mass * ay_s * h_arm) /
+                          p.track_rear;
+    load[FL] -= d_front;
+    load[FR] += d_front;
+    load[RL] -= d_rear;
+    load[RR] += d_rear;
+
+    double sum = 0.0;
+    for (double& f : load) {
+        if (!std::isfinite(f) || f < 0.0) f = 0.0;
+        sum += f;
+    }
+    if (!(sum > 1e-9)) {
+        return {front_static, front_static, rear_static, rear_static};
+    }
+    const double scale = total / sum;
+    for (double& f : load) f *= scale;
+    return load;
+}
+
 double engine_torque_curve(const EngineParams& e, double rpm) noexcept {
     return interp_curve(e.curve_rpm, e.curve_nm, rpm);
 }
@@ -334,21 +390,42 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
         }
     }
 
-    // ---------------------------------------------------------------- steering
+    // ---------------------------------------------------------------- loads
+    s.load = compute_dynamic_wheel_loads(p, s.accel_long, s.accel_lat, s.inst_accel_lat);
+
+    // ---------------------------------------------------------------- steering (SAT-weighted + Ackermann)
     const double steer_scale =
         lerp(1.0, p.high_speed_steer_scale, std::clamp((speed - 8.0) / 27.0, 0.0, 1.0));
     double steer_target = steer_in * p.max_steer * steer_scale;
-    // Smooth speed-gated self-alignment (no v_local.x discontinuity across deep drift angles).
+    // Smooth speed-gated self-alignment weighted by front axle load & grip (mechanical caster + SAT
+    // authority grows under trail-braking load and lightens on slick concrete patches).
     const double spd_t = clamp01((speed - 1.5) / 3.0);
     const double spd_gate = spd_t * spd_t * (3.0 - 2.0 * spd_t);
     const double fwd_t = clamp01((2.53 - std::abs(beta)) / (2.53 - 1.83));  // 105..145 deg fade
     const double fwd_gate = (s.gear > 0) ? (fwd_t * fwd_t * (3.0 - 2.0 * fwd_t)) : 0.0;
-    steer_target += p.countersteer_assist * spd_gate * fwd_gate * beta;
+    const double static_front = p.mass * kGravity * p.cg_to_rear() / p.wheelbase;
+    const double front_load_ratio =
+        (static_front > 1.0) ? ((s.load[FL] + s.load[FR]) / static_front) : 1.0;
+    const double front_grip = 0.5 * (surface_grip[FL] + surface_grip[FR]);
+    const double sat_weight =
+        std::clamp(0.75 + 0.25 * front_load_ratio, 0.60, 1.18) * std::clamp(front_grip, 0.70, 1.10);
+    steer_target += p.countersteer_assist * sat_weight * spd_gate * fwd_gate * beta;
     steer_target = std::clamp(steer_target, -p.max_steer, p.max_steer);
     s.steer_angle = approach(s.steer_angle, steer_target, p.steer_rate * dt);
 
-    // ---------------------------------------------------------------- loads
-    s.load = compute_wheel_loads(p, s.accel_long, s.accel_lat);
+    // Mild positive Ackermann geometry for FL/FR (clamped to +/-max_steer for wheel-well clearance).
+    const double k_ack = std::clamp(p.ackermann_factor, 0.0, 1.0);
+    if (k_ack > 1e-6 && std::abs(s.steer_angle) > 1e-7) {
+        const double td = std::tan(s.steer_angle);
+        const double half_kt = 0.5 * k_ack * p.track_front;
+        const double den_l = std::max(0.25 * p.wheelbase, p.wheelbase - half_kt * td);
+        const double den_r = std::max(0.25 * p.wheelbase, p.wheelbase + half_kt * td);
+        s.front_steer[FL] = std::clamp(std::atan(p.wheelbase * td / den_l), -p.max_steer, p.max_steer);
+        s.front_steer[FR] = std::clamp(std::atan(p.wheelbase * td / den_r), -p.max_steer, p.max_steer);
+    } else {
+        s.front_steer[FL] = s.steer_angle;
+        s.front_steer[FR] = s.steer_angle;
+    }
 
     // ---------------------------------------------------------------- wheel kinematics
     std::array<Vec2, kWheelCount> v_wheel{};
@@ -357,7 +434,7 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
     for (std::size_t w = 0; w < kWheelCount; ++w) {
         const Vec2 r = p.wheel_offset(w);
         const Vec2 v_body = v_local + cross(s.yaw_rate, r);
-        const double delta = (w < 2) ? s.steer_angle : 0.0;
+        const double delta = (w < 2) ? s.front_steer[w] : 0.0;
         v_wheel[w] = rotate(v_body, -delta);
         const TireParams& tp = (w < 2) ? p.tire_front : p.tire_rear;
         // Exact-exponential stretched-string lateral deflection (Bernard & Clover SAE 950311).
@@ -383,8 +460,8 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
     // fronts keep steering under braking. The handbrake bypasses ABS (it is meant to lock).
     auto abs_floor = [&](double omega, double omega_unbraked, const WheelContact& c,
                          const TireParams& tp) {
-        if (!p.abs_enabled || brake <= 0.0 || std::abs(c.vx) < 1.0) return omega;
-        const double limit = 1.3 * tp.kappa_peak;
+        if (!p.abs_enabled || brake <= 0.0 || std::abs(c.vx) < 0.5) return omega;
+        const double limit = 1.10 * tp.kappa_peak;
         const double sgn = sign_of(c.vx);
         const double omega_abs = (c.vx - sgn * limit * c.denom) / p.wheel_radius;
         if (sgn > 0.0) return std::clamp(omega, std::min(omega_abs, omega_unbraked), omega_unbraked);
@@ -529,6 +606,7 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
     // ---------------------------------------------------------------- tire forces
     Vec2 force_body{};
     double yaw_moment = 0.0;
+    double front_sat_nm = 0.0;
     for (std::size_t w = 0; w < kWheelCount; ++w) {
         const TireParams& tp = (w < 2) ? p.tire_front : p.tire_rear;
         Slip slip = compute_slip(v_wheel[w].x, v_wheel[w].y, s.wheel_omega[w] * p.wheel_radius, tp);
@@ -544,16 +622,22 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
             const double max_fy = effective_mu(s.load[w], tp) * std::max(0.0, surface_grip[w]) * s.load[w];
             f.fy = std::clamp(f.fy + fy_damp, -max_fy, max_fy);
         }
-        const double delta = (w < 2) ? s.steer_angle : 0.0;
+        const double delta = (w < 2) ? s.front_steer[w] : 0.0;
         const Vec2 fb = rotate({f.fx, f.fy}, delta);
         force_body += fb;
-        yaw_moment += cross(p.wheel_offset(w), fb);
+        yaw_moment += cross(p.wheel_offset(w), fb) + f.mz;
+        if (w < 2) {
+            // Total front kingpin self-aligning torque: collapsing pneumatic trail + persistent
+            // mechanical caster trail (+6 deg 40 min on FD3S).
+            front_sat_nm += f.mz - p.caster_trail * f.fy;
+        }
         s.slip_ratio[w] = slip.kappa;
         s.slip_angle[w] = std::atan(slip.tan_alpha);
         s.utilization[w] = f.utilization;
         s.combined_slip[w] = f.combined_slip;
         s.wheel_angle[w] = wrap_angle(s.wheel_angle[w] + s.wheel_omega[w] * dt);
     }
+    s.sat_nm = front_sat_nm;
 
     // Rolling resistance (smooth sign through zero) and aerodynamic drag.
     force_body.x -= p.rolling_resistance * p.mass * kGravity * std::tanh(v_local.x / 0.3);
@@ -569,9 +653,19 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
     s.pos += s.vel * dt;
     s.yaw = wrap_angle(s.yaw + s.yaw_rate * dt);
 
-    const double k = 1.0 - std::exp(-dt / std::max(p.load_lag, 1e-4));
-    s.accel_long += (accel_body.x - s.accel_long) * k;
-    s.accel_lat += (accel_body.y - s.accel_lat) * k;
+    // Damped 2nd-order sprung pitch & roll oscillators (symplectic Euler; omega*dt ~= 0.054 << 2).
+    constexpr double kMaxOscAccel = 4.0 * kGravity;
+    const double ax_t = std::clamp(accel_body.x, -kMaxOscAccel, kMaxOscAccel);
+    const double ay_t = std::clamp(accel_body.y, -kMaxOscAccel, kMaxOscAccel);
+    const double wp = std::max(p.pitch_omega, 1.0);
+    const double zp = std::clamp(p.pitch_zeta, 0.15, 2.0);
+    const double wr = std::max(p.roll_omega, 1.0);
+    const double zr = std::clamp(p.roll_zeta, 0.15, 2.0);
+    s.accel_long_rate += (wp * wp * (ax_t - s.accel_long) - 2.0 * zp * wp * s.accel_long_rate) * dt;
+    s.accel_long += s.accel_long_rate * dt;
+    s.accel_lat_rate += (wr * wr * (ay_t - s.accel_lat) - 2.0 * zr * wr * s.accel_lat_rate) * dt;
+    s.accel_lat += s.accel_lat_rate * dt;
+    s.inst_accel_lat = ay_t;
 
     s.throttle = throttle;
     s.brake = brake;
@@ -593,8 +687,14 @@ CarState interpolate(const CarState& a, const CarState& b, double alpha) noexcep
     out.vel = lerp(a.vel, b.vel, t);
     out.yaw_rate = lerp(a.yaw_rate, b.yaw_rate, t);
     out.steer_angle = lerp(a.steer_angle, b.steer_angle, t);
+    out.front_steer[FL] = lerp(a.front_steer[FL], b.front_steer[FL], t);
+    out.front_steer[FR] = lerp(a.front_steer[FR], b.front_steer[FR], t);
     out.accel_long = lerp(a.accel_long, b.accel_long, t);
     out.accel_lat = lerp(a.accel_lat, b.accel_lat, t);
+    out.accel_long_rate = lerp(a.accel_long_rate, b.accel_long_rate, t);
+    out.accel_lat_rate = lerp(a.accel_lat_rate, b.accel_lat_rate, t);
+    out.inst_accel_lat = lerp(a.inst_accel_lat, b.inst_accel_lat, t);
+    out.sat_nm = lerp(a.sat_nm, b.sat_nm, t);
     out.engine_rpm = lerp(a.engine_rpm, b.engine_rpm, t);
     out.boost = lerp(a.boost, b.boost, t);
     out.clutch_engage = lerp(a.clutch_engage, b.clutch_engage, t);

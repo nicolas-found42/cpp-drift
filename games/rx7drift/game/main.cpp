@@ -350,7 +350,10 @@ drift::ControlInput sample_input(const PadState& pad) {
             return static_cast<float>(SDL_GameControllerGetAxis(pad.pad, a)) / 32767.0f;
         };
         const float sx = deadzone(axis(SDL_CONTROLLER_AXIS_LEFTX), 0.12f);
-        if (std::abs(sx) > 0.0f) in.steer = std::clamp(-static_cast<double>(sx), -1.0, 1.0);
+        if (std::abs(sx) > 0.0f) {
+            in.steer = std::clamp(-static_cast<double>(sx), -1.0, 1.0);
+            in.analog_steer = true;
+        }
         in.throttle = std::max(in.throttle, static_cast<double>(deadzone(axis(SDL_CONTROLLER_AXIS_TRIGGERRIGHT), 0.05f)));
         in.brake = std::max(in.brake, static_cast<double>(deadzone(axis(SDL_CONTROLLER_AXIS_TRIGGERLEFT), 0.05f)));
         if (SDL_GameControllerGetButton(pad.pad, SDL_CONTROLLER_BUTTON_A) != 0) in.handbrake = 1.0;
@@ -461,7 +464,10 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
         const drift::Vec2 o = vp.wheel_offset(w);
         const V3 wp{static_cast<float>(o.x), static_cast<float>(vp.wheel_radius),
                     static_cast<float>(-o.y)};
-        const float steer = w < 2 ? static_cast<float>(car.steer_angle) : 0.0f;
+        const double fs = (std::abs(car.front_steer[0]) > 1e-9 || std::abs(car.front_steer[1]) > 1e-9)
+                              ? car.front_steer[w]
+                              : car.steer_angle;
+        const float steer = w < 2 ? static_cast<float>(fs) : 0.0f;
         const M4 hub = rf.car_ground * gfx::translate(wp) * gfx::rotate_y(steer);
         rf.calipers[w] = hub;
         rf.wheels[w] = hub * gfx::rotate_z(-static_cast<float>(car.wheel_angle[w]));
@@ -534,6 +540,7 @@ int run_headless_capture(const std::string& out_dir) {
 
     drift::CarState hero = drift::make_rest_state(sim.params(), {-12.0, -9.25}, 0.0);
     hero.steer_angle = 0.35;
+    hero.front_steer = {0.35, 0.35};
     hero.brake = 1.0;
     const V3 hp = gfx::from_plan(hero.pos.x, hero.pos.y, 0.0f);
 
@@ -573,6 +580,7 @@ int run_headless_capture(const std::string& out_dir) {
     // and 400x300 tiny viewport HUD stress check (all 5 factory paints exercised).
     drift::CarState full_lock = hero;
     full_lock.steer_angle = sim.params().max_steer;
+    full_lock.front_steer = {sim.params().max_steer, sim.params().max_steer};
     ok = ok && capture("12_paint_white_full_lock.ppm", 1280, 720, full_lock,
                        hp + V3{3.6f, 0.95f, 2.3f}, hp + V3{0.55f, 0.48f, 0.1f}, 0.82f, 0.5f, 3,
                        1.5f, nullptr, nullptr, nullptr);

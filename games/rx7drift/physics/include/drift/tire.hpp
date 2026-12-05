@@ -18,6 +18,7 @@ struct TireParams {
     double mu_load_ceil{1.15};        ///< max load-sensitivity multiplier under light load
     double peak_slip_load_gain{0.14}; ///< tan_alpha_peak shift per +100% load (sub-linear C_alpha)
     double relax_length_y{0.18};      ///< m, 17" 40/45-series lateral relaxation length (SAE 950311)
+    double pneumatic_trail{0.036};    ///< m, contact-patch pneumatic trail at zero slip angle
     double v_low{0.6};                ///< m/s: low-speed regularization of slip denominators
 };
 
@@ -51,11 +52,13 @@ struct Slip {
 Slip compute_slip(double vx, double vy, double wheel_surface_speed, const TireParams& p) noexcept;
 
 struct TireForce {
-    double fx{0.0};           ///< longitudinal force in wheel frame (N)
-    double fy{0.0};           ///< lateral force in wheel frame (N)
-    double combined_slip{0.0};///< normalized combined slip magnitude (1 == peak)
-    double utilization{0.0};  ///< |F| / (mu * Fz), in [0, 1]
-    double kx_secant{0.0};    ///< dFx/dkappa secant stiffness (N per unit slip ratio), > 0
+    double fx{0.0};               ///< longitudinal force in wheel frame (N)
+    double fy{0.0};               ///< lateral force in wheel frame (N)
+    double mz{0.0};               ///< tire pneumatic self-aligning torque (-t_p * fy, N m)
+    double pneumatic_trail_m{0.0};///< active pneumatic trail t_p(alpha) (m), collapses near peak slip
+    double combined_slip{0.0};    ///< normalized combined slip magnitude (1 == peak)
+    double utilization{0.0};      ///< |F| / (mu * Fz), in [0, 1]
+    double kx_secant{0.0};        ///< dFx/dkappa secant stiffness (N per unit slip ratio), > 0
 };
 
 /// Combined-slip force: the normalized slip vector (kappa/kappa_peak, tan_alpha/tan_alpha_peak)

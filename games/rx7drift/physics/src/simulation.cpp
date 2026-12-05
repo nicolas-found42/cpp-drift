@@ -58,9 +58,14 @@ ControlInput shape_input(const ControlInput& prev, const ControlInput& raw, doub
     out.handbrake = approach(prev.handbrake, sanitize(raw.handbrake, 0.0, 1.0), 20.0 * dt);
     out.clutch = approach(prev.clutch, sanitize(raw.clutch, 0.0, 1.0), 25.0 * dt);
     const double target = sanitize(raw.steer, -1.0, 1.0);
-    // Returning toward centre (or crossing it for a counter-steer) is faster than winding on.
-    const bool returning = std::abs(target) < std::abs(prev.steer) || target * prev.steer < 0.0;
-    out.steer = approach(prev.steer, target, (returning ? 9.0 : 5.0) * dt);
+    if (raw.analog_steer) {
+        // Analog thumbstick bypasses keyboard slew lag; mild cubic blend gives center precision.
+        out.steer = std::clamp(0.65 * target + 0.35 * target * target * target, -1.0, 1.0);
+    } else {
+        // Returning toward centre (or crossing it for a counter-steer) is faster than winding on.
+        const bool returning = std::abs(target) < std::abs(prev.steer) || target * prev.steer < 0.0;
+        out.steer = approach(prev.steer, target, (returning ? 9.0 : 5.0) * dt);
+    }
     return out;
 }
 

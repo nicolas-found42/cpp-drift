@@ -54,26 +54,33 @@ const char* diff_name(DiffType type) noexcept;
 
 struct VehicleParams {
     double mass{1300.0};              ///< kg (FD3S ~1280 kg + driver)
-    double yaw_inertia{1750.0};       ///< kg m^2
+    double yaw_inertia{1690.0};       ///< kg m^2 (front-midship FD3S Dynamic Index ~0.88)
     double wheelbase{2.425};
     double cg_to_front{1.2125};       ///< 50:50 static distribution
     double cg_height{0.46};
     double track_front{1.460};
     double track_rear{1.460};
-    double front_roll_share{0.56};    ///< share of lateral load transfer carried by front axle
-    double load_lag{0.06};            ///< s, suspension time constant for load transfer
+    double front_roll_share{0.56};    ///< share of sprung lateral load transfer carried by front axle
+    double rc_height_front{0.07};     ///< m, FD3S front double-wishbone roll center height
+    double rc_height_rear{0.11};      ///< m, FD3S rear multi-link roll center height
+    double roll_omega{11.0};          ///< rad/s, ~1.75 Hz FD3S double-wishbone sprung roll freq
+    double roll_zeta{0.40};           ///< sprung roll damping ratio (~25% step overshoot)
+    double pitch_omega{11.0};         ///< rad/s, ~1.75 Hz sprung pitch natural frequency
+    double pitch_zeta{0.48};          ///< sprung pitch damping ratio
     double wheel_radius{0.32};
     double front_wheel_inertia{1.1};  ///< per wheel, kg m^2
     double rear_wheel_inertia{1.05};  ///< per forged 17" rear wheel + halfshaft, kg m^2
     double max_steer{0.72};           ///< rad (~41.3 deg, drift lock; >20 mm front liner clearance)
     double steer_rate{3.8};           ///< rad/s road-wheel slew rate (preserves ~0.19 s center-to-lock)
+    double ackermann_factor{0.20};    ///< 0 = parallel, 1 = full Ackermann (mild drift knuckle)
+    double caster_trail{0.032};       ///< m, FD3S +6 deg 40 min mechanical caster trail (net of offset)
     double high_speed_steer_scale{0.55}; ///< lock fraction available at 35+ m/s (keyboard aid)
-    double countersteer_assist{0.48}; ///< 0..1 caster-like self-alignment toward travel direction
-    double brake_front_nm{2400.0};    ///< per wheel
-    double brake_rear_nm{1500.0};     ///< per wheel
+    double countersteer_assist{0.48}; ///< 0..1 SAT/caster-weighted self-alignment toward travel direction
+    double brake_front_nm{2600.0};    ///< per wheel (67.5% front brake proportioning)
+    double brake_rear_nm{1250.0};     ///< per wheel (32.5% rear brake proportioning)
     double handbrake_nm{3200.0};      ///< total, rear axle
     bool abs_enabled{true};           ///< ideal ABS on the foot brake (handbrake bypasses it)
-    double drag_coeff{0.36};          ///< 0.5*rho*Cd*A
+    double drag_coeff{0.34};          ///< 0.5*rho*Cd*A (Series 8 RS Cd=0.31, A=1.79 m^2)
     double rolling_resistance{0.013};
     double half_length{2.143};        ///< collision OBB (4.285 m x 1.760 m)
     double half_width{0.880};
@@ -113,6 +120,7 @@ struct ControlInput {
     double clutch{0.0};     ///< 0..1 (1 = pedal depressed / disengaged for clutch kicks)
     int shift{0};           ///< +1 up / -1 down request (switches to manual)
     bool toggle_auto{false};
+    bool analog_steer{false};  ///< true for analog stick: bypasses digital keyboard steer slew
     bool operator==(const ControlInput&) const noexcept = default;
 };
 
@@ -121,7 +129,8 @@ struct CarState {
     double yaw{0.0};             ///< heading, rad CCW from +x
     Vec2 vel{};                  ///< world-frame velocity of the CG, m/s
     double yaw_rate{0.0};        ///< rad/s CCW
-    double steer_angle{0.0};     ///< road-wheel angle, rad (+ left)
+    double steer_angle{0.0};     ///< center road-wheel angle, rad (+ left)
+    std::array<double, 2> front_steer{};  ///< FL/FR Ackermann road-wheel angles, rad (+ left)
     std::array<double, kWheelCount> wheel_omega{};   ///< rad/s
     std::array<double, kWheelCount> wheel_angle{};   ///< accumulated spin (render), wrapped
     std::array<double, kWheelCount> load{};          ///< normal load, N
@@ -130,8 +139,12 @@ struct CarState {
     std::array<double, kWheelCount> utilization{};    ///< 0..1 friction use
     std::array<double, kWheelCount> combined_slip{};    ///< normalized combined slip (1 == peak)
     std::array<double, kWheelCount> tire_deflection_y{};///< m, lateral carcass deflection (SAE 950311)
-    double accel_long{0.0};      ///< filtered body-frame accelerations used for load transfer
-    double accel_lat{0.0};
+    double accel_long{0.0};      ///< 2nd-order sprung pitch effective accel (m/s^2)
+    double accel_lat{0.0};       ///< 2nd-order sprung roll effective accel (m/s^2)
+    double accel_long_rate{0.0}; ///< d(accel_long)/dt (m/s^3)
+    double accel_lat_rate{0.0};  ///< d(accel_lat)/dt (m/s^3)
+    double inst_accel_lat{0.0};  ///< instantaneous lateral accel for geometric roll-center transfer
+    double sat_nm{0.0};          ///< front steering self-aligning torque (pneumatic + caster, N m)
     double engine_rpm{950.0};
     double clutch_rpm{950.0};
     double boost{0.0};              ///< 0..1 sequential twin-turbo boost pressure
@@ -153,6 +166,13 @@ struct CarState {
 /// absurd accelerations.
 std::array<double, kWheelCount> compute_wheel_loads(const VehicleParams& p, double a_long,
                                                     double a_lat) noexcept;
+
+/// Dynamic normal loads combining instantaneous roll-center geometric transfer (a_lat_inst) with
+/// 2nd-order sprung body pitch/roll elastic transfer (a_long_sprung, a_lat_sprung).
+std::array<double, kWheelCount> compute_dynamic_wheel_loads(const VehicleParams& p,
+                                                            double a_long_sprung,
+                                                            double a_lat_sprung,
+                                                            double a_lat_inst) noexcept;
 
 /// Engine torque at crankshaft for given rpm at full throttle (Nm).
 double engine_torque_curve(const EngineParams& e, double rpm) noexcept;

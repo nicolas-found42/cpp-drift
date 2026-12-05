@@ -325,3 +325,60 @@ TEST_CASE(drift, clutch_kick_revs_flywheel_and_breaks_rear_traction_on_release) 
     CHECK(omega_after > omega_before + 10.0);
     CHECK(deg(body_slip_angle(s.state())) < -12.0);
 }
+
+TEST_CASE(drift, ackermann_steers_inner_wheel_sharper_and_analog_steer_bypasses_digital_slew) {
+    Simulation s(VehicleParams{}, scen::skidpad());
+    scen::cruise_to(s, 6.0, 3.0);
+    // Left turn: inner wheel FL must steer sharper than outer wheel FR, both within max_steer.
+    scen::run(s, {.throttle = 0.15, .steer = 0.8}, 0.5);
+    CHECK(s.state().front_steer[FL] > s.state().front_steer[FR] + 0.01);
+    CHECK(s.state().front_steer[FL] <= s.params().max_steer + 1e-9);
+    // Positive steer with leftward front Fy produces negative SAT opposing slip angle.
+    CHECK(s.state().sat_nm < -20.0);
+
+    // Analog stick input bypasses keyboard 5.0/s digital steer slew in shape_input.
+    const ControlInput prev{};
+    const ControlInput dig = shape_input(prev, {.steer = 1.0, .analog_steer = false}, Simulation::kDt);
+    const ControlInput ana = shape_input(prev, {.steer = 1.0, .analog_steer = true}, Simulation::kDt);
+    CHECK(dig.steer < 0.05);
+    CHECK_NEAR(ana.steer, 1.0, 1e-9);
+    const ControlInput ana_half =
+        shape_input(prev, {.steer = 0.5, .analog_steer = true}, Simulation::kDt);
+    CHECK(ana_half.steer > 0.35 && ana_half.steer < 0.45);  // cubic center precision
+}
+
+TEST_CASE(drift, trail_braking_and_scandinavian_flick_initiate_rotation) {
+    // Trail-braking turn-in: forward load transfer + rear braking slip rotates tail cleanly.
+    Simulation tb(VehicleParams{}, scen::skidpad());
+    scen::cruise_to(tb, 16.0, 6.0);
+    double peak_tb = 0.0;
+    for (int i = 0; i < static_cast<int>(1.0 * Simulation::kHz); ++i) {
+        tb.step({.brake = 0.75, .steer = 0.7});
+        peak_tb = std::max(peak_tb, std::abs(deg(body_slip_angle(tb.state()))));
+    }
+    CHECK_MSG(peak_tb > 10.0, "trail-braking peak |beta| %.2f deg", peak_tb);
+
+    // Scandinavian flick (feint right, snap left): 2nd-order roll rebound initiates rotation
+    // without touching the handbrake and transfers more peak sprung roll than an overdamped body.
+    auto run_flick = [](double roll_zeta) {
+        VehicleParams p{};
+        p.roll_zeta = roll_zeta;
+        Simulation fk(p, scen::skidpad());
+        scen::cruise_to(fk, 16.0, 6.0);
+        scen::run(fk, {.throttle = 0.25, .steer = -0.8, .analog_steer = true}, 0.35);
+        double peak_b = 0.0;
+        double peak_roll = 0.0;
+        for (int i = 0; i < static_cast<int>(1.2 * Simulation::kHz); ++i) {
+            fk.step({.throttle = 0.85, .steer = 1.0, .analog_steer = true});
+            peak_b = std::max(peak_b, std::abs(deg(body_slip_angle(fk.state()))));
+            peak_roll = std::max(peak_roll, fk.state().accel_lat);
+        }
+        return std::pair{peak_b, peak_roll};
+    };
+    const auto [peak_fk, roll_fk] = run_flick(VehicleParams{}.roll_zeta);
+    const auto [peak_od, roll_od] = run_flick(1.50);
+    CHECK_MSG(peak_fk > 25.0, "Scandinavian flick peak |beta| %.2f deg", peak_fk);
+    CHECK_MSG(roll_fk > roll_od + 0.5, "2nd-order flick roll %.2f vs overdamped %.2f", roll_fk,
+              roll_od);
+    CHECK(peak_fk > peak_od);
+}
