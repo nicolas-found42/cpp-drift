@@ -87,7 +87,7 @@ game/      rx7drift executable
   hud             5x7 bitmap-font HUD, integer-scaled from the drawable's pixel size
   audio           SDL audio callback: two-rotor pulse synthesis, exhaust resonances, overrun pops,
                   limiter, sequential-turbo whistle and blow-off, tyre screech, impact thuds
-  main            loop, input, cameras, skids, smoke, per-frame NS::AutoreleasePool
+  main            loop, input, cameras, skids, smoke, exhaust flames, per-frame NS::AutoreleasePool
 ```
 
 **Frame loop:** measured frame time, in integer ns, goes into `FixedStepClock`. Deltas are capped
