@@ -1013,6 +1013,10 @@ int main(int argc, char** argv) {
                 max_impact = std::max(max_impact, sim.last_impact_impulse());
             }
             elapsed += static_cast<double>(frame_dt);
+        } else {
+            // A shift pressed on the pause screen must not fire the moment play resumes.
+            pending_shift = 0;
+            pending_toggle_auto = false;
         }
         const drift::CarState car = sim.interpolated(paused ? 1.0 : clock.alpha());
         const drift::VehicleParams& vp = sim.params();
