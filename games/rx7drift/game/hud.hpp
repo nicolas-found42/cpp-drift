@@ -58,6 +58,7 @@ struct HudState {
     const char* camera_name{"CHASE"};
     const char* paint_name{"VINTAGE RED"};
     const char* diff_name{"2-WAY LSD"};
+    const char* engine_map_name{"STREET 325PS"};
 };
 
 class HudBatch {

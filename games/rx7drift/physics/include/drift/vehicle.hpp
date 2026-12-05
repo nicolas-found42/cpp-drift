@@ -12,6 +12,9 @@ namespace drift {
 enum Wheel : std::size_t { FL = 0, FR = 1, RL = 2, RR = 3 };
 inline constexpr std::size_t kWheelCount = 4;
 
+/// Full-boost engine calibration: the default light street tune or the factory Series 8 map.
+enum class EngineMap : std::uint8_t { StreetTune = 0, Stock };
+
 struct EngineParams {
     double idle_rpm{950.0};
     double launch_rpm{4600.0};        ///< clutch-slip rpm at full throttle from standstill
@@ -40,9 +43,14 @@ struct EngineParams {
     std::array<double, 10> curve_rpm{0, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000};
     std::array<double, 10> curve_nm{115, 155, 225, 290, 330, 348, 342, 326, 285, 235};
     std::array<double, 10> curve_na_nm{95, 115, 138, 155, 168, 175, 172, 162, 142, 115};
+    EngineMap map{EngineMap::StreetTune};  ///< which calibration curve_nm holds
 };
 
 enum class DiffType : std::uint8_t { TwoWayLsd = 0, OnePointFiveWayLsd, Torsen, Spool, Open };
+
+/// WOT torque on EngineParams::curve_rpm (the off-boost curve is the same for both maps).
+std::array<double, 10> engine_map_curve(EngineMap map) noexcept;
+const char* engine_map_name(EngineMap map) noexcept;
 
 struct DiffParams {
     DiffType type{DiffType::TwoWayLsd};
