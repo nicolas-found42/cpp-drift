@@ -52,7 +52,8 @@ vertex VOut scene_vs(uint vid [[vertex_id]],
     o.position = fu.view_proj * wp;
     o.world = wp.xyz;
     o.normal = (ou.model * float4(float3(v.nrm), 0.0)).xyz;
-    const bool packed_uv = v.mat > 9.5 && v.mat < 12.5;  // skid / shadow / smoke carry uv in colour
+    // skid / shadow / smoke / exhaust flame carry uv in colour
+    const bool packed_uv = (v.mat > 9.5 && v.mat < 12.5) || (v.mat > 20.5 && v.mat < 21.5);
     o.color = packed_uv ? float3(v.col) : float3(v.col) * ou.tint.rgb;
     o.mat = v.mat;
     o.alpha_scale = ou.tint.a;
@@ -347,6 +348,15 @@ fragment float4 scene_fs(VOut in [[stage_in]],
         float3 c = mix(float3(0.40, 0.43, 0.47) * exposure, fu.fog.rgb, fogf);
         c = tonemap_pbr_neutral(c);
         return float4(c, saturate(puff * n * floor_fade * in.color.z * in.alpha_scale));
+    }
+    if (m == 21) {  // exhaust flame billboard: uv in colour.rg, heat in colour.b
+        const float r = length(in.color.xy);
+        const float core = 1.0 - smoothstep(0.0, 0.55, r);
+        const float glow = 1.0 - smoothstep(0.15, 1.0, r);
+        const float n = 0.70 + 0.30 * vnoise(in.color.xy * 3.0 + float2(time * 31.0, P.x * 9.0));
+        const float h = sqrt(saturate(in.color.z));
+        const float3 c = mix(float3(1.0, 0.42, 0.06), float3(1.0, 0.93, 0.72), core * h);
+        return float4(c, saturate(glow * n * h * 2.4 * in.alpha_scale));
     }
 
     float3 N = normalize(in.normal);
