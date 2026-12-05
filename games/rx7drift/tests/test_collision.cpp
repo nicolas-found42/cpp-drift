@@ -235,3 +235,55 @@ TEST_CASE(collision, reset_restores_pristine_state_after_a_crash) {
     scen::run(b, {.throttle = 1.0, .steer = -0.3}, 5.0);
     CHECK(a == b);
 }
+
+TEST_CASE(collision, parallel_fender_pillar_clip_computes_clipped_contact_and_yaw_torque) {
+    // Front-left parallel clip: pillar spans x in [1.55, 2.45], car spans [-2.143, +2.143].
+    const OBB car = car_at({0.0, 0.0}, 0.0);
+    const OBB front_pillar = pillar_at({2.0, 1.25});
+    const Contact cf = collide_obb_obb(car, front_pillar);
+    REQUIRE(cf.hit);
+    CHECK_NEAR(cf.normal.x, 0.0, 1e-12);
+    CHECK_NEAR(cf.normal.y, -1.0, 1e-12);
+    CHECK_MSG(cf.point.x >= 1.55 - 1e-6 && cf.point.x <= kP.half_length + 1e-6,
+              "clipped contact x=%.3f outside overlap [1.55, 2.143]", cf.point.x);
+    CHECK_NEAR(cf.point.x, 0.5 * (1.55 + kP.half_length), 1e-6);
+
+    RigidBody2D bf{};
+    bf.pos = car.center;
+    bf.vel = {0.0, 5.0};
+    bf.inv_mass = 1.0 / kP.mass;
+    bf.inv_inertia = 1.0 / kP.yaw_inertia;
+    const double e0 = 0.5 * length_sq(bf.vel) * kP.mass;
+    apply_contact_impulse(bf, cf, 0.25, 0.30);
+    // Contact on +x pushing along -y produces negative (clockwise) yaw torque.
+    CHECK(bf.yaw_rate < -1.0);
+    const double e1 = 0.5 * length_sq(bf.vel) * kP.mass + 0.5 * bf.yaw_rate * bf.yaw_rate * kP.yaw_inertia;
+    CHECK(e1 <= e0 * (1.0 + 1e-12));
+
+    // Rear-right parallel clip: pillar spans x in [-2.25, -1.35], overlap [-2.143, -1.35].
+    const OBB rear_pillar = pillar_at({-1.80, -1.28});
+    const Contact cr = collide_obb_obb(car, rear_pillar);
+    REQUIRE(cr.hit);
+    CHECK_NEAR(cr.normal.y, 1.0, 1e-12);
+    CHECK_NEAR(cr.point.x, 0.5 * (-kP.half_length - 1.35), 1e-6);
+    RigidBody2D br{};
+    br.pos = car.center;
+    br.vel = {0.0, -5.0};
+    br.inv_mass = 1.0 / kP.mass;
+    br.inv_inertia = 1.0 / kP.yaw_inertia;
+    apply_contact_impulse(br, cr, 0.25, 0.30);
+    // Contact on -x pushing along +y also produces negative (clockwise) yaw torque.
+    CHECK(br.yaw_rate < -1.0);
+}
+
+TEST_CASE(collision, gentle_wall_scrape_resolves_plastically_without_micro_bounce) {
+    RigidBody2D body{};
+    body.pos = {0.0, 26.0 - kP.half_width + 0.01};
+    body.vel = {10.0, 0.4};  // 0.4 m/s normal approach (< 1.0 m/s restitution threshold)
+    body.inv_mass = 1.0 / kP.mass;
+    body.inv_inertia = 1.0 / kP.yaw_inertia;
+    const Contact c = collide_obb_wall(car_at(body.pos, 0.0), Wall{{0.0, -1.0}, -26.0});
+    REQUIRE(c.hit);
+    apply_contact_impulse(body, c, 0.25, 0.30);
+    CHECK_NEAR(body.vel.y, 0.0, 1e-9);  // plastic slide: zero rebound bounce
+}

@@ -17,6 +17,8 @@ struct EngineParams {
     double launch_rpm{4800.0};     ///< clutch-slip rpm at full throttle from standstill
     double redline_rpm{8000.0};
     double limiter_rpm{8400.0};
+    double limiter_cut_time{0.025};   ///< s of soft-cut limiter pulse (~16-24 Hz cadence)
+    double limiter_cut_scale{0.25};   ///< residual torque fraction during rotary cut (1-rotor cut)
     double upshift_rpm{7700.0};
     double downshift_rpm{3300.0};
     double shift_time{0.16};       ///< s of torque cut per shift
@@ -91,12 +93,14 @@ struct CarState {
     std::array<double, kWheelCount> wheel_angle{};   ///< accumulated spin (render), wrapped
     std::array<double, kWheelCount> load{};          ///< normal load, N
     std::array<double, kWheelCount> slip_ratio{};
-    std::array<double, kWheelCount> slip_angle{};    ///< rad
-    std::array<double, kWheelCount> utilization{};   ///< 0..1 friction use
+    std::array<double, kWheelCount> slip_angle{};     ///< rad
+    std::array<double, kWheelCount> utilization{};    ///< 0..1 friction use
+    std::array<double, kWheelCount> combined_slip{};  ///< normalized combined slip (1 == peak)
     double accel_long{0.0};      ///< filtered body-frame accelerations used for load transfer
     double accel_lat{0.0};
     double engine_rpm{950.0};
     double clutch_rpm{950.0};
+    double limiter_cut_timer{0.0};  ///< remaining fuel-cut window when rev limiter triggers
     double throttle{0.0};        ///< applied (shaped) controls, kept for audio/HUD
     double brake{0.0};
     double handbrake{0.0};

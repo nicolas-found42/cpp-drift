@@ -66,8 +66,10 @@ WheelSlide analyse_slide(const drift::CarState& c, const drift::VehicleParams& p
         drift::Vec2 vw = vl + drift::cross(c.yaw_rate, r);
         if (w < 2) vw = drift::rotate(vw, -c.steer_angle);
         const double slide = std::hypot(c.wheel_omega[w] * p.wheel_radius - vw.x, vw.y);
-        const float util = static_cast<float>(c.utilization[w]);
-        const float k = std::clamp((util - 0.80f) / 0.15f, 0.0f, 1.0f) *
+        // Combined slip grows monotonically past peak grip (1.0), unlike utilization which falls
+        // toward sliding_ratio, so deep slides keep full smoke, skids, and screech.
+        const float comb = static_cast<float>(c.combined_slip[w]);
+        const float k = std::clamp((comb - 0.85f) / 0.65f, 0.0f, 1.0f) *
                         std::clamp(static_cast<float>(slide - 1.0) / 4.0f, 0.0f, 1.0f);
         out.intensity[w] = k;
         const drift::Vec2 wp = c.pos + drift::rotate(r, c.yaw);
@@ -838,8 +840,11 @@ int main(int argc, char** argv) {
         impact_flash *= std::exp(-3.0f * frame_dt);
 
         // ---- audio --------------------------------------------------------------------------
+        const bool on_limiter =
+            (car.limiter_cut_timer > 0.0 || car.engine_rpm >= vp.engine.limiter_rpm - 60.0) &&
+            car.throttle > 0.1;
         audio.set_engine(static_cast<float>(car.engine_rpm), static_cast<float>(car.throttle),
-                         car.engine_rpm >= vp.engine.limiter_rpm - 60.0 && car.throttle > 0.1);
+                         on_limiter);
         audio.set_tires(paused ? 0.0f : slide.screech, slide.pitch);
 
         // ---- camera & frame uniforms ------------------------------------------------------

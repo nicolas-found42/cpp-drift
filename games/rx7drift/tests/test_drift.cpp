@@ -124,3 +124,117 @@ TEST_CASE(drift, abs_braking_keeps_fronts_rolling_and_steerable) {
     CHECK(length(s.state().pos - start) < 32.0);
     CHECK(std::abs(wrap_angle(s.state().yaw - yaw0)) > 0.15);  // steered while braking
 }
+
+TEST_CASE(drift, handbrake_under_full_throttle_declutches_and_locks_rears) {
+    Simulation s(VehicleParams{}, scen::skidpad());
+    scen::cruise_to(s, 12.0, 5.0);
+    scen::run(s, {.throttle = 1.0, .steer = 0.6, .handbrake = 1.0}, 0.5);
+    CHECK_MSG(std::abs(s.state().wheel_omega[RL]) < 1.0,
+              "rear wheel failed to lock under WOT+handbrake: omega=%.2f",
+              s.state().wheel_omega[RL]);
+    CHECK_MSG(deg(body_slip_angle(s.state())) < -12.0,
+              "WOT+handbrake failed to initiate rotation: beta=%.1f",
+              deg(body_slip_angle(s.state())));
+    CHECK(s.state().engine_rpm > 4500.0);  // stays spooled while declutched on throttle
+    CHECK(s.state().combined_slip[RL] > 1.5);  // monotonic deep-slide signal stays high
+}
+
+TEST_CASE(drift, manual_mode_braking_to_stop_does_not_auto_reverse) {
+    Simulation s(VehicleParams{}, scen::skidpad());
+    s.step({.toggle_auto = true});
+    REQUIRE(s.state().manual);
+    scen::cruise_to(s, 8.0, 4.0);
+    scen::run(s, {.brake = 1.0}, 3.0);
+    CHECK(s.state().manual);
+    CHECK(s.state().gear == 1);
+    CHECK(std::abs(local_velocity(s.state()).x) < 0.05);
+
+    // Explicit downshift at standstill enters reverse; W accelerates backward, S brakes.
+    s.step({.shift = -1});
+    CHECK(s.state().gear == -1);
+    scen::run(s, {.throttle = 1.0}, 1.0);
+    CHECK(local_velocity(s.state()).x < -2.0);
+    scen::run(s, {.brake = 1.0}, 2.0);
+    CHECK(std::abs(local_velocity(s.state()).x) < 0.1);
+}
+
+TEST_CASE(drift, countersteer_assist_is_continuous_across_deep_slide_vx_threshold) {
+    const VehicleParams vp{};
+    CarState above = make_rest_state(vp, {}, 0.0);
+    above.vel = {2.05, -8.0};
+    CarState below = make_rest_state(vp, {}, 0.0);
+    below.vel = {1.95, -8.0};
+    step_vehicle(vp, above, {.throttle = 0.5, .steer = 0.0}, 0.5);
+    step_vehicle(vp, below, {.throttle = 0.5, .steer = 0.0}, 0.5);
+    CHECK(above.steer_angle < -0.4);
+    CHECK(below.steer_angle < -0.4);
+    CHECK_MSG(std::abs(above.steer_angle - below.steer_angle) < 0.05,
+              "countersteer cliff across vx=2.0: %.3f vs %.3f", above.steer_angle,
+              below.steer_angle);
+
+    // Reverse gear suppresses countersteer assist cleanly.
+    CarState rev = make_rest_state(vp, {}, 0.0);
+    rev.gear = -1;
+    rev.vel = {-5.0, -2.0};
+    step_vehicle(vp, rev, {.steer = 0.0}, 0.5);
+    CHECK_NEAR(rev.steer_angle, 0.0, 1e-6);
+}
+
+TEST_CASE(drift, rev_limiter_cycles_at_clean_cadence_without_chatter) {
+    Simulation s(VehicleParams{}, scen::skidpad());
+    s.step({.toggle_auto = true});
+    int rising_edges = 0;
+    bool prev_cut = false;
+    double max_rpm = 0.0;
+    for (int i = 0; i < 4 * static_cast<int>(Simulation::kHz); ++i) {
+        s.step({.throttle = 1.0});
+        if (i >= 2 * static_cast<int>(Simulation::kHz)) {
+            const bool cut = s.state().limiter_cut_timer > 0.0;
+            if (cut && !prev_cut) ++rising_edges;
+            prev_cut = cut;
+            max_rpm = std::max(max_rpm, s.state().engine_rpm);
+        }
+    }
+    const double hz = static_cast<double>(rising_edges) / 2.0;
+    CHECK_MSG(hz >= 8.0 && hz <= 26.0, "rev limiter frequency %.1f Hz out of realistic range", hz);
+    CHECK(max_rpm <= s.params().engine.limiter_rpm + 250.0 + 1e-6);
+}
+
+TEST_CASE(drift, scoring_preserves_multiplier_across_s_turn_and_scores_high_angle_entry) {
+    const VehicleParams vp{};
+    DriftScore sc{};
+    CarState left = make_rest_state(vp, {}, 0.0);
+    left.vel = {10.0, -5.8};  // -30 deg left drift
+    for (int i = 0; i < 720; ++i) update_drift_score(sc, left, Simulation::kDt, false);  // 3.0 s
+    REQUIRE(sc.multiplier >= 1.5);
+    const double combo_before = sc.combo;
+
+    // 0.35 s straight cross-over (S-turn / manji transition within 1.2 s grace window).
+    CarState straight = make_rest_state(vp, {}, 0.0);
+    straight.vel = {11.0, 0.0};
+    for (int i = 0; i < 84; ++i) update_drift_score(sc, straight, Simulation::kDt, false);
+    CHECK(sc.combo == combo_before);
+    CHECK(sc.multiplier >= 1.5);
+
+    // Resume right drift: multiplier stays >= 1.5x instead of wiping to 1.0x.
+    CarState right = make_rest_state(vp, {}, 0.0);
+    right.vel = {10.0, 5.8};
+    for (int i = 0; i < 24; ++i) update_drift_score(sc, right, Simulation::kDt, false);
+    CHECK(sc.drifting);
+    CHECK(sc.multiplier >= 1.5);
+    CHECK(sc.combo > combo_before);
+
+    // High-angle 82 deg entry at 12 m/s (vl.x = 1.67 < 4.0) must still score as drifting.
+    DriftScore entry{};
+    CarState hi = make_rest_state(vp, {}, 0.0);
+    hi.vel = {1.67, -11.88};
+    update_drift_score(entry, hi, Simulation::kDt, false);
+    CHECK(entry.drifting);
+    CHECK_NEAR(entry.angle_deg, 82.0, 0.5);
+
+    // Full backward spin (150 deg) is not drifting.
+    CarState spun = make_rest_state(vp, {}, 0.0);
+    spun.vel = {-10.0, -5.8};
+    update_drift_score(entry, spun, Simulation::kDt, false);
+    CHECK(!entry.drifting);
+}

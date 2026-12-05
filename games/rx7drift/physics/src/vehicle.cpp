@@ -171,19 +171,28 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw,
             s.shift_timer = e.shift_time;
         }
     }
-    // Arcade reverse: hold brake at a standstill to back up; throttle selects first again.
-    if (s.gear > 0 && brake > 0.1 && throttle < 0.05 && v_local.x < 0.3 && speed < 0.6) {
-        s.gear = -1;
-    } else if (s.gear < 0 && throttle > 0.1 && brake < 0.05 && v_local.x > -0.3 && speed < 0.6) {
-        s.gear = 1;
+    // Arcade reverse (auto mode only): hold brake at a standstill to back up; throttle selects 1st.
+    // In manual mode, Q/E select gears explicitly and W/S always stay throttle/brake.
+    if (!s.manual) {
+        if (s.gear > 0 && brake > 0.1 && throttle < 0.05 && v_local.x < 0.3 && speed < 0.6) {
+            s.gear = -1;
+        } else if (s.gear < 0 && throttle > 0.1 && brake < 0.05 && v_local.x > -0.3 && speed < 0.6) {
+            s.gear = 1;
+        }
+        if (s.gear < 0) std::swap(throttle, brake);
     }
-    if (s.gear < 0) std::swap(throttle, brake);
 
-    const double omega_axle = s.wheel_omega[RL];
+    const double omega_axle = 0.5 * (s.wheel_omega[RL] + s.wheel_omega[RR]);
     const double rear_slip = 0.5 * (std::abs(s.slip_ratio[RL]) + std::abs(s.slip_ratio[RR]));
+    const double rear_comb = 0.5 * (s.combined_slip[RL] + s.combined_slip[RR]);
+    const double beta = body_slip_angle(s);
     if (!s.manual && s.gear > 0 && s.shift_timer <= 0.0) {
         const double shaft_rpm = omega_axle * gear_ratio(e, s.gear) * kRadPerSecToRpm;
-        if (s.gear < 5 && shaft_rpm > e.upshift_rpm && rear_slip < 0.3) {
+        // Hold gear while sliding, wheelspinning, or cycling the rev limiter so auto-shift
+        // never interrupts a drift initiation or mid-corner slide.
+        const bool steady_traction =
+            rear_slip < 0.3 && rear_comb < 1.15 && std::abs(beta) < 0.15 && s.limiter_cut_timer <= 0.0;
+        if (s.gear < 5 && shaft_rpm > e.upshift_rpm && steady_traction) {
             ++s.gear;
             s.shift_timer = e.shift_time;
         } else if (s.gear > 1 && shaft_rpm < e.downshift_rpm) {
@@ -198,28 +207,44 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw,
     // ---------------------------------------------------------------- engine
     const double ratio = gear_ratio(e, s.gear);
     const double shaft_rpm = omega_axle * ratio * kRadPerSecToRpm;
-    const double clutch_target = lerp(e.idle_rpm, e.launch_rpm, throttle);
+    // Pulling the handbrake depresses the clutch so the engine does not fight rear lockup
+    // and stays spooled on throttle for re-engagement on release.
+    const double hb_t = clamp01((handbrake - 0.10) / 0.20);
+    const double clutch_engage = 1.0 - hb_t * hb_t * (3.0 - 2.0 * hb_t);
+    const double free_rpm_cap = lerp(e.launch_rpm, e.redline_rpm - 800.0, 1.0 - clutch_engage);
+    const double clutch_target = lerp(e.idle_rpm, free_rpm_cap, throttle);
     s.clutch_rpm += (clutch_target - s.clutch_rpm) * (1.0 - std::exp(-dt / 0.12));
-    s.engine_rpm = std::clamp(std::max(shaft_rpm, s.clutch_rpm), e.idle_rpm, e.limiter_rpm + 250.0);
+    s.engine_rpm =
+        std::clamp(std::max(shaft_rpm * clutch_engage, s.clutch_rpm), e.idle_rpm, e.limiter_rpm + 250.0);
+
+    if (s.limiter_cut_timer > 0.0) {
+        s.limiter_cut_timer = std::max(0.0, s.limiter_cut_timer - dt);
+    } else if (s.engine_rpm >= e.limiter_rpm) {
+        s.limiter_cut_timer = std::max(e.limiter_cut_time, dt);
+    }
 
     double engine_torque = 0.0;
     if (s.shift_timer > 0.0) {
         s.shift_timer = std::max(0.0, s.shift_timer - dt);
-    } else if (s.engine_rpm < e.limiter_rpm) {
-        engine_torque = engine_torque_curve(e, s.engine_rpm) * throttle;
+    } else {
+        const double cut_scale = (s.limiter_cut_timer > 0.0) ? e.limiter_cut_scale : 1.0;
+        engine_torque = engine_torque_curve(e, s.engine_rpm) * throttle * cut_scale;
         if (shaft_rpm > e.idle_rpm + 300.0) {
             engine_torque -= e.engine_brake_nm * (1.0 - throttle) * (s.engine_rpm / e.redline_rpm);
         }
     }
-    const double axle_torque = engine_torque * ratio * e.drivetrain_efficiency;
+    const double axle_torque = engine_torque * ratio * e.drivetrain_efficiency * clutch_engage;
 
     // ---------------------------------------------------------------- steering
     const double steer_scale =
         lerp(1.0, p.high_speed_steer_scale, std::clamp((speed - 8.0) / 27.0, 0.0, 1.0));
     double steer_target = steer_in * p.max_steer * steer_scale;
-    if (v_local.x > 2.0) {
-        steer_target += p.countersteer_assist * body_slip_angle(s);
-    }
+    // Smooth speed-gated self-alignment (no v_local.x discontinuity across deep drift angles).
+    const double spd_t = clamp01((speed - 1.5) / 3.0);
+    const double spd_gate = spd_t * spd_t * (3.0 - 2.0 * spd_t);
+    const double fwd_t = clamp01((2.53 - std::abs(beta)) / (2.53 - 1.83));  // 105..145 deg fade
+    const double fwd_gate = (s.gear > 0) ? (fwd_t * fwd_t * (3.0 - 2.0 * fwd_t)) : 0.0;
+    steer_target += p.countersteer_assist * spd_gate * fwd_gate * beta;
     steer_target = std::clamp(steer_target, -p.max_steer, p.max_steer);
     s.steer_angle = approach(s.steer_angle, steer_target, p.steer_rate * dt);
 
@@ -294,6 +319,7 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw,
         s.slip_ratio[w] = slip.kappa;
         s.slip_angle[w] = std::atan(slip.tan_alpha);
         s.utilization[w] = f.utilization;
+        s.combined_slip[w] = f.combined_slip;
         s.wheel_angle[w] = wrap_angle(s.wheel_angle[w] + s.wheel_omega[w] * dt);
     }
 
@@ -338,9 +364,17 @@ CarState interpolate(const CarState& a, const CarState& b, double alpha) noexcep
     out.accel_long = lerp(a.accel_long, b.accel_long, t);
     out.accel_lat = lerp(a.accel_lat, b.accel_lat, t);
     out.engine_rpm = lerp(a.engine_rpm, b.engine_rpm, t);
+    out.throttle = lerp(a.throttle, b.throttle, t);
+    out.brake = lerp(a.brake, b.brake, t);
+    out.handbrake = lerp(a.handbrake, b.handbrake, t);
     for (std::size_t w = 0; w < kWheelCount; ++w) {
+        out.wheel_omega[w] = lerp(a.wheel_omega[w], b.wheel_omega[w], t);
         out.wheel_angle[w] = lerp_angle(a.wheel_angle[w], b.wheel_angle[w], t);
         out.load[w] = lerp(a.load[w], b.load[w], t);
+        out.slip_ratio[w] = lerp(a.slip_ratio[w], b.slip_ratio[w], t);
+        out.slip_angle[w] = lerp(a.slip_angle[w], b.slip_angle[w], t);
+        out.utilization[w] = lerp(a.utilization[w], b.utilization[w], t);
+        out.combined_slip[w] = lerp(a.combined_slip[w], b.combined_slip[w], t);
     }
     return out;
 }

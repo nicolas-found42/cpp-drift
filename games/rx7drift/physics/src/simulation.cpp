@@ -7,11 +7,10 @@
 namespace drift {
 
 void update_drift_score(DriftScore& sc, const CarState& s, double dt, bool impact) noexcept {
-    const Vec2 vl = local_velocity(s);
     const double beta = body_slip_angle(s);
     const double beta_deg = std::abs(beta) * 180.0 / kPi;
     const double speed = length(s.vel);
-    sc.angle_deg = (vl.x > 0.0) ? beta_deg : 0.0;
+    sc.angle_deg = (speed > 1.0 && s.gear > 0 && beta_deg < 135.0) ? beta_deg : 0.0;
 
     if (impact) {
         sc.combo = 0.0;
@@ -22,24 +21,30 @@ void update_drift_score(DriftScore& sc, const CarState& s, double dt, bool impac
         return;
     }
 
-    sc.drifting = vl.x > 4.0 && beta_deg > 12.0 && beta_deg < 100.0;
+    // Gate on total speed (not vl.x) so high-angle entries (>70 deg) score properly, with
+    // small angle hysteresis to avoid low-angle boundary flicker.
+    const double min_angle = sc.drifting ? 10.0 : 12.0;
+    sc.drifting = s.gear > 0 && speed > 4.5 && beta_deg > min_angle && beta_deg < 115.0;
     if (sc.drifting) {
         sc.drift_time += dt;
         sc.idle_time = 0.0;
         sc.multiplier = std::min(5.0, 1.0 + 0.5 * std::floor(sc.drift_time / 2.0));
         sc.combo += beta_deg * speed * 0.1 * sc.multiplier * dt;
+    } else if (sc.combo > 0.0) {
+        // Freeze drift_time & multiplier through the 1.2 s transition grace window so S-turn
+        // direction switches keep chaining; reset only on bank-out.
+        sc.idle_time += dt;
+        if (sc.idle_time > 1.2) {
+            sc.total += sc.combo;
+            sc.best_combo = std::max(sc.best_combo, sc.combo);
+            sc.combo = 0.0;
+            sc.multiplier = 1.0;
+            sc.drift_time = 0.0;
+            sc.idle_time = 0.0;
+        }
     } else {
         sc.drift_time = 0.0;
-        if (sc.combo > 0.0) {
-            sc.idle_time += dt;
-            if (sc.idle_time > 1.2) {
-                sc.total += sc.combo;
-                sc.best_combo = std::max(sc.best_combo, sc.combo);
-                sc.combo = 0.0;
-                sc.multiplier = 1.0;
-                sc.idle_time = 0.0;
-            }
-        }
+        sc.multiplier = 1.0;
     }
 }
 
