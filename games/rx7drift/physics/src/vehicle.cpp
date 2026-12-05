@@ -373,7 +373,12 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
     const double tau_b = (boost_target > s.boost) ? tau_spool : e.boost_bov_tau;
     s.boost = clamp01(boost_target + (s.boost - boost_target) * std::exp(-dt / std::max(tau_b, 1e-4)));
 
-    if (s.limiter_cut_timer > 0.0) {
+    // Unloaded (clutch in, or wheels spinning freely) the 1-rotor residual torque out-revs the
+    // cut, so an overshoot past the limiter cuts all fuel and holds the cut until rpm falls back.
+    const bool full_cut = s.engine_rpm >= e.limiter_rpm + std::max(e.limiter_full_cut_rpm, 0.0);
+    if (full_cut) {
+        s.limiter_cut_timer = std::max({s.limiter_cut_timer, e.limiter_cut_time, dt});
+    } else if (s.limiter_cut_timer > 0.0) {
         s.limiter_cut_timer = std::max(0.0, s.limiter_cut_timer - dt);
     } else if (s.engine_rpm >= e.limiter_rpm) {
         s.limiter_cut_timer = std::max(e.limiter_cut_time, dt);
@@ -387,10 +392,13 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
         s.shift_timer = std::max(0.0, s.shift_timer - dt);
         engine_torque = -0.45 * e.engine_brake_nm * (s.engine_rpm / e.redline_rpm);
     } else {
-        const double cut_scale = (s.limiter_cut_timer > 0.0) ? e.limiter_cut_scale : 1.0;
+        const double cut_scale =
+            full_cut ? 0.0 : ((s.limiter_cut_timer > 0.0) ? e.limiter_cut_scale : 1.0);
         engine_torque = t_full * throttle * cut_scale;
         if (s.engine_rpm > e.idle_rpm + 250.0) {
-            engine_torque -= e.engine_brake_nm * (1.0 - throttle) * (s.engine_rpm / e.redline_rpm);
+            // With every rotor cut, rotor friction remains even at wide-open throttle.
+            const double drag_share = full_cut ? std::max(0.6, 1.0 - throttle) : (1.0 - throttle);
+            engine_torque -= e.engine_brake_nm * drag_share * (s.engine_rpm / e.redline_rpm);
         }
     }
 

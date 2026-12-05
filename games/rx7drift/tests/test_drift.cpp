@@ -202,6 +202,22 @@ TEST_CASE(drift, rev_limiter_cycles_at_clean_cadence_without_chatter) {
     CHECK(max_rpm <= s.params().engine.limiter_rpm + 250.0 + 1e-6);
 }
 
+TEST_CASE(drift, rev_limiter_holds_an_unloaded_engine_below_the_hard_clamp) {
+    Simulation s(VehicleParams{}, scen::skidpad());
+    const EngineParams& e = s.params().engine;
+    scen::run(s, {.throttle = 1.0, .clutch = 1.0}, 0.5);
+    double min_rpm = 1e9;
+    double max_rpm = 0.0;
+    for (int i = 0; i < static_cast<int>(Simulation::kHz) / 2; ++i) {
+        s.step({.throttle = 1.0, .clutch = 1.0});
+        min_rpm = std::min(min_rpm, s.state().engine_rpm);
+        max_rpm = std::max(max_rpm, s.state().engine_rpm);
+    }
+    CHECK_MSG(max_rpm < e.limiter_rpm + 150.0, "free-rev max %.0f rpm", max_rpm);
+    CHECK_MSG(min_rpm > e.limiter_rpm - 600.0, "free-rev min %.0f rpm", min_rpm);
+    CHECK(std::abs(local_velocity(s.state()).x) < 0.05);  // declutched: the car stays put
+}
+
 TEST_CASE(drift, scoring_preserves_multiplier_across_s_turn_and_scores_high_angle_entry) {
     const VehicleParams vp{};
     DriftScore sc{};

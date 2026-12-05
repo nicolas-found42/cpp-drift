@@ -19,6 +19,7 @@ struct EngineParams {
     double limiter_rpm{8400.0};
     double limiter_cut_time{0.025};   ///< s of soft-cut limiter pulse (~16-24 Hz cadence)
     double limiter_cut_scale{0.25};   ///< residual torque fraction during rotary cut (1-rotor cut)
+    double limiter_full_cut_rpm{100.0};  ///< overshoot past limiter_rpm where all fuel is cut
     double upshift_rpm{7700.0};
     double downshift_rpm{3300.0};
     double shift_time{0.16};          ///< s of torque cut per shift
