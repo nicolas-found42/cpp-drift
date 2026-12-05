@@ -83,9 +83,9 @@ TEST_CASE(timestep, interpolation_is_exact_at_endpoints_and_wraps_yaw_shortest_w
     CHECK_NEAR(m.pos.x, 2.0, 1e-12);
     CHECK_NEAR(m.pos.y, 0.0, 1e-12);
     CHECK(std::abs(m.yaw) > 3.1);  // near +-pi, not swinging through 0
-    CHECK(interpolate(a, b, 0.0).pos == a.pos);
-    CHECK(interpolate(a, b, 1.0).pos == b.pos);
-    CHECK(interpolate(a, b, std::nan("")).pos == b.pos);
+    CHECK(interpolate(a, b, 0.0) == a);
+    CHECK(interpolate(a, b, 1.0) == b);
+    CHECK(interpolate(a, b, std::nan("")) == b);
 }
 
 TEST_CASE(timestep, interpolation_blends_wheel_omega_slip_and_controls) {

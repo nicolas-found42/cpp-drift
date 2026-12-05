@@ -280,6 +280,10 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
     const double handbrake = clamp01(std::isfinite(raw.handbrake) ? raw.handbrake : 0.0);
     const double clutch_in = clamp01(std::isfinite(raw.clutch) ? raw.clutch : 0.0);
     const double steer_in = std::clamp(std::isfinite(raw.steer) ? raw.steer : 0.0, -1.0, 1.0);
+    std::array<double, kWheelCount> grip{};
+    for (std::size_t w = 0; w < kWheelCount; ++w) {
+        grip[w] = std::isfinite(surface_grip[w]) ? std::clamp(surface_grip[w], 0.0, 2.0) : 1.0;
+    }
 
     const Vec2 v_local = local_velocity(s);
     const double speed = length(s.vel);
@@ -406,7 +410,7 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
     const double static_front = p.mass * kGravity * p.cg_to_rear() / p.wheelbase;
     const double front_load_ratio =
         (static_front > 1.0) ? ((s.load[FL] + s.load[FR]) / static_front) : 1.0;
-    const double front_grip = 0.5 * (surface_grip[FL] + surface_grip[FR]);
+    const double front_grip = 0.5 * (grip[FL] + grip[FR]);
     const double sat_weight =
         std::clamp(0.75 + 0.25 * front_load_ratio, 0.60, 1.18) * std::clamp(front_grip, 0.70, 1.10);
     steer_target += p.countersteer_assist * sat_weight * spd_gate * fwd_gate * beta;
@@ -451,7 +455,7 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
         Slip slip0 =
             compute_slip(v_wheel[w].x, v_wheel[w].y, s.wheel_omega[w] * p.wheel_radius, tp);
         slip0.tan_alpha = relaxed_tan_alpha[w];
-        const TireForce f0 = compute_tire_force(slip0, s.load[w], tp, surface_grip[w]);
+        const TireForce f0 = compute_tire_force(slip0, s.load[w], tp, grip[w]);
         contact[w] = {f0.kx_secant, v_wheel[w].x, slip0.denom};
     }
 
@@ -538,7 +542,10 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
             case DiffType::Spool: t_lock_cap = 1e9; break;
             case DiffType::TwoWayLsd:
             case DiffType::OnePointFiveWayLsd: {
-                const double ramp = (axle_torque >= 0.0) ? p.diff.accel_lock : p.diff.decel_lock;
+                // Positive drive in forward (ratio > 0) gives axle_torque >= 0; in reverse
+                // (ratio < 0) it gives axle_torque <= 0, so axle_torque * ratio >= 0 handles both.
+                const double ramp =
+                    (axle_torque * ratio >= 0.0) ? p.diff.accel_lock : p.diff.decel_lock;
                 t_lock_cap = std::max(0.0, p.diff.preload_nm) + std::max(0.0, ramp) * std::abs(axle_torque);
                 break;
             }
@@ -546,9 +553,9 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
                 const double tbr = std::max(p.diff.torsen_tbr, 1.0);
                 const double k_t = (tbr - 1.0) / (2.0 * (tbr + 1.0));
                 const double fx_l = effective_mu(s.load[RL], p.tire_rear) * p.tire_rear.mu_long_scale *
-                                    std::max(0.0, surface_grip[RL]) * s.load[RL];
+                                    grip[RL] * s.load[RL];
                 const double fx_r = effective_mu(s.load[RR], p.tire_rear) * p.tire_rear.mu_long_scale *
-                                    std::max(0.0, surface_grip[RR]) * s.load[RR];
+                                    grip[RR] * s.load[RR];
                 const double traction_cap = 0.5 * (tbr - 1.0) * std::min(fx_l, fx_r) * p.wheel_radius;
                 t_lock_cap = std::min(k_t * std::abs(axle_torque), traction_cap);
                 break;
@@ -611,7 +618,7 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
         const TireParams& tp = (w < 2) ? p.tire_front : p.tire_rear;
         Slip slip = compute_slip(v_wheel[w].x, v_wheel[w].y, s.wheel_omega[w] * p.wheel_radius, tp);
         slip.tan_alpha = relaxed_tan_alpha[w];
-        TireForce f = compute_tire_force(slip, s.load[w], tp, surface_grip[w]);
+        TireForce f = compute_tire_force(slip, s.load[w], tp, grip[w]);
         // Load-scaled low-speed carcass damping fades cleanly to zero above 2 m/s (or sliding
         // sideways above 1.5 m/s) so creeping standstill decays monotonically without ringing.
         const double damp_vx = 1.0 - clamp01(std::abs(v_wheel[w].x) / 2.0);
@@ -619,7 +626,7 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
         const double low_damp = damp_vx * damp_vx * damp_vy;
         if (low_damp > 0.0 && s.load[w] > 0.0) {
             const double fy_damp = -5.0 * s.load[w] * low_damp * v_wheel[w].y;
-            const double max_fy = effective_mu(s.load[w], tp) * std::max(0.0, surface_grip[w]) * s.load[w];
+            const double max_fy = effective_mu(s.load[w], tp) * grip[w] * s.load[w];
             f.fy = std::clamp(f.fy + fy_damp, -max_fy, max_fy);
         }
         const double delta = (w < 2) ? s.front_steer[w] : 0.0;
@@ -681,6 +688,8 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
 
 CarState interpolate(const CarState& a, const CarState& b, double alpha) noexcept {
     const double t = clamp01(std::isfinite(alpha) ? alpha : 1.0);
+    if (t <= 0.0) return a;
+    if (t >= 1.0) return b;
     CarState out = b;
     out.pos = lerp(a.pos, b.pos, t);
     out.yaw = lerp_angle(a.yaw, b.yaw, t);
@@ -696,6 +705,7 @@ CarState interpolate(const CarState& a, const CarState& b, double alpha) noexcep
     out.inst_accel_lat = lerp(a.inst_accel_lat, b.inst_accel_lat, t);
     out.sat_nm = lerp(a.sat_nm, b.sat_nm, t);
     out.engine_rpm = lerp(a.engine_rpm, b.engine_rpm, t);
+    out.clutch_rpm = lerp(a.clutch_rpm, b.clutch_rpm, t);
     out.boost = lerp(a.boost, b.boost, t);
     out.clutch_engage = lerp(a.clutch_engage, b.clutch_engage, t);
     out.diff_lock_nm = lerp(a.diff_lock_nm, b.diff_lock_nm, t);
@@ -710,6 +720,7 @@ CarState interpolate(const CarState& a, const CarState& b, double alpha) noexcep
         out.slip_angle[w] = lerp(a.slip_angle[w], b.slip_angle[w], t);
         out.utilization[w] = lerp(a.utilization[w], b.utilization[w], t);
         out.combined_slip[w] = lerp(a.combined_slip[w], b.combined_slip[w], t);
+        out.tire_deflection_y[w] = lerp(a.tire_deflection_y[w], b.tire_deflection_y[w], t);
     }
     return out;
 }

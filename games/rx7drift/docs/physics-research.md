@@ -213,7 +213,7 @@ Let $T_{\text{in}}$ be ring-gear input torque ($T_L + T_R = T_{\text{in}}$) and 
 Instead of a stiff explicit `tanh(d_omega)` clutch torque (which oscillates when locked at 240 Hz), solve the two rear wheel equations $(\omega_L, \omega_R)$ **exactly in closed form** per step using a stick-slip constraint (analogous to Erin Catto's Coulomb friction clamp):
 1. First compute the **locked-diff trial speed** $\omega_{\text{lock}}$ (same 1-DOF backward-Euler formula as current `solve_wheel_speed`, with both rear contacts and total rear inertia $I_{RL} + I_{RR}$).
 2. Back-solve the internal torque $T_{\text{lock,req}}$ required to keep $\omega_L = \omega_R = \omega_{\text{lock}}$:
-   $$T_{\text{lock,req}} = \frac{1}{2}\Big[ (T_{\text{tire},R}(\omega_{\text{lock}}) - T_{\text{tire},L}(\omega_{\text{lock}})) + (T_{\text{brake},R} - T_{\text{brake},L}) + \frac{I_w}{\Delta t}(\omega_{R,0} - \omega_{L,0}) \Big]$$
+   $$T_{\text{lock,req}} = \frac{1}{2}\Big[ (T_{\text{tire},R}(\omega_{\text{lock}}) - T_{\text{tire},L}(\omega_{\text{lock}})) + (T_{\text{brake},R} - T_{\text{brake},L}) + \frac{I_w}{\Delta t}(\omega_{L,0} - \omega_{R,0}) \Big]$$
 3. Clamp $T_{\text{lock}} = \operatorname{clamp}(T_{\text{lock,req}},\; -T_{\text{lock,cap}},\; +T_{\text{lock,cap}})$.
    - If $|T_{\text{lock,req}}| \le T_{\text{lock,cap}}$: the clutch packs **stick** cleanly with $\omega_L = \omega_R = \omega_{\text{lock}}$ (zero chatter!).
    - Otherwise: the clutch packs **slip** at exact torque $\pm T_{\text{lock,cap}}$, and each rear wheel solves independently via `solve_wheel_speed` with drive torque $\frac{1}{2}T_{\text{in}} \mp T_{\text{lock}}$!

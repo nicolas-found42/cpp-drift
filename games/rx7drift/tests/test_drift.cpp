@@ -1,6 +1,7 @@
 // (2b) Drift behaviour: peak-grip saturation into oversteer, sustainable slides, counter-steer
 // recovery, handbrake initiation and ABS.
 #include <cmath>
+#include <limits>
 
 #include "scenarios.hpp"
 #include "testing.hpp"
@@ -381,4 +382,83 @@ TEST_CASE(drift, trail_braking_and_scandinavian_flick_initiate_rotation) {
     CHECK_MSG(roll_fk > roll_od + 0.5, "2nd-order flick roll %.2f vs overdamped %.2f", roll_fk,
               roll_od);
     CHECK(peak_fk > peak_od);
+}
+
+TEST_CASE(drift, lsd_variants_reverse_boost_valley_and_nan_surface_resilience) {
+    // 1.5-Way LSD locks lighter under overrun deceleration than 2-Way LSD.
+    auto decel_turn = [](DiffType dt) {
+        VehicleParams p{};
+        p.diff = make_diff_preset(dt);
+        Simulation s(p, scen::skidpad());
+        scen::cruise_to(s, 14.0, 5.0);
+        scen::run(s, {.throttle = 0.0, .steer = 1.0, .analog_steer = true}, 0.8);
+        return s.state();
+    };
+    const CarState lsd2 = decel_turn(DiffType::TwoWayLsd);
+    const CarState lsd15 = decel_turn(DiffType::OnePointFiveWayLsd);
+    CHECK(std::abs(lsd15.diff_lock_nm) < std::abs(lsd2.diff_lock_nm));
+
+    // Split-mu (RL on 0.05 ice, RR on 1.0 concrete): 2-Way preload beats Torsen traction collapse.
+    auto split_mu = [](DiffType dt) {
+        VehicleParams p{};
+        p.diff = make_diff_preset(dt);
+        CarState s = make_rest_state(p, {}, 0.0);
+        s.vel = {8.0, 0.0};
+        for (double& w : s.wheel_omega) w = 8.0 / p.wheel_radius;
+        s.engine_rpm = 3800.0;
+        for (int i = 0; i < 60; ++i) {
+            step_vehicle(p, s, {.throttle = 1.0}, Simulation::kDt, {1.0, 1.0, 0.05, 1.0});
+        }
+        return s;
+    };
+    CHECK(split_mu(DiffType::TwoWayLsd).vel.x > split_mu(DiffType::Torsen).vel.x + 0.05);
+
+    // Reverse acceleration uses accel_lock (not decel_lock) and handbrake locks rears cleanly.
+    {
+        VehicleParams p{};
+        p.diff = make_diff_preset(DiffType::OnePointFiveWayLsd);
+        CarState c = make_rest_state(p, {}, 0.0);
+        c.gear = -1;
+        c.manual = true;
+        c.vel = {-4.0, 0.0};
+        for (double& w : c.wheel_omega) w = -4.0 / p.wheel_radius;
+        c.engine_rpm = 3600.0;
+        // Split-mu in reverse (RL=0.15, RR=1.0) under WOT forces diff to hit accel_lock cap.
+        for (int i = 0; i < 30; ++i) {
+            step_vehicle(p, c, {.throttle = 1.0}, Simulation::kDt, {1.0, 1.0, 0.15, 1.0});
+        }
+        // Reverse accel lock cap exceeds preload + decel_lock * |axle_torque|.
+        CHECK(std::abs(c.diff_lock_nm) > 250.0);
+        for (int i = 0; i < 120; ++i) {
+            step_vehicle(p, c, {.throttle = 1.0, .handbrake = 1.0}, Simulation::kDt);
+        }
+        CHECK(std::abs(c.wheel_omega[RL]) < 0.5);
+    }
+
+    // Sequential 4,500 rpm transition valley (~13% dip between 3,500 and 5,800 rpm).
+    auto steady_boost = [](double rpm) {
+        VehicleParams p{};
+        CarState c = make_rest_state(p, {}, 0.0);
+        c.gear = 3;
+        for (int i = 0; i < 480; ++i) {
+            c.engine_rpm = rpm;
+            step_vehicle(p, c, {.throttle = 1.0, .clutch = 1.0}, Simulation::kDt);
+        }
+        return c.boost;
+    };
+    const double b35 = steady_boost(3500.0);
+    const double b45 = steady_boost(4500.0);
+    const double b58 = steady_boost(5800.0);
+    CHECK(b35 > b45 + 0.08 && b58 > b45 + 0.08);
+
+    // NaN/Inf surface_grip and ControlInput stay strictly finite without resetting healthy motion.
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    VehicleParams vp{};
+    CarState st = make_rest_state(vp, {5.0, 2.0}, 0.3);
+    st.vel = {6.0, 0.0};
+    step_vehicle(vp, st, {.throttle = 0.5, .steer = 0.2, .analog_steer = true}, Simulation::kDt,
+                 {nan, inf, -inf, 1.0});
+    CHECK(is_finite(st.pos) && is_finite(st.vel) && std::isfinite(st.sat_nm) &&
+          std::isfinite(st.boost) && length(st.vel) > 5.0);
 }
