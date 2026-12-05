@@ -151,7 +151,7 @@ This brackets the `physics-research.md` value of 0.14–0.18 kg·m² for stock. 
 
 ## 7. Comparison with Our Model
 
-**Model as read from the worktree.** Note that `EngineParams` in this worktree has `idle_rpm = 950` and `limiter_rpm = 8400` (`vehicle.hpp:16,19`), not the 850 / 8,500 in the brief. With the clutch disengaged and throttle 0, `step_vehicle` applies two drag terms:
+**Model as read from the worktree at `5f506c3`, before the retune.** Note that `EngineParams` in this worktree has `idle_rpm = 950` and `limiter_rpm = 8400` (`vehicle.hpp:16,19`), not the 850 / 8,500 in the brief. With the clutch disengaged and throttle 0, `step_vehicle` applies two drag terms:
 - `−engine_brake_nm·(1−throttle)·N/redline`, only when $N >$ idle + 250 (`vehicle.cpp:398-401`);
 - `free_drag = −0.6·engine_brake_nm·N/redline` whenever $N >$ idle (`vehicle.cpp:540-542`).
 
@@ -172,6 +172,8 @@ So free-rev drag is $1.6 \times 28 \times N/8000 = 44.8\,N/8000$ N·m above 1,20
 ## 8. Recommendation
 
 Confidence: **medium** below 3,000 rpm (measured, converted), **low** at 6,000 rpm (one secondary-reported firing datum), **none** at 8,000 rpm (extrapolation).
+
+**Applied (`6c01676`, `c63e962`).** Recommendation 2 is used only where the engine is declutched outside a gear change: `free_rev_drag_nm = 23.5` and `free_rev_drag_per_rpm = 0.00296` (`vehicle.hpp`), ramped in over the 250 rpm above idle. Measured: 8,000 rpm to idle in 2.0 s (was 4.2 s). In-gear engine braking (`engine_brake_nm`) and the drag during the 160 ms shift window are unchanged. Applying the same curve there would roughly triple in-gear drag at 3,000 rpm and change drift handling, so that is left as a decision for the author.
 
 1. **Use one drag curve for both clutch states**: the same $T_{\text{drag}}(N)$ in gear and in free-rev, scaled by closed-throttle fraction. Drop the extra `0.6 × engine_brake_nm` free-rev term. This is a physics-consistency fix, not a source-driven magnitude change.
 2. **Change the shape to affine:** $T_{\text{drag}}(N) = a + b\,N$, with $a \approx 23.5$ N·m and $b \approx 0.00296$ N·m/rpm (§4.4). That is ≈ 26 / 32 / 41 / 47 N·m at 1,000 / 3,000 / 6,000 / 8,000 rpm. If adopting it, phase the constant term in above idle (e.g. ramp over idle → idle + 250 rpm) so the idle governor (`vehicle.cpp:537-539`) is not fighting a 26 N·m step. That ramp is a game-design choice, not a sourced one.
