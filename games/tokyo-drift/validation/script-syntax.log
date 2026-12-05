@@ -1,0 +1,2 @@
+COMMAND: bash -n scripts/validate-macos.sh
+EXIT: 0

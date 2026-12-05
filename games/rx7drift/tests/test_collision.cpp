@@ -1,0 +1,237 @@
+// (3) Pillar and wall collision: oriented detection, MTV, impulses, anti-tunneling, reset.
+#include <cmath>
+
+#include "scenarios.hpp"
+#include "testing.hpp"
+
+using namespace drift;
+
+namespace {
+
+const VehicleParams kP{};
+
+OBB car_at(Vec2 c, double yaw) { return OBB{c, {kP.half_length, kP.half_width}, yaw}; }
+OBB pillar_at(Vec2 c) { return OBB{c, {0.45, 0.45}, 0.0}; }
+
+/// Smallest distance the car must move along `dir` to stop overlapping (bisection).
+double separation_along(const OBB& car, const OBB& obs, Vec2 dir) {
+    double lo = 0.0;
+    double hi = 20.0;
+    for (int i = 0; i < 80; ++i) {
+        const double mid = 0.5 * (lo + hi);
+        OBB moved = car;
+        moved.center += dir * mid;
+        if (collide_obb_obb(moved, obs).hit) lo = mid; else hi = mid;
+    }
+    return hi;
+}
+
+Garage single_pillar_garage() {
+    Garage g = scen::skidpad();
+    g.obstacles.push_back({pillar_at({0.0, 0.0}), ObstacleKind::Pillar});
+    g.spawn_pos = {-10.0, 0.0};
+    return g;
+}
+
+double max_penetration(const Garage& g, const OBB& car) {
+    const Contact c = deepest_contact(g, car);
+    return c.hit ? c.depth : 0.0;
+}
+
+}  // namespace
+
+TEST_CASE(collision, separated_and_touching_boxes_do_not_collide) {
+    CHECK(!collide_obb_obb(car_at({0, 0}, 0.0), pillar_at({5.0, 0.0})).hit);
+    CHECK(!collide_obb_obb(car_at({0, 0}, 0.0), pillar_at({kP.half_length + 0.45, 0.0})).hit);
+    CHECK(!collide_obb_obb(car_at({0, 0}, 0.3), pillar_at({0.0, 2.5})).hit);
+}
+
+TEST_CASE(collision, axis_aligned_overlap_gives_exact_mtv) {
+    const Contact c = collide_obb_obb(car_at({0, 0}, 0.0), pillar_at({kP.half_length + 0.30, 0.0}));
+    REQUIRE(c.hit);
+    CHECK_NEAR(c.depth, 0.15, 1e-12);
+    CHECK_NEAR(c.normal.x, -1.0, 1e-12);  // pushes the car away from the pillar
+    CHECK_NEAR(c.normal.y, 0.0, 1e-12);
+    CHECK_NEAR(c.point.x, kP.half_length, 1e-9);
+    CHECK_NEAR(c.point.y, 0.0, 1e-9);
+}
+
+TEST_CASE(collision, oriented_car_mtv_is_minimal_and_separating) {
+    scen::Lcg rng{};
+    int hits = 0;
+    for (int trial = 0; trial < 400; ++trial) {
+        const double yaw = (rng.next01() - 0.5) * kTau;
+        const Vec2 c{(rng.next01() - 0.5) * 5.0, (rng.next01() - 0.5) * 3.0};
+        const OBB car = car_at(c, yaw);
+        const OBB obs = pillar_at({0.0, 0.0});
+        const Contact k = collide_obb_obb(car, obs);
+        if (!k.hit) continue;
+        ++hits;
+        CHECK_NEAR(length(k.normal), 1.0, 1e-12);
+        OBB pushed = car;
+        pushed.center += k.normal * (k.depth + 1e-9);
+        CHECK(!collide_obb_obb(pushed, obs).hit);  // separating
+        OBB short_push = car;
+        short_push.center += k.normal * (k.depth * 0.95);
+        CHECK(collide_obb_obb(short_push, obs).hit);  // not overshooting
+        // Minimal: no other direction separates with a shorter translation.
+        for (int d = 0; d < 32; ++d) {
+            const double a = kTau * static_cast<double>(d) / 32.0;
+            CHECK(separation_along(car, obs, heading_vec(a)) >= k.depth - 1e-6);
+        }
+    }
+    CHECK(hits > 100);
+}
+
+TEST_CASE(collision, rotated_car_vs_perimeter_wall) {
+    const Wall west{{1.0, 0.0}, -42.0};
+    const double yaw = 0.5;
+    OBB car = car_at({-41.0, 0.0}, yaw);
+    double min_x = 1e9;
+    for (const Vec2& p : car.corners()) min_x = std::min(min_x, p.x);
+    const Contact c = collide_obb_wall(car, west);
+    REQUIRE(c.hit);
+    CHECK_NEAR(c.depth, -42.0 - min_x, 1e-12);
+    CHECK_NEAR(c.normal.x, 1.0, 1e-15);
+    CHECK_NEAR(c.point.x, min_x, 1e-12);
+    car.center += c.normal * c.depth;
+    CHECK(!collide_obb_wall(car, west).hit);
+    CHECK(!collide_obb_wall(car_at({0.0, 0.0}, yaw), west).hit);
+}
+
+TEST_CASE(collision, garage_layout_is_consistent) {
+    const Garage g = make_tokyo_garage();
+    CHECK(g.obstacles.size() >= 17);
+    CHECK(g.walls.size() == 4);
+    CHECK(is_clear(g, car_at(g.spawn_pos, g.spawn_yaw)));
+    for (const Obstacle& o : g.obstacles) {
+        for (const Vec2& p : o.box.corners()) {
+            CHECK(p.x > g.min_x && p.x < g.max_x && p.y > g.min_y && p.y < g.max_y);
+        }
+        CHECK(!is_clear(g, car_at(o.box.center, 0.7)));  // driving onto any obstacle collides
+    }
+}
+
+TEST_CASE(collision, head_on_wall_impulse_applies_restitution) {
+    RigidBody2D body{};
+    body.pos = {-41.0 + kP.half_length - 0.05, 0.0};
+    body.vel = {-20.0, 0.0};
+    body.inv_mass = 1.0 / kP.mass;
+    body.inv_inertia = 1.0 / kP.yaw_inertia;
+    const Contact c = collide_obb_wall(car_at(body.pos, kPi), Wall{{1.0, 0.0}, -41.0});
+    REQUIRE(c.hit);
+    const ImpulseResult r = apply_contact_impulse(body, c, 0.25, 0.3);
+    CHECK_NEAR(body.vel.x, 0.25 * 20.0, 1e-9);
+    CHECK_NEAR(body.vel.y, 0.0, 1e-9);
+    CHECK_NEAR(body.yaw_rate, 0.0, 1e-9);  // symmetric face contact -> no spin
+    CHECK_NEAR(r.normal_impulse, kP.mass * 20.0 * 1.25, 1e-6);
+    // Separating contact: no further impulse.
+    const ImpulseResult again = apply_contact_impulse(body, c, 0.25, 0.3);
+    CHECK(again.normal_impulse == 0.0);
+}
+
+TEST_CASE(collision, glancing_and_offset_hits_deflect_without_gaining_energy) {
+    scen::Lcg rng{};
+    for (int trial = 0; trial < 200; ++trial) {
+        RigidBody2D b{};
+        b.inv_mass = 1.0 / kP.mass;
+        b.inv_inertia = 1.0 / kP.yaw_inertia;
+        b.pos = {(rng.next01() - 0.5) * 4.0, 2.3};
+        const double ang = -0.1 - rng.next01() * 1.4;  // heading down toward the pillar row
+        b.vel = heading_vec(ang) * (5.0 + 40.0 * rng.next01());
+        b.yaw_rate = (rng.next01() - 0.5) * 2.0;
+        const OBB car = car_at(b.pos, (rng.next01() - 0.5) * kTau);
+        const Contact c = collide_obb_obb(car, pillar_at({0.0, 0.0}));
+        if (!c.hit) continue;
+        const auto energy = [&](const RigidBody2D& x) {
+            return 0.5 * length_sq(x.vel) / x.inv_mass +
+                   0.5 * x.yaw_rate * x.yaw_rate / x.inv_inertia;
+        };
+        const Vec2 r = c.point - b.pos;
+        const double vn0 = dot(b.vel + cross(b.yaw_rate, r), c.normal);
+        const double e0 = energy(b);
+        apply_contact_impulse(b, c, 0.25, 0.3);
+        const double vn1 = dot(b.vel + cross(b.yaw_rate, r), c.normal);
+        CHECK(energy(b) <= e0 * (1.0 + 1e-12));
+        if (vn0 < 0.0) CHECK(vn1 >= -1e-9);  // contact point no longer approaching
+    }
+}
+
+TEST_CASE(collision, high_speed_sweep_prevents_tunneling_through_pillar) {
+    // 300 m/s with a 1/30 s step = 10 m per step: far more than the 0.9 m pillar.
+    auto launch = [](bool sweep) {
+        Simulation s(VehicleParams{}, single_pillar_garage());
+        s.set_sweep_enabled(sweep);
+        CarState c = s.state();
+        c.pos = {-4.0, 0.0};
+        c.vel = {300.0, 0.0};
+        s.set_state(c);
+        s.step_dt({}, 1.0 / 30.0);
+        return s;
+    };
+    const Simulation unswept = launch(false);
+    CHECK(unswept.state().pos.x > 2.0);  // control: without the sweep it passes straight through
+    const Simulation swept = launch(true);
+    CHECK(swept.state().pos.x < 0.0);    // stopped on the near side
+    CHECK(swept.state().vel.x < 0.0);    // and deflected back by the impulse
+    CHECK(swept.last_impact_impulse() > 0.0);
+    CHECK(max_penetration(swept.garage(), swept.car_box(swept.state())) < 1e-6);
+}
+
+TEST_CASE(collision, full_speed_pillar_strike_at_fixed_rate_does_not_tunnel) {
+    for (const double y_off : {0.0, 0.6, -1.1}) {
+        Simulation s(VehicleParams{}, single_pillar_garage());
+        CarState c = s.state();
+        c.pos = {-12.0, y_off};
+        c.vel = {75.0, 0.0};  // 270 km/h
+        s.set_state(c);
+        for (int i = 0; i < 120; ++i) {
+            s.step({});
+            CHECK(max_penetration(s.garage(), s.car_box(s.state())) < 1e-6);
+        }
+        CHECK(s.state().pos.x < 0.0);
+    }
+}
+
+TEST_CASE(collision, random_driving_never_penetrates_or_escapes_the_garage) {
+    Simulation s;
+    scen::Lcg rng{};
+    ControlInput in{};
+    int impacts = 0;
+    for (int i = 0; i < static_cast<int>(90.0 * Simulation::kHz); ++i) {
+        if (i % 60 == 0) {
+            in.throttle = rng.next01() < 0.75 ? 1.0 : 0.0;
+            in.brake = rng.next01() < 0.1 ? 1.0 : 0.0;
+            in.steer = std::round((rng.next01() - 0.5) * 2.0);
+            in.handbrake = rng.next01() < 0.08 ? 1.0 : 0.0;
+        }
+        s.step(in);
+        const CarState& c = s.state();
+        REQUIRE(is_finite(c.pos));
+        CHECK(max_penetration(s.garage(), s.car_box(c)) < 1e-6);
+        CHECK(c.pos.x > s.garage().min_x && c.pos.x < s.garage().max_x);
+        CHECK(c.pos.y > s.garage().min_y && c.pos.y < s.garage().max_y);
+        if (s.last_impact_impulse() > 0.0) ++impacts;
+    }
+    CHECK(impacts > 0);  // the fuzz really exercised collisions
+}
+
+TEST_CASE(collision, reset_restores_pristine_state_after_a_crash) {
+    const Simulation fresh;
+    Simulation s;
+    scen::run(s, {.throttle = 1.0, .steer = 0.4}, 12.0);  // drive into things
+    REQUIRE(!(s == fresh));
+    s.reset();
+    CHECK(s == fresh);
+    CHECK(s.state() == s.previous());
+    CHECK(s.ticks() == 0);
+    CHECK(s.last_impact_impulse() == 0.0);
+    CHECK(s.score() == DriftScore{});
+    CHECK(is_clear(s.garage(), s.car_box(s.state())));
+    // After a reset, replays are bit-identical to a fresh simulation.
+    Simulation a = s;
+    Simulation b = fresh;
+    scen::run(a, {.throttle = 1.0, .steer = -0.3}, 5.0);
+    scen::run(b, {.throttle = 1.0, .steer = -0.3}, 5.0);
+    CHECK(a == b);
+}

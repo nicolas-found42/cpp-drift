@@ -1,0 +1,13 @@
+-- The CXX compiler identification is GNU 14.2.0
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: /usr/bin/c++ - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+-- Performing Test DRIFT_HAS_STD_CXX26
+-- Performing Test DRIFT_HAS_STD_CXX26 - Success
+-- Required C++26 mode verified: -std=c++26
+-- Headless mode: no SDL2, Metal, frameworks, or window server required
+-- Configuring done (0.2s)
+-- Generating done (0.0s)
+-- Build files have been written to: /workspace/scratch/95fd0d5b6101/tokyo-drift-metal/build/release

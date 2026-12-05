@@ -1,0 +1,118 @@
+// renderer.hpp — Metal renderer (metal-cpp) drawing into SDL2's CAMetalLayer.
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include <Foundation/Foundation.hpp>
+#include <Metal/Metal.hpp>
+#include <QuartzCore/QuartzCore.hpp>
+
+#include "drift/garage.hpp"
+#include "drift/vehicle.hpp"
+#include "hud.hpp"
+#include "mathx.hpp"
+#include "meshgen.hpp"
+
+namespace gfx {
+
+inline constexpr int kMaxLights = 16;
+
+/// Matches `struct FrameUniforms` in MSL (400 bytes).
+struct alignas(16) FrameUniforms {
+    float view_proj[16];
+    float camera_pos[4];
+    float fog[4];
+    float head_pos[4];
+    float head_dir[4];
+    float params[4];
+    float lights[kMaxLights][4];
+};
+static_assert(sizeof(FrameUniforms) == 400, "FrameUniforms must match MSL");
+
+/// Matches `struct ObjectUniforms` in MSL (80 bytes).
+struct alignas(16) ObjectUniforms {
+    float model[16];
+    float tint[4];
+};
+static_assert(sizeof(ObjectUniforms) == 80, "ObjectUniforms must match MSL");
+
+struct HudUniforms {
+    float viewport[2];
+    float pad[2];
+};
+
+/// Everything the renderer needs for one frame. Pointers are borrowed for the call only.
+struct RenderFrame {
+    FrameUniforms frame{};
+    M4 car_body{};                        ///< body transform (includes pitch/roll)
+    M4 car_ground{};                      ///< ground-plane transform (shadow)
+    std::array<M4, 4> wheels{};           ///< per-wheel transforms (steer + spin)
+    const std::vector<Vertex>* skids{nullptr};
+    const std::vector<Vertex>* smoke{nullptr};
+    const HudBatch* hud{nullptr};
+    float clear_rgb[3]{0.010f, 0.011f, 0.013f};
+};
+
+class Renderer {
+public:
+    Renderer() = default;
+    Renderer(const Renderer&) = delete;
+    Renderer& operator=(const Renderer&) = delete;
+    ~Renderer() { shutdown(); }
+
+    /// Binds the device to SDL's CAMetalLayer, compiles the embedded MSL and uploads the
+    /// procedural meshes. On failure returns false and fills `error`.
+    bool init(CA::MetalLayer* layer, const drift::Garage& garage, const drift::VehicleParams& car,
+              std::string& error);
+    void shutdown();
+
+    /// Keep the layer's drawable and the depth buffer at the window's pixel size (Retina-aware;
+    /// called every frame, cheap when unchanged).
+    void set_drawable_size(std::uint32_t width, std::uint32_t height);
+    std::uint32_t width() const { return width_; }
+    std::uint32_t height() const { return height_; }
+
+    /// Encodes and presents one frame. Returns false when no drawable was available.
+    bool render(const RenderFrame& f);
+
+private:
+    static constexpr int kFramesInFlight = 3;
+
+    MTL::Buffer* upload_static(const std::vector<Vertex>& v, NS::UInteger& count);
+    MTL::RenderPipelineState* make_pipeline(MTL::Library* lib, const char* vs, const char* fs,
+                                            bool blend, std::string& error);
+    void ensure_dynamic_capacity(int slot, std::size_t bytes);
+    void draw_mesh(MTL::RenderCommandEncoder* enc, MTL::Buffer* buf, NS::UInteger offset,
+                   NS::UInteger count, const M4& model, float alpha = 1.0f);
+
+    MTL::Device* device_{nullptr};
+    MTL::CommandQueue* queue_{nullptr};
+    CA::MetalLayer* layer_{nullptr};
+    MTL::RenderPipelineState* scene_opaque_{nullptr};
+    MTL::RenderPipelineState* scene_blend_{nullptr};
+    MTL::RenderPipelineState* hud_pipeline_{nullptr};
+    MTL::DepthStencilState* depth_write_{nullptr};
+    MTL::DepthStencilState* depth_test_only_{nullptr};
+    MTL::DepthStencilState* depth_off_{nullptr};
+    MTL::Texture* depth_{nullptr};
+
+    MTL::Buffer* garage_buf_{nullptr};
+    MTL::Buffer* body_buf_{nullptr};
+    MTL::Buffer* wheel_left_buf_{nullptr};
+    MTL::Buffer* wheel_right_buf_{nullptr};
+    MTL::Buffer* shadow_buf_{nullptr};
+    NS::UInteger garage_count_{0}, body_count_{0}, wheel_left_count_{0}, wheel_right_count_{0},
+        shadow_count_{0};
+
+    std::array<MTL::Buffer*, kFramesInFlight> dynamic_{};
+    std::array<std::size_t, kFramesInFlight> dynamic_capacity_{};
+    std::array<MTL::CommandBuffer*, kFramesInFlight> in_flight_{};
+    int slot_{0};
+    std::uint32_t width_{0};
+    std::uint32_t height_{0};
+};
+
+}  // namespace gfx

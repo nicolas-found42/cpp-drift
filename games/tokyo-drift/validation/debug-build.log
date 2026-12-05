@@ -1,0 +1,4 @@
+COMMAND: /workspace/scratch/9cfc3be3f541/toolsite/cmake/data/bin/cmake --build --preset debug -j 4
+EXIT: 0
+[1/2] Building CXX object CMakeFiles/drift_geometry_tests.dir/src/geometry.cpp.o
+[2/2] Linking CXX executable drift_geometry_tests

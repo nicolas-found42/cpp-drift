@@ -1,0 +1,2 @@
+COMMAND: /workspace/scratch/95fd0d5b6101/dependencies/clang19/usr/lib/llvm-19/bin/clang++ -resource-dir=/tmp/drift-toolchain/resource -std=c++26 -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Werror -Iinclude -Isrc -isystem /workspace/scratch/95fd0d5b6101/dependencies/SDL2-2.32.10/include -fsyntax-only src/main.cpp src/audio.cpp src/synth.cpp
+EXIT: 0

@@ -1,0 +1,115 @@
+# RX-7 FD3S — Tokyo Garage Drift
+
+A pure C++26 drifting game set on level B2 of a Tokyo parking garage. Targets Apple Silicon macOS:
+SDL2 for the window, input and audio; Metal through Apple's header-only **metal-cpp** for 3D (no
+Objective-C++, no `.mm` files). Zero external assets. The car, garage, paint, signage (including
+the 出口 EXIT sign), HUD font, shaders and every sound are generated in code.
+
+## Build and run (macOS, Apple Silicon)
+
+```sh
+brew install cmake sdl2          # optional: CMake fetches SDL 2.30 itself if SDL2 is missing
+cmake --preset debug -DDRIFT_BUILD_GAME=ON  # ASan + UBSan, -O1 -g
+cmake --build --preset debug
+ctest --preset debug --output-on-failure
+./build/debug/bin/rx7drift       # the sanitized game
+
+cmake --preset release && cmake --build --preset release
+./build/release/bin/rx7drift     # -O3 -mcpu=apple-m1 -flto=thin
+```
+
+**metal-cpp lookup order:** `-DMETAL_CPP_DIR=…`, then `$METAL_CPP_DIR`, then `third_party/metal-cpp`,
+then the Homebrew include dirs. If none has it, CMake downloads Apple's zip, falling back to a
+GitHub mirror. If you want `-mcpu=native`, swap it into `CMAKE_CXX_FLAGS_RELEASE` in
+`CMakePresets.json`.
+
+**C++26:** CMake 3.25+ sets `CMAKE_CXX_STANDARD 26`, REQUIRED, with extensions OFF. If your CMake
+has no C++26 flag for AppleClang (CMake < ~3.30), the project probes the compiler and teaches CMake
+`-std=c++2c`. Warnings are errors on all first-party code
+(`-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Werror`). SDL2 and metal-cpp
+come in as SYSTEM includes.
+
+## Controls
+
+| Key | Action | Gamepad |
+|---|---|---|
+| W / Up | throttle | RT |
+| S / Down | brake (hold at a standstill to reverse) | LT |
+| A D / Left Right | steer | left stick |
+| Space | handbrake | A |
+| Q / E | shift down / up (switches to manual) | LB / RB |
+| T | toggle auto / manual | |
+| R | reset to spawn | B |
+| M | mute (click-free ramp) | Back |
+| C | camera: chase / bonnet / TV | Y |
+| L | headlights | |
+| P | pause (also pauses automatically on focus loss) | Start |
+| F | fullscreen | |
+| H | hide or show help | |
+| Esc | quit | |
+
+**Drifting:** in 1st or 2nd gear, turn in and flatten the throttle (or flick the handbrake) to
+step the tail out. Hold the angle by modulating throttle and counter-steering. A caster-like
+self-aligning assist (`VehicleParams::countersteer_assist`) makes keyboard catches possible.
+
+## Layout
+
+```
+physics/   drift_physics: a headless static library (links only the C++ runtime)
+  tire        regularized slip (finite through 0 m/s), combined-slip Pacejka, friction circle
+  vehicle     loads with weight transfer, implicit wheel spin, locked diff, 13B torque curve,
+              5-speed box, ideal ABS, semi-implicit rigid-body integration
+  collision   OBB-vs-OBB SAT with minimal MTV, half-plane walls, restitution + Coulomb impulses
+  garage      B2 level layout (pillars, angled jersey barriers, walls, paint, lights, spawn)
+  simulation  240 Hz step, anti-tunnelling sweep, contact resolution, drift scoring, input shaping
+  timestep    integer-exact fixed-step accumulator (frame-delta clamp + step cap)
+tests/     zero-dependency harness, 42 cases in 6 CTest suites
+game/      rx7drift executable
+  metal_impl.cpp  the only TU defining NS_/CA_/MTL_PRIVATE_IMPLEMENTATION
+  renderer        CAMetalLayer from SDL_Metal_GetLayer, reverse-Z Depth32Float, 3 frames in
+                  flight, runtime-compiled MSL (shaders.hpp)
+  meshgen         lofted FD3S body (wheel arches, bubble canopy, hoop wing, round tail lamps),
+                  wheels, garage
+  hud             5x7 bitmap-font HUD, integer-scaled from the drawable's pixel size
+  audio           SDL audio callback: two-rotor pulse synthesis, exhaust resonances, overrun pops,
+                  limiter, sequential-turbo whistle and blow-off, tyre screech, impact thuds
+  main            loop, input, cameras, skids, smoke, per-frame NS::AutoreleasePool
+```
+
+**Frame loop:** measured frame time, in integer ns, goes into `FixedStepClock`. Deltas are capped
+at 100 ms and steps at 24 per frame, so hitches never cause a spiral of death. The loop runs
+`n × 1/240 s` physics steps, then renders `interpolate(previous, current, alpha)`. Step counts per
+simulated second are exact at 60, 90, 120 and 144 Hz, so physics is bit-identical on 60 Hz and
+120 Hz ProMotion panels (tested).
+
+**Against flicker and z-fighting:** the renderer uses infinite reverse-Z with a Depth32Float
+buffer cleared to 0 and `GREATER` compare. Each floor-paint colour sits on its own 1.5 mm layer;
+skids, shadow and smoke are drawn depth-tested without depth writes. Beams are staggered so their
+faces never share a plane, and fixtures hang below the beams. Rendering is double-sided with
+camera-facing normals, so a winding mistake can't make a face vanish. Buffers are triple-buffered
+with explicit waits, so the CPU never overwrites geometry the GPU is still reading.
+
+**Window scaling:** drawable size comes from `SDL_Metal_GetDrawableSize` every frame. The layer's
+`drawableSize` and the depth texture are rebuilt on change, which covers resizes, fullscreen, and
+moving between Retina and non-Retina displays. The HUD's integer font scale is
+`min(h/300, w/330)`, so its physical size stays the same on 1x and 2x displays, and it wraps or
+shrinks in narrow windows.
+
+## Verification status
+
+**Verified in a Linux CI-style environment (Clang 18):**
+- `ctest --preset debug --output-on-failure`: 6 of 6 suites (42 cases) pass with ASan + UBSan and
+  zero sanitizer diagnostics, on both the native C++26 flag and the forced `-std=c++2c` fallback.
+- Every game TU (`main`, `renderer`, `metal_impl`, `meshgen`, `hud`, `audio`) type-checks under
+  the full `-Werror` set against the real metal-cpp (macOS 26) and SDL 2.30 headers, with stubbed
+  Apple C headers.
+- Procedural meshes and the HUD were software-rasterized and inspected at 2560×1440, 1280×720,
+  560×900 and 400×300.
+- The synthesizer was rendered offline: firing frequency tracks rpm/30, there are no NaNs or
+  clipping, and mute decays to silence.
+
+**Verified on Apple Silicon:** the Release build linked against the Apple frameworks, all six CTest
+suites passed in Release and under ASan and UBSan in a headless Debug build, and the embedded shaders
+compiled on the local Metal device. The game started when macOS opened its launcher URL from the
+[offline game hub](../../index.html).
+Hands-on steering, audio playback, and display behavior remain unverified.

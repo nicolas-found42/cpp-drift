@@ -1,0 +1,669 @@
+// main.cpp — RX-7 Tokyo garage drift: SDL2 window/input/audio + Metal (metal-cpp) rendering,
+// fixed 240 Hz physics with clamped frame deltas and interpolated rendering.
+#define SDL_MAIN_HANDLED
+#include <SDL.h>
+#include <SDL_metal.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include <Foundation/Foundation.hpp>
+#include <QuartzCore/QuartzCore.hpp>
+
+#include "audio.hpp"
+#include "drift/simulation.hpp"
+#include "drift/timestep.hpp"
+#include "hud.hpp"
+#include "mathx.hpp"
+#include "meshgen.hpp"
+#include "renderer.hpp"
+
+namespace {
+
+using gfx::M4;
+using gfx::V3;
+
+// --------------------------------------------------------------------------------------------
+// Small cosmetic RNG (render-side effects only; physics never uses it).
+// --------------------------------------------------------------------------------------------
+struct FxRng {
+    std::uint32_t s{0xC0FFEEu};
+    float next01() {
+        s = s * 1664525u + 1013904223u;
+        return static_cast<float>(s >> 8) / 16777216.0f;
+    }
+    float range(float a, float b) { return a + (b - a) * next01(); }
+};
+
+float frand_hash(float x) {
+    const float s = std::sin(x * 12.9898f) * 43758.5453f;
+    return s - std::floor(s);
+}
+
+// --------------------------------------------------------------------------------------------
+// Per-wheel sliding analysis shared by skids, smoke and screech.
+// --------------------------------------------------------------------------------------------
+struct WheelSlide {
+    std::array<float, 4> intensity{};  ///< 0..1
+    std::array<V3, 4> contact{};       ///< render-space contact points
+    float screech{0.0f};
+    float pitch{0.5f};
+};
+
+WheelSlide analyse_slide(const drift::CarState& c, const drift::VehicleParams& p) {
+    WheelSlide out{};
+    const drift::Vec2 vl = drift::local_velocity(c);
+    float rear = 0.0f;
+    float front = 0.0f;
+    for (std::size_t w = 0; w < 4; ++w) {
+        const drift::Vec2 r = p.wheel_offset(w);
+        drift::Vec2 vw = vl + drift::cross(c.yaw_rate, r);
+        if (w < 2) vw = drift::rotate(vw, -c.steer_angle);
+        const double slide = std::hypot(c.wheel_omega[w] * p.wheel_radius - vw.x, vw.y);
+        const float util = static_cast<float>(c.utilization[w]);
+        const float k = std::clamp((util - 0.80f) / 0.15f, 0.0f, 1.0f) *
+                        std::clamp(static_cast<float>(slide - 1.0) / 4.0f, 0.0f, 1.0f);
+        out.intensity[w] = k;
+        const drift::Vec2 wp = c.pos + drift::rotate(r, c.yaw);
+        out.contact[w] = gfx::from_plan(wp.x, wp.y, 0.0f);
+        if (w < 2) front = std::max(front, k); else rear = std::max(rear, k);
+    }
+    out.screech = std::max(rear, 0.75f * front);
+    out.pitch = std::clamp(static_cast<float>(drift::length(c.vel)) / 30.0f, 0.0f, 1.0f);
+    return out;
+}
+
+// --------------------------------------------------------------------------------------------
+// Skid marks: persistent ring buffer of quads laid at the contact patches.
+// --------------------------------------------------------------------------------------------
+class SkidMarks {
+public:
+    void update(const WheelSlide& ws) {
+        for (std::size_t w = 0; w < 4; ++w) {
+            const float k = ws.intensity[w];
+            const V3 p{ws.contact[w].x, 0.013f, ws.contact[w].z};
+            if (k > 0.10f) {
+                if (!active_[w]) {
+                    active_[w] = true;
+                    last_[w] = p;
+                } else if (gfx::length(p - last_[w]) > 0.18f) {
+                    add(last_[w], p, 0.55f * k + 0.15f);
+                    last_[w] = p;
+                }
+            } else if (k < 0.05f) {
+                active_[w] = false;
+            }
+        }
+    }
+    void reset_tracking() { active_.fill(false); }
+    const std::vector<gfx::Vertex>& vertices() const { return verts_; }
+
+private:
+    static constexpr std::size_t kMaxSegments = 3000;
+    void add(V3 a, V3 b, float alpha) {
+        const V3 d = gfx::normalize(b - a);
+        const V3 side = gfx::cross(d, V3{0, 1, 0}) * 0.11f;
+        const V3 n{0, 1, 0};
+        const float m = gfx::mat::Skid;
+        const gfx::Vertex q[6] = {
+            {a.x - side.x, a.y, a.z - side.z, n.x, n.y, n.z, -1, 0, alpha, m},
+            {a.x + side.x, a.y, a.z + side.z, n.x, n.y, n.z, 1, 0, alpha, m},
+            {b.x + side.x, b.y, b.z + side.z, n.x, n.y, n.z, 1, 0, alpha, m},
+            {a.x - side.x, a.y, a.z - side.z, n.x, n.y, n.z, -1, 0, alpha, m},
+            {b.x + side.x, b.y, b.z + side.z, n.x, n.y, n.z, 1, 0, alpha, m},
+            {b.x - side.x, b.y, b.z - side.z, n.x, n.y, n.z, -1, 0, alpha, m},
+        };
+        if (verts_.size() < kMaxSegments * 6) {
+            verts_.insert(verts_.end(), q, q + 6);
+        } else {
+            std::copy(q, q + 6, verts_.begin() + static_cast<std::ptrdiff_t>(head_ * 6));
+            head_ = (head_ + 1) % kMaxSegments;
+        }
+    }
+    std::vector<gfx::Vertex> verts_;
+    std::size_t head_{0};
+    std::array<bool, 4> active_{};
+    std::array<V3, 4> last_{};
+};
+
+// --------------------------------------------------------------------------------------------
+// Tyre smoke: camera-facing soft puffs, sorted back to front.
+// --------------------------------------------------------------------------------------------
+class Smoke {
+public:
+    void update(float dt, const WheelSlide& ws, const drift::CarState& c, float ceiling) {
+        const V3 car_vel{static_cast<float>(c.vel.x), 0.0f, static_cast<float>(-c.vel.y)};
+        for (std::size_t w = 2; w < 4; ++w) {  // driven (rear) wheels
+            spawn_acc_[w] += dt * 70.0f * ws.intensity[w] * ws.intensity[w];
+            while (spawn_acc_[w] >= 1.0f) {
+                spawn_acc_[w] -= 1.0f;
+                if (puffs_.size() >= kMax) puffs_.erase(puffs_.begin());
+                Puff p{};
+                p.pos = ws.contact[w] + V3{rng_.range(-0.15f, 0.15f), 0.2f, rng_.range(-0.15f, 0.15f)};
+                p.vel = car_vel * 0.25f + V3{rng_.range(-0.6f, 0.6f), rng_.range(0.3f, 0.9f),
+                                             rng_.range(-0.6f, 0.6f)};
+                p.life = rng_.range(1.6f, 2.6f);
+                p.size0 = rng_.range(0.35f, 0.55f);
+                p.alpha = 0.22f + 0.35f * ws.intensity[w];
+                puffs_.push_back(p);
+            }
+        }
+        const float drag = std::exp(-1.6f * dt);
+        for (Puff& p : puffs_) {
+            p.age += dt;
+            p.vel = p.vel * drag + V3{0, 0.25f * dt, 0};
+            p.pos += p.vel * dt;
+            p.pos.y = std::min(p.pos.y, ceiling - 0.4f);
+        }
+        puffs_.erase(std::remove_if(puffs_.begin(), puffs_.end(),
+                                    [](const Puff& p) { return p.age >= p.life; }),
+                     puffs_.end());
+    }
+
+    void build(V3 cam_pos, V3 right, V3 up) {
+        verts_.clear();
+        std::sort(puffs_.begin(), puffs_.end(), [&](const Puff& a, const Puff& b) {
+            return gfx::length(a.pos - cam_pos) > gfx::length(b.pos - cam_pos);
+        });
+        for (const Puff& p : puffs_) {
+            const float t = p.age / p.life;
+            const float size = p.size0 + 2.2f * std::sqrt(t);
+            const float a = p.alpha * std::min(1.0f, t * 8.0f) * (1.0f - t);
+            const V3 r = right * size;
+            const V3 u = up * size;
+            const V3 c0 = p.pos - r - u, c1 = p.pos + r - u, c2 = p.pos + r + u, c3 = p.pos - r + u;
+            const float m = gfx::mat::Smoke;
+            const gfx::Vertex q[6] = {
+                {c0.x, c0.y, c0.z, 0, 1, 0, -1, -1, a, m}, {c1.x, c1.y, c1.z, 0, 1, 0, 1, -1, a, m},
+                {c2.x, c2.y, c2.z, 0, 1, 0, 1, 1, a, m},   {c0.x, c0.y, c0.z, 0, 1, 0, -1, -1, a, m},
+                {c2.x, c2.y, c2.z, 0, 1, 0, 1, 1, a, m},   {c3.x, c3.y, c3.z, 0, 1, 0, -1, 1, a, m},
+            };
+            verts_.insert(verts_.end(), q, q + 6);
+        }
+    }
+    void clear() { puffs_.clear(); }
+    const std::vector<gfx::Vertex>& vertices() const { return verts_; }
+
+private:
+    struct Puff {
+        V3 pos, vel;
+        float age{0}, life{2}, size0{0.4f}, alpha{0.3f};
+    };
+    static constexpr std::size_t kMax = 700;
+    std::vector<Puff> puffs_;
+    std::vector<gfx::Vertex> verts_;
+    std::array<float, 4> spawn_acc_{};
+    FxRng rng_{};
+};
+
+// --------------------------------------------------------------------------------------------
+// Camera rig: chase (follows travel direction so drift angle reads), bonnet, and TV cameras.
+// Constrained under the beams, inside the walls and out of pillars.
+// --------------------------------------------------------------------------------------------
+class CameraRig {
+public:
+    enum Mode { Chase = 0, Bonnet = 1, Tv = 2, ModeCount = 3 };
+
+    void cycle() { mode_ = static_cast<Mode>((mode_ + 1) % ModeCount); snap_ = true; }
+    void snap() { snap_ = true; }
+    const char* name() const {
+        switch (mode_) {
+            case Chase: return "CHASE";
+            case Bonnet: return "BONNET";
+            case Tv: return "TV";
+            default: return "?";
+        }
+    }
+    void add_shake(float s) { shake_ = std::min(1.0f, shake_ + s); }
+
+    void update(float dt, const drift::CarState& c, const drift::Garage& g) {
+        const V3 car = gfx::from_plan(c.pos.x, c.pos.y, 0.0f);
+        const V3 fwd{static_cast<float>(std::cos(c.yaw)), 0.0f, static_cast<float>(-std::sin(c.yaw))};
+        const float speed = static_cast<float>(drift::length(c.vel));
+        V3 travel = fwd;
+        if (speed > 2.0f) {
+            travel = gfx::normalize(V3{static_cast<float>(c.vel.x), 0.0f, static_cast<float>(-c.vel.y)});
+            if (gfx::dot(travel, fwd) < -0.2f) travel = fwd;  // reversing: stay behind the car
+        }
+        V3 desired_pos;
+        V3 desired_look;
+        float k_pos = 7.0f;
+        float k_look = 12.0f;
+        switch (mode_) {
+            case Chase: {
+                const float blend = std::clamp((speed - 2.0f) / 6.0f, 0.0f, 1.0f) * 0.6f;
+                const V3 dir = gfx::normalize(gfx::lerp(fwd, travel, blend));
+                desired_pos = car - dir * 6.0f + V3{0, 2.0f, 0};
+                desired_look = car + fwd * 1.2f + V3{0, 0.8f, 0};
+                break;
+            }
+            case Bonnet: {
+                desired_pos = car + fwd * 0.35f + V3{0, 1.12f, 0};
+                desired_look = car + fwd * 12.0f + V3{0, 0.85f, 0};
+                k_pos = k_look = 1e4f;  // rigid
+                break;
+            }
+            case Tv:
+            default: {
+                // Nearest of a ring of fixed security-camera spots, with hysteresis.
+                static const std::array<V3, 10> spots{{{-38, 2.5f, 22}, {-12, 2.5f, 22}, {12, 2.5f, 22},
+                                                       {38, 2.5f, 22}, {38, 2.5f, -22}, {12, 2.5f, -22},
+                                                       {-12, 2.5f, -22}, {-38, 2.5f, -22}, {0, 2.5f, 7},
+                                                       {0, 2.5f, -7}}};
+                std::size_t best = tv_spot_;
+                float best_d = gfx::length(spots[tv_spot_] - car) - 4.0f;
+                for (std::size_t i = 0; i < spots.size(); ++i) {
+                    const float d = gfx::length(spots[i] - car);
+                    if (d < best_d) { best_d = d; best = i; }
+                }
+                if (best != tv_spot_) { tv_spot_ = best; snap_ = true; }
+                desired_pos = spots[tv_spot_];
+                desired_look = car + V3{0, 0.6f, 0};
+                k_pos = 1e4f;
+                break;
+            }
+        }
+        if (snap_) {
+            pos_ = desired_pos;
+            look_ = desired_look;
+            snap_ = false;
+        } else {
+            pos_ = gfx::lerp(pos_, desired_pos, 1.0f - std::exp(-k_pos * dt));
+            look_ = gfx::lerp(look_, desired_look, 1.0f - std::exp(-k_look * dt));
+        }
+        constrain(g);
+        shake_ *= std::exp(-6.0f * dt);
+        time_ += dt;
+        const float fov_target = 1.08f + 0.18f * std::clamp(speed / 30.0f, 0.0f, 1.0f);
+        fov_ += (fov_target - fov_) * (1.0f - std::exp(-3.0f * dt));
+    }
+
+    V3 eye() const {
+        const float s = shake_ * 0.12f;
+        return pos_ + V3{s * std::sin(time_ * 61.0f), s * std::sin(time_ * 47.0f + 1.0f),
+                         s * std::sin(time_ * 53.0f + 2.0f)};
+    }
+    V3 look() const { return look_; }
+    float fov() const { return mode_ == Bonnet ? fov_ + 0.12f : fov_; }
+
+private:
+    void constrain(const drift::Garage& g) {
+        pos_.y = std::clamp(pos_.y, 0.45f, 2.6f);  // under the 2.75 m beams
+        pos_.x = std::clamp(pos_.x, static_cast<float>(g.min_x) + 0.35f, static_cast<float>(g.max_x) - 0.35f);
+        pos_.z = std::clamp(pos_.z, static_cast<float>(-g.max_y) + 0.35f, static_cast<float>(-g.min_y) - 0.35f);
+        for (const drift::Obstacle& o : g.obstacles) {
+            if (o.kind != drift::ObstacleKind::Pillar) continue;
+            const float cx = static_cast<float>(o.box.center.x);
+            const float cz = static_cast<float>(-o.box.center.y);
+            const float h = static_cast<float>(o.box.half.x) + 0.3f;
+            const float dx = pos_.x - cx;
+            const float dz = pos_.z - cz;
+            if (std::abs(dx) < h && std::abs(dz) < h) {  // push to the nearest face
+                if (h - std::abs(dx) < h - std::abs(dz)) pos_.x = cx + (dx < 0 ? -h : h);
+                else pos_.z = cz + (dz < 0 ? -h : h);
+            }
+        }
+    }
+
+    Mode mode_{Chase};
+    V3 pos_{};
+    V3 look_{};
+    bool snap_{true};
+    float shake_{0.0f};
+    float time_{0.0f};
+    float fov_{1.08f};
+    std::size_t tv_spot_{0};
+};
+
+// --------------------------------------------------------------------------------------------
+// Input
+// --------------------------------------------------------------------------------------------
+struct PadState {
+    SDL_GameController* pad{nullptr};
+};
+
+float deadzone(float v, float dz) {
+    if (std::abs(v) < dz) return 0.0f;
+    return (v - std::copysign(dz, v)) / (1.0f - dz);
+}
+
+drift::ControlInput sample_input(const PadState& pad) {
+    const Uint8* k = SDL_GetKeyboardState(nullptr);
+    drift::ControlInput in{};
+    in.throttle = (k[SDL_SCANCODE_W] || k[SDL_SCANCODE_UP]) ? 1.0 : 0.0;
+    in.brake = (k[SDL_SCANCODE_S] || k[SDL_SCANCODE_DOWN]) ? 1.0 : 0.0;
+    const double left = (k[SDL_SCANCODE_A] || k[SDL_SCANCODE_LEFT]) ? 1.0 : 0.0;
+    const double right = (k[SDL_SCANCODE_D] || k[SDL_SCANCODE_RIGHT]) ? 1.0 : 0.0;
+    in.steer = left - right;
+    in.handbrake = k[SDL_SCANCODE_SPACE] ? 1.0 : 0.0;
+    if (pad.pad != nullptr) {
+        auto axis = [&](SDL_GameControllerAxis a) {
+            return static_cast<float>(SDL_GameControllerGetAxis(pad.pad, a)) / 32767.0f;
+        };
+        const float sx = deadzone(axis(SDL_CONTROLLER_AXIS_LEFTX), 0.12f);
+        if (std::abs(sx) > 0.0f) in.steer = std::clamp(-static_cast<double>(sx), -1.0, 1.0);
+        in.throttle = std::max(in.throttle, static_cast<double>(deadzone(axis(SDL_CONTROLLER_AXIS_TRIGGERRIGHT), 0.05f)));
+        in.brake = std::max(in.brake, static_cast<double>(deadzone(axis(SDL_CONTROLLER_AXIS_TRIGGERLEFT), 0.05f)));
+        if (SDL_GameControllerGetButton(pad.pad, SDL_CONTROLLER_BUTTON_A) != 0) in.handbrake = 1.0;
+    }
+    return in;
+}
+
+void copy_matrix(float dst[16], const M4& m) { std::memcpy(dst, m.m, sizeof(float) * 16); }
+
+}  // namespace
+
+int main(int /*argc*/, char** /*argv*/) {
+    SDL_SetMainReady();
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMECONTROLLER) != 0) {
+        std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+        return 1;
+    }
+    const bool audio_ok = SDL_InitSubSystem(SDL_INIT_AUDIO) == 0;
+
+    SDL_Window* window = SDL_CreateWindow(
+        "RX-7 FD3S  -  Tokyo Garage Drift (B2F)", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+        1280, 720, SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_METAL);
+    if (window == nullptr) {
+        std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
+        SDL_Quit();
+        return 1;
+    }
+    SDL_SetWindowMinimumSize(window, 320, 200);
+    SDL_MetalView view = SDL_Metal_CreateView(window);
+    if (view == nullptr) {
+        std::fprintf(stderr, "SDL_Metal_CreateView failed: %s\n", SDL_GetError());
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        return 1;
+    }
+    // SDL owns the CAMetalLayer; metal-cpp's CA::MetalLayer is a toll-free view of it.
+    auto* layer = static_cast<CA::MetalLayer*>(SDL_Metal_GetLayer(view));
+
+    drift::Simulation sim;
+    drift::FixedStepClock clock(drift::Simulation::kHz, 100'000'000ULL, 24);
+    gfx::Renderer renderer;
+    {
+        NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+        std::string err;
+        const bool ok = renderer.init(layer, sim.garage(), sim.params(), err);
+        pool->release();
+        if (!ok) {
+            std::fprintf(stderr, "renderer init failed: %s\n", err.c_str());
+            SDL_Metal_DestroyView(view);
+            SDL_DestroyWindow(window);
+            SDL_Quit();
+            return 1;
+        }
+    }
+
+    sfx::EngineAudio audio;
+    if (audio_ok) audio.open();
+
+    PadState pad{};
+    CameraRig camera;
+    SkidMarks skids;
+    Smoke smoke;
+    gfx::HudBatch hud;
+    gfx::HudState hud_state{};
+    bool running = true;
+    bool paused = false;
+    bool headlights = true;
+    int pending_shift = 0;
+    bool pending_toggle_auto = false;
+    float impact_flash = 0.0f;
+    double fps_avg = 60.0;
+    double elapsed = 0.0;
+    const Uint64 freq = SDL_GetPerformanceFrequency();
+    Uint64 last = SDL_GetPerformanceCounter();
+
+    std::printf("RX-7 garage drift — W/S throttle/brake, A/D steer, SPACE handbrake, R reset, "
+                "M mute, C camera, Q/E shift, T auto/manual, P pause, F fullscreen, H help\n");
+
+    while (running) {
+        // One autorelease pool per frame: drawables, render pass descriptors and command
+        // buffers handed out autoreleased by Metal are drained here every iteration.
+        NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+
+        SDL_Event e;
+        while (SDL_PollEvent(&e) != 0) {
+            switch (e.type) {
+                case SDL_QUIT: running = false; break;
+                case SDL_WINDOWEVENT:
+                    if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) paused = true;
+                    break;
+                case SDL_CONTROLLERDEVICEADDED:
+                    if (pad.pad == nullptr) pad.pad = SDL_GameControllerOpen(e.cdevice.which);
+                    break;
+                case SDL_CONTROLLERDEVICEREMOVED:
+                    if (pad.pad != nullptr &&
+                        SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad.pad)) == e.cdevice.which) {
+                        SDL_GameControllerClose(pad.pad);
+                        pad.pad = nullptr;
+                    }
+                    break;
+                case SDL_CONTROLLERBUTTONDOWN:
+                    switch (e.cbutton.button) {
+                        case SDL_CONTROLLER_BUTTON_Y: camera.cycle(); break;
+                        case SDL_CONTROLLER_BUTTON_B: sim.reset(); skids.reset_tracking(); smoke.clear(); camera.snap(); break;
+                        case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: pending_shift = -1; break;
+                        case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: pending_shift = 1; break;
+                        case SDL_CONTROLLER_BUTTON_BACK: audio.toggle_mute(); break;
+                        case SDL_CONTROLLER_BUTTON_START: paused = !paused; break;
+                        default: break;
+                    }
+                    break;
+                case SDL_KEYDOWN:
+                    if (e.key.repeat != 0) break;
+                    switch (e.key.keysym.sym) {
+                        case SDLK_ESCAPE: running = false; break;
+                        case SDLK_r:
+                            sim.reset();
+                            skids.reset_tracking();
+                            smoke.clear();
+                            camera.snap();
+                            break;
+                        case SDLK_m: audio.toggle_mute(); break;
+                        case SDLK_c: camera.cycle(); break;
+                        case SDLK_q: pending_shift = -1; break;
+                        case SDLK_e: pending_shift = 1; break;
+                        case SDLK_t: pending_toggle_auto = true; break;
+                        case SDLK_p: paused = !paused; break;
+                        case SDLK_h: hud_state.show_help = !hud_state.show_help; break;
+                        case SDLK_l: headlights = !headlights; break;
+                        case SDLK_f: {
+                            const bool fs = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0;
+                            SDL_SetWindowFullscreen(window, fs ? 0u : static_cast<Uint32>(SDL_WINDOW_FULLSCREEN_DESKTOP));
+                            break;
+                        }
+                        default: break;
+                    }
+                    break;
+                default: break;
+            }
+        }
+
+        // ---- frame timing (integer ns, clamped inside the fixed-step clock) ----------------
+        const Uint64 now = SDL_GetPerformanceCounter();
+        const Uint64 ticks = now - last;
+        last = now;
+        const std::uint64_t frame_ns = ticks / freq * 1'000'000'000ULL + (ticks % freq) * 1'000'000'000ULL / freq;
+        const float frame_dt = std::min(static_cast<float>(frame_ns) * 1e-9f, 0.1f);
+        if (frame_dt > 0.0f) fps_avg += (1.0 / static_cast<double>(frame_dt) - fps_avg) * 0.05;
+
+        // ---- fixed-step physics -------------------------------------------------------------
+        double max_impact = 0.0;
+        if (!paused) {
+            const drift::ControlInput sampled = sample_input(pad);
+            const std::uint32_t steps = clock.advance(frame_ns);
+            for (std::uint32_t i = 0; i < steps; ++i) {
+                drift::ControlInput in = sampled;
+                if (i == 0) {  // edge-triggered events apply to exactly one step
+                    in.shift = pending_shift;
+                    in.toggle_auto = pending_toggle_auto;
+                    pending_shift = 0;
+                    pending_toggle_auto = false;
+                }
+                sim.step(in);
+                max_impact = std::max(max_impact, sim.last_impact_impulse());
+            }
+            elapsed += static_cast<double>(frame_dt);
+        }
+        const drift::CarState car = sim.interpolated(paused ? 1.0 : clock.alpha());
+        const drift::VehicleParams& vp = sim.params();
+
+        // ---- effects ------------------------------------------------------------------------
+        const float fx_dt = paused ? 0.0f : frame_dt;
+        const WheelSlide slide = analyse_slide(car, vp);
+        if (!paused) skids.update(slide);
+        smoke.update(fx_dt, slide, car, static_cast<float>(sim.garage().ceiling_height));
+        if (max_impact > 0.5 * vp.mass) {
+            const float strength = static_cast<float>(std::min(1.0, max_impact / (vp.mass * 10.0)));
+            audio.trigger_impact(strength);
+            camera.add_shake(strength);
+            impact_flash = std::max(impact_flash, strength);
+        }
+        impact_flash *= std::exp(-3.0f * frame_dt);
+
+        // ---- audio --------------------------------------------------------------------------
+        audio.set_engine(static_cast<float>(car.engine_rpm), static_cast<float>(car.throttle),
+                         car.engine_rpm >= vp.engine.limiter_rpm - 60.0 && car.throttle > 0.1);
+        audio.set_tires(paused ? 0.0f : slide.screech, slide.pitch);
+
+        // ---- camera & frame uniforms ------------------------------------------------------
+        int dw = 0;
+        int dh = 0;
+        SDL_Metal_GetDrawableSize(window, &dw, &dh);  // pixels (Retina-aware)
+        renderer.set_drawable_size(static_cast<std::uint32_t>(std::max(dw, 0)),
+                                   static_cast<std::uint32_t>(std::max(dh, 0)));
+        camera.update(std::max(fx_dt, 1e-4f), car, sim.garage());
+
+        if (dw > 0 && dh > 0) {
+            const float aspect = static_cast<float>(dw) / static_cast<float>(dh);
+            const V3 eye = camera.eye();
+            const M4 viewm = gfx::look_at(eye, camera.look(), {0, 1, 0});
+            const M4 proj = gfx::perspective_reverse_z(camera.fov(), aspect, 0.05f);
+            const V3 cam_right{viewm.at(0, 0), viewm.at(0, 1), viewm.at(0, 2)};
+            const V3 cam_up{viewm.at(1, 0), viewm.at(1, 1), viewm.at(1, 2)};
+            smoke.build(eye, cam_right, cam_up);
+
+            gfx::RenderFrame rf{};
+            copy_matrix(rf.frame.view_proj, proj * viewm);
+            rf.frame.camera_pos[0] = eye.x;
+            rf.frame.camera_pos[1] = eye.y;
+            rf.frame.camera_pos[2] = eye.z;
+            rf.frame.camera_pos[3] = static_cast<float>(std::fmod(elapsed, 3600.0));
+            rf.frame.fog[0] = 0.012f;
+            rf.frame.fog[1] = 0.013f;
+            rf.frame.fog[2] = 0.016f;
+            rf.frame.fog[3] = 0.022f;
+
+            const V3 car_pos = gfx::from_plan(car.pos.x, car.pos.y, 0.0f);
+            const float yaw = static_cast<float>(car.yaw);
+            const V3 fwd{std::cos(yaw), 0.0f, -std::sin(yaw)};
+            const V3 nose = car_pos + fwd * 2.1f + V3{0, 0.62f, 0};
+            rf.frame.head_pos[0] = nose.x;
+            rf.frame.head_pos[1] = nose.y;
+            rf.frame.head_pos[2] = nose.z;
+            rf.frame.head_pos[3] = headlights ? 1.0f : 0.0f;
+            const V3 hd = gfx::normalize(fwd + V3{0, -0.13f, 0});
+            rf.frame.head_dir[0] = hd.x;
+            rf.frame.head_dir[1] = hd.y;
+            rf.frame.head_dir[2] = hd.z;
+            rf.frame.head_dir[3] = 4.25f;  // nose-to-tail distance for the brake-light glow
+
+            // Flickering tube (fixture 13): mostly on, with nervous dropouts.
+            const float t = rf.frame.camera_pos[3];
+            float flicker = 1.0f;
+            if (t * 0.23f - std::floor(t * 0.23f) < 0.2f) {
+                flicker = frand_hash(std::floor(t * 18.0f)) > 0.45f ? 1.0f : 0.07f;
+            }
+            // The 16 fixtures nearest the camera/car midpoint light this frame.
+            const auto& lights = sim.garage().lights;
+            const V3 focus = gfx::lerp(eye, car_pos, 0.5f);
+            std::vector<std::pair<float, std::size_t>> order;
+            order.reserve(lights.size());
+            for (std::size_t i = 0; i < lights.size(); ++i) {
+                const V3 lp = gfx::from_plan(lights[i].x, lights[i].y, 2.70f);
+                order.emplace_back(gfx::length(lp - focus), i);
+            }
+            std::sort(order.begin(), order.end());
+            const std::size_t count = std::min<std::size_t>(order.size(), gfx::kMaxLights);
+            for (std::size_t n = 0; n < count; ++n) {
+                const std::size_t i = order[n].second;
+                const V3 lp = gfx::from_plan(lights[i].x, lights[i].y, 2.70f);
+                rf.frame.lights[n][0] = lp.x;
+                rf.frame.lights[n][1] = lp.y;
+                rf.frame.lights[n][2] = lp.z;
+                rf.frame.lights[n][3] = 4.6f * (i == 13 ? flicker : 1.0f);
+            }
+            rf.frame.params[0] = static_cast<float>(count);
+            rf.frame.params[1] = static_cast<float>(std::clamp(car.brake, 0.0, 1.0));
+            rf.frame.params[2] = flicker;
+            rf.frame.params[3] = 1.15f;  // exposure
+
+            // Car transforms: ground frame, then body pitch/roll from filtered accelerations.
+            rf.car_ground = gfx::translate(car_pos) * gfx::rotate_y(yaw);
+            const float pitch = std::clamp(static_cast<float>(car.accel_long) * 0.0045f, -0.05f, 0.05f);
+            const float roll = std::clamp(static_cast<float>(car.accel_lat) * 0.0065f, -0.07f, 0.07f);
+            rf.car_body = rf.car_ground * gfx::translate({0, 0.45f, 0}) * gfx::rotate_x(roll) *
+                          gfx::rotate_z(pitch) * gfx::translate({0, -0.45f, 0});
+            for (std::size_t w = 0; w < 4; ++w) {
+                const drift::Vec2 o = vp.wheel_offset(w);
+                const V3 wp{static_cast<float>(o.x), static_cast<float>(vp.wheel_radius),
+                            static_cast<float>(-o.y)};
+                const float steer = w < 2 ? static_cast<float>(car.steer_angle) : 0.0f;
+                rf.wheels[w] = rf.car_ground * gfx::translate(wp) * gfx::rotate_y(steer) *
+                               gfx::rotate_z(-static_cast<float>(car.wheel_angle[w]));
+            }
+
+            // HUD.
+            const drift::DriftScore& sc = sim.score();
+            hud_state.speed_kmh = drift::length(car.vel) * 3.6;
+            hud_state.rpm = car.engine_rpm;
+            hud_state.redline = vp.engine.redline_rpm;
+            hud_state.gear = car.gear;
+            hud_state.manual = car.manual;
+            hud_state.combo = sc.combo;
+            hud_state.multiplier = sc.multiplier;
+            hud_state.total = sc.total;
+            hud_state.best = sc.best_combo;
+            hud_state.drift_angle = sc.angle_deg;
+            hud_state.drifting = sc.drifting;
+            hud_state.fps = fps_avg;
+            hud_state.physics_hz = static_cast<int>(drift::Simulation::kHz);
+            hud_state.muted = audio.muted() || !audio.is_open();
+            hud_state.paused = paused;
+            hud_state.controller = pad.pad != nullptr;
+            hud_state.impact_flash = impact_flash;
+            hud_state.camera_name = camera.name();
+            gfx::build_hud(hud, hud_state, static_cast<std::uint32_t>(dw), static_cast<std::uint32_t>(dh));
+
+            rf.skids = &skids.vertices();
+            rf.smoke = &smoke.vertices();
+            rf.hud = &hud;
+            renderer.render(rf);
+        } else {
+            SDL_Delay(16);  // minimised: no drawable to present
+        }
+
+        pool->release();
+    }
+
+    audio.close();
+    {
+        NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+        renderer.shutdown();
+        pool->release();
+    }
+    if (pad.pad != nullptr) SDL_GameControllerClose(pad.pad);
+    SDL_Metal_DestroyView(view);
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+    return 0;
+}

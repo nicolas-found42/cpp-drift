@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Drift Garage</title>
+  <link rel="stylesheet" href="hub/hub.css">
+  <script src="hub/games.js" defer></script>
+  <script src="hub/hub.js" defer></script>
+</head>
+<body>
+  <main class="garage">
+    <header class="garage-header">
+      <div class="garage-mark" aria-hidden="true"></div>
+      <h1>Drift Garage</h1>
+      <p>Choose a game to launch it on this Mac.</p>
+    </header>
+
+    <ul class="games" id="games" aria-label="Games"></ul>
+    <p class="status" id="status">Your browser may ask to open Drift Garage Launcher.</p>
+    <noscript><p class="status">Enable JavaScript to use the game launcher.</p></noscript>
+  </main>
+
+  <template id="game-tile">
+    <li>
+      <a class="game">
+        <span class="cover" aria-hidden="true"><span class="play"></span></span>
+        <span class="game-name"></span>
+        <span class="game-detail"></span>
+      </a>
+    </li>
+  </template>
+</body>
+</html>

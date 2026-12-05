@@ -1,0 +1,73 @@
+// meshgen.hpp — procedural geometry: FD3S RX-7 body and wheels, the garage, decals.
+#pragma once
+
+#include <vector>
+
+#include "drift/garage.hpp"
+#include "drift/vehicle.hpp"
+#include "mathx.hpp"
+
+namespace gfx {
+
+/// Matches `struct Vertex` in the embedded MSL (3 x packed_float3 + float = 40 bytes).
+struct Vertex {
+    float px, py, pz;
+    float nx, ny, nz;
+    float r, g, b;
+    float mat;
+};
+static_assert(sizeof(Vertex) == 40, "Vertex layout must match the MSL struct");
+
+/// Material ids interpreted by the fragment shader.
+namespace mat {
+inline constexpr float Matte = 0.0f;
+inline constexpr float Concrete = 1.0f;
+inline constexpr float Hazard = 2.0f;
+inline constexpr float Emissive = 3.0f;
+inline constexpr float Paint = 4.0f;
+inline constexpr float Glass = 5.0f;
+inline constexpr float Rubber = 6.0f;
+inline constexpr float Metal = 7.0f;
+inline constexpr float Taillight = 8.0f;
+inline constexpr float FloorPaint = 9.0f;
+inline constexpr float Skid = 10.0f;
+inline constexpr float Shadow = 11.0f;
+inline constexpr float Smoke = 12.0f;
+inline constexpr float Flicker = 13.0f;
+inline constexpr float Trim = 14.0f;
+}  // namespace mat
+
+struct Color {
+    float r, g, b;
+};
+
+class MeshBuilder {
+public:
+    std::vector<Vertex> verts;
+
+    void vertex(V3 p, V3 n, Color c, float m);
+    void tri(V3 a, V3 b, V3 c, V3 n, Color col, float m);
+    void tri_auto(V3 a, V3 b, V3 c, Color col, float m);
+    /// a, b, c, d in counter-clockwise order seen from the front; flat-shaded.
+    void quad(V3 a, V3 b, V3 c, V3 d, Color col, float m);
+    /// Axis-aligned box in the frame `xf` (half extents along local axes).
+    void box(V3 center, V3 half, Color col, float m, const M4& xf = M4{});
+    /// Filled disc facing `normal`; `u` is any in-plane unit vector.
+    void disc(V3 center, V3 normal, V3 u, float radius, int segments, Color col, float m);
+    void annulus(V3 center, V3 normal, V3 u, float r0, float r1, int segments, Color col, float m);
+    /// Open tube around `axis` (unit) from center-half_len*axis to center+half_len*axis.
+    void tube(V3 center, V3 axis, V3 u, float radius, float half_len, int segments, Color col,
+              float m);
+    /// Pixel-font text in a plane: `right`/`up` unit vectors, `px` = metres per font pixel.
+    /// Returns the width in metres.
+    float text(const char* s, V3 origin, V3 right, V3 up, float px, Color col, float m);
+};
+
+std::vector<Vertex> build_garage(const drift::Garage& g);
+std::vector<Vertex> build_car_body(const drift::VehicleParams& p);
+/// Wheel centred at the origin, axle along Z; the rim face points to +Z if outer_positive_z.
+std::vector<Vertex> build_wheel(float radius, float width, bool outer_positive_z);
+/// Soft rounded-rectangle contact shadow (uv packed into vertex colour).
+std::vector<Vertex> build_shadow_quad(float half_len, float half_wid);
+
+}  // namespace gfx

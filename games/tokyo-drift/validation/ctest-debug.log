@@ -1,0 +1,409 @@
+Start testing: Dec 05 02:41 EST
+----------------------------------------------------------
+1/24 Testing: physics.loads_static
+1/24 Test: physics.loads_static
+Command: "/workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug/drift_tests" "loads_static"
+Directory: /workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug
+"physics.loads_static" start time: Dec 05 02:41 EST
+Output:
+----------------------------------------------------------
+PASS loads_static
+1/1 tests passed
+<end of output>
+Test time =   0.01 sec
+----------------------------------------------------------
+Test Passed.
+"physics.loads_static" end time: Dec 05 02:41 EST
+"physics.loads_static" time elapsed: 00:00:00
+----------------------------------------------------------
+
+2/24 Testing: physics.loads_longitudinal
+2/24 Test: physics.loads_longitudinal
+Command: "/workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug/drift_tests" "loads_longitudinal"
+Directory: /workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug
+"physics.loads_longitudinal" start time: Dec 05 02:41 EST
+Output:
+----------------------------------------------------------
+PASS loads_longitudinal
+1/1 tests passed
+<end of output>
+Test time =   0.00 sec
+----------------------------------------------------------
+Test Passed.
+"physics.loads_longitudinal" end time: Dec 05 02:41 EST
+"physics.loads_longitudinal" time elapsed: 00:00:00
+----------------------------------------------------------
+
+3/24 Testing: physics.loads_lateral
+3/24 Test: physics.loads_lateral
+Command: "/workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug/drift_tests" "loads_lateral"
+Directory: /workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug
+"physics.loads_lateral" start time: Dec 05 02:41 EST
+Output:
+----------------------------------------------------------
+PASS loads_lateral
+1/1 tests passed
+<end of output>
+Test time =   0.00 sec
+----------------------------------------------------------
+Test Passed.
+"physics.loads_lateral" end time: Dec 05 02:41 EST
+"physics.loads_lateral" time elapsed: 00:00:00
+----------------------------------------------------------
+
+4/24 Testing: physics.loads_extreme
+4/24 Test: physics.loads_extreme
+Command: "/workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug/drift_tests" "loads_extreme"
+Directory: /workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug
+"physics.loads_extreme" start time: Dec 05 02:41 EST
+Output:
+----------------------------------------------------------
+PASS loads_extreme
+1/1 tests passed
+<end of output>
+Test time =   0.01 sec
+----------------------------------------------------------
+Test Passed.
+"physics.loads_extreme" end time: Dec 05 02:41 EST
+"physics.loads_extreme" time elapsed: 00:00:00
+----------------------------------------------------------
+
+5/24 Testing: physics.tire_slip
+5/24 Test: physics.tire_slip
+Command: "/workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug/drift_tests" "tire_slip"
+Directory: /workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug
+"physics.tire_slip" start time: Dec 05 02:41 EST
+Output:
+----------------------------------------------------------
+PASS tire_slip
+1/1 tests passed
+<end of output>
+Test time =   0.00 sec
+----------------------------------------------------------
+Test Passed.
+"physics.tire_slip" end time: Dec 05 02:41 EST
+"physics.tire_slip" time elapsed: 00:00:00
+----------------------------------------------------------
+
+6/24 Testing: physics.tire_zero
+6/24 Test: physics.tire_zero
+Command: "/workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug/drift_tests" "tire_zero"
+Directory: /workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug
+"physics.tire_zero" start time: Dec 05 02:41 EST
+Output:
+----------------------------------------------------------
+PASS tire_zero
+1/1 tests passed
+<end of output>
+Test time =   0.01 sec
+----------------------------------------------------------
+Test Passed.
+"physics.tire_zero" end time: Dec 05 02:41 EST
+"physics.tire_zero" time elapsed: 00:00:00
+----------------------------------------------------------
+
+7/24 Testing: physics.tire_low_speed
+7/24 Test: physics.tire_low_speed
+Command: "/workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug/drift_tests" "tire_low_speed"
+Directory: /workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug
+"physics.tire_low_speed" start time: Dec 05 02:41 EST
+Output:
+----------------------------------------------------------
+PASS tire_low_speed
+1/1 tests passed
+<end of output>
+Test time =   0.00 sec
+----------------------------------------------------------
+Test Passed.
+"physics.tire_low_speed" end time: Dec 05 02:41 EST
+"physics.tire_low_speed" time elapsed: 00:00:00
+----------------------------------------------------------
+
+8/24 Testing: physics.tire_saturation
+8/24 Test: physics.tire_saturation
+Command: "/workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug/drift_tests" "tire_saturation"
+Directory: /workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug
+"physics.tire_saturation" start time: Dec 05 02:41 EST
+Output:
+----------------------------------------------------------
+PASS tire_saturation
+1/1 tests passed
+<end of output>
+Test time =   0.00 sec
+----------------------------------------------------------
+Test Passed.
+"physics.tire_saturation" end time: Dec 05 02:41 EST
+"physics.tire_saturation" time elapsed: 00:00:00
+----------------------------------------------------------
+
+9/24 Testing: physics.pillar_detection
+9/24 Test: physics.pillar_detection
+Command: "/workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug/drift_tests" "pillar_detection"
+Directory: /workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug
+"physics.pillar_detection" start time: Dec 05 02:41 EST
+Output:
+----------------------------------------------------------
+PASS pillar_detection
+1/1 tests passed
+<end of output>
+Test time =   0.00 sec
+----------------------------------------------------------
+Test Passed.
+"physics.pillar_detection" end time: Dec 05 02:41 EST
+"physics.pillar_detection" time elapsed: 00:00:00
+----------------------------------------------------------
+
+10/24 Testing: physics.pillar_mtv
+10/24 Test: physics.pillar_mtv
+Command: "/workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug/drift_tests" "pillar_mtv"
+Directory: /workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug
+"physics.pillar_mtv" start time: Dec 05 02:41 EST
+Output:
+----------------------------------------------------------
+PASS pillar_mtv
+1/1 tests passed
+<end of output>
+Test time =   0.00 sec
+----------------------------------------------------------
+Test Passed.
+"physics.pillar_mtv" end time: Dec 05 02:41 EST
+"physics.pillar_mtv" time elapsed: 00:00:00
+----------------------------------------------------------
+
+11/24 Testing: physics.wall_contacts
+11/24 Test: physics.wall_contacts
+Command: "/workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug/drift_tests" "wall_contacts"
+Directory: /workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug
+"physics.wall_contacts" start time: Dec 05 02:41 EST
+Output:
+----------------------------------------------------------
+PASS wall_contacts
+1/1 tests passed
+<end of output>
+Test time =   0.00 sec
+----------------------------------------------------------
+Test Passed.
+"physics.wall_contacts" end time: Dec 05 02:41 EST
+"physics.wall_contacts" time elapsed: 00:00:00
+----------------------------------------------------------
+
+12/24 Testing: physics.camera_clearance
+12/24 Test: physics.camera_clearance
+Command: "/workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug/drift_tests" "camera_clearance"
+Directory: /workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug
+"physics.camera_clearance" start time: Dec 05 02:41 EST
+Output:
+----------------------------------------------------------
+PASS camera_clearance
+1/1 tests passed
+<end of output>
+Test time =   0.00 sec
+----------------------------------------------------------
+Test Passed.
+"physics.camera_clearance" end time: Dec 05 02:41 EST
+"physics.camera_clearance" time elapsed: 00:00:00
+----------------------------------------------------------
+
+13/24 Testing: physics.collision_pillar_fast
+13/24 Test: physics.collision_pillar_fast
+Command: "/workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug/drift_tests" "collision_pillar_fast"
+Directory: /workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug
+"physics.collision_pillar_fast" start time: Dec 05 02:41 EST
+Output:
+----------------------------------------------------------
+PASS collision_pillar_fast
+1/1 tests passed
+<end of output>
+Test time =   0.00 sec
+----------------------------------------------------------
+Test Passed.
+"physics.collision_pillar_fast" end time: Dec 05 02:41 EST
+"physics.collision_pillar_fast" time elapsed: 00:00:00
+----------------------------------------------------------
+
+14/24 Testing: physics.collision_wall_fast
+14/24 Test: physics.collision_wall_fast
+Command: "/workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug/drift_tests" "collision_wall_fast"
+Directory: /workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug
+"physics.collision_wall_fast" start time: Dec 05 02:41 EST
+Output:
+----------------------------------------------------------
+PASS collision_wall_fast
+1/1 tests passed
+<end of output>
+Test time =   0.01 sec
+----------------------------------------------------------
+Test Passed.
+"physics.collision_wall_fast" end time: Dec 05 02:41 EST
+"physics.collision_wall_fast" time elapsed: 00:00:00
+----------------------------------------------------------
+
+15/24 Testing: physics.collision_deflection
+15/24 Test: physics.collision_deflection
+Command: "/workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug/drift_tests" "collision_deflection"
+Directory: /workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug
+"physics.collision_deflection" start time: Dec 05 02:41 EST
+Output:
+----------------------------------------------------------
+PASS collision_deflection
+1/1 tests passed
+<end of output>
+Test time =   0.00 sec
+----------------------------------------------------------
+Test Passed.
+"physics.collision_deflection" end time: Dec 05 02:41 EST
+"physics.collision_deflection" time elapsed: 00:00:00
+----------------------------------------------------------
+
+16/24 Testing: physics.acceleration_braking
+16/24 Test: physics.acceleration_braking
+Command: "/workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug/drift_tests" "acceleration_braking"
+Directory: /workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug
+"physics.acceleration_braking" start time: Dec 05 02:41 EST
+Output:
+----------------------------------------------------------
+PASS acceleration_braking
+1/1 tests passed
+<end of output>
+Test time =   0.07 sec
+----------------------------------------------------------
+Test Passed.
+"physics.acceleration_braking" end time: Dec 05 02:41 EST
+"physics.acceleration_braking" time elapsed: 00:00:00
+----------------------------------------------------------
+
+17/24 Testing: physics.drift_recovery
+17/24 Test: physics.drift_recovery
+Command: "/workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug/drift_tests" "drift_recovery"
+Directory: /workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug
+"physics.drift_recovery" start time: Dec 05 02:41 EST
+Output:
+----------------------------------------------------------
+PASS drift_recovery
+1/1 tests passed
+<end of output>
+Test time =   0.04 sec
+----------------------------------------------------------
+Test Passed.
+"physics.drift_recovery" end time: Dec 05 02:41 EST
+"physics.drift_recovery" time elapsed: 00:00:00
+----------------------------------------------------------
+
+18/24 Testing: physics.reset_invariants
+18/24 Test: physics.reset_invariants
+Command: "/workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug/drift_tests" "reset_invariants"
+Directory: /workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug
+"physics.reset_invariants" start time: Dec 05 02:41 EST
+Output:
+----------------------------------------------------------
+PASS reset_invariants
+1/1 tests passed
+<end of output>
+Test time =   0.00 sec
+----------------------------------------------------------
+Test Passed.
+"physics.reset_invariants" end time: Dec 05 02:41 EST
+"physics.reset_invariants" time elapsed: 00:00:00
+----------------------------------------------------------
+
+19/24 Testing: physics.fixed_cadence
+19/24 Test: physics.fixed_cadence
+Command: "/workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug/drift_tests" "fixed_cadence"
+Directory: /workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug
+"physics.fixed_cadence" start time: Dec 05 02:41 EST
+Output:
+----------------------------------------------------------
+PASS fixed_cadence
+1/1 tests passed
+<end of output>
+Test time =   0.12 sec
+----------------------------------------------------------
+Test Passed.
+"physics.fixed_cadence" end time: Dec 05 02:41 EST
+"physics.fixed_cadence" time elapsed: 00:00:00
+----------------------------------------------------------
+
+20/24 Testing: physics.interpolation
+20/24 Test: physics.interpolation
+Command: "/workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug/drift_tests" "interpolation"
+Directory: /workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug
+"physics.interpolation" start time: Dec 05 02:41 EST
+Output:
+----------------------------------------------------------
+PASS interpolation
+1/1 tests passed
+<end of output>
+Test time =   0.00 sec
+----------------------------------------------------------
+Test Passed.
+"physics.interpolation" end time: Dec 05 02:41 EST
+"physics.interpolation" time elapsed: 00:00:00
+----------------------------------------------------------
+
+21/24 Testing: physics.stalled_frames
+21/24 Test: physics.stalled_frames
+Command: "/workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug/drift_tests" "stalled_frames"
+Directory: /workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug
+"physics.stalled_frames" start time: Dec 05 02:41 EST
+Output:
+----------------------------------------------------------
+PASS stalled_frames
+1/1 tests passed
+<end of output>
+Test time =   0.01 sec
+----------------------------------------------------------
+Test Passed.
+"physics.stalled_frames" end time: Dec 05 02:41 EST
+"physics.stalled_frames" time elapsed: 00:00:00
+----------------------------------------------------------
+
+22/24 Testing: physics.deterministic_replay
+22/24 Test: physics.deterministic_replay
+Command: "/workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug/drift_tests" "deterministic_replay"
+Directory: /workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug
+"physics.deterministic_replay" start time: Dec 05 02:41 EST
+Output:
+----------------------------------------------------------
+PASS deterministic_replay
+1/1 tests passed
+<end of output>
+Test time =   0.28 sec
+----------------------------------------------------------
+Test Passed.
+"physics.deterministic_replay" end time: Dec 05 02:41 EST
+"physics.deterministic_replay" time elapsed: 00:00:00
+----------------------------------------------------------
+
+23/24 Testing: audio.synthesis
+23/24 Test: audio.synthesis
+Command: "/workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug/drift_audio_tests"
+Directory: /workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug
+"audio.synthesis" start time: Dec 05 02:41 EST
+Output:
+----------------------------------------------------------
+PASS: deterministic finite stereo PCM, output limit, mute/unmute ramps, invalid telemetry, empty/odd buffers, and sample-rate bounds
+<end of output>
+Test time =   0.07 sec
+----------------------------------------------------------
+Test Passed.
+"audio.synthesis" end time: Dec 05 02:41 EST
+"audio.synthesis" time elapsed: 00:00:00
+----------------------------------------------------------
+
+24/24 Testing: presentation.geometry
+24/24 Test: presentation.geometry
+Command: "/workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug/drift_geometry_tests"
+Directory: /workspace/scratch/3fbc18bcc881/tokyo-drift/build/debug
+"presentation.geometry" start time: Dec 05 02:41 EST
+Output:
+----------------------------------------------------------
+PASS: procedural meshes, finite normals, 20 HUD layouts, short-window spacing, Metal matrix depth
+<end of output>
+Test time =   0.58 sec
+----------------------------------------------------------
+Test Passed.
+"presentation.geometry" end time: Dec 05 02:41 EST
+"presentation.geometry" time elapsed: 00:00:00
+----------------------------------------------------------
+
+End testing: Dec 05 02:41 EST
