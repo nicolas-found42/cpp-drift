@@ -202,6 +202,135 @@ TEST_CASE(drift, rev_limiter_cycles_at_clean_cadence_without_chatter) {
     CHECK(max_rpm <= s.params().engine.limiter_rpm + 250.0 + 1e-6);
 }
 
+TEST_CASE(drift, rev_limiter_holds_an_unloaded_engine_below_the_hard_clamp) {
+    Simulation s(VehicleParams{}, scen::skidpad());
+    const EngineParams& e = s.params().engine;
+    scen::run(s, {.throttle = 1.0, .clutch = 1.0}, 0.5);
+    double min_rpm = 1e9;
+    double max_rpm = 0.0;
+    for (int i = 0; i < static_cast<int>(Simulation::kHz) / 2; ++i) {
+        s.step({.throttle = 1.0, .clutch = 1.0});
+        min_rpm = std::min(min_rpm, s.state().engine_rpm);
+        max_rpm = std::max(max_rpm, s.state().engine_rpm);
+    }
+    CHECK_MSG(max_rpm < e.limiter_rpm + 150.0, "free-rev max %.0f rpm", max_rpm);
+    CHECK_MSG(min_rpm > e.limiter_rpm - 600.0, "free-rev min %.0f rpm", min_rpm);
+    CHECK(std::abs(local_velocity(s.state()).x) < 0.05);  // declutched: the car stays put
+}
+
+TEST_CASE(drift, declutched_engine_drops_from_redline_to_idle_in_about_two_seconds) {
+    // Friction + pumping of a 13B has a large constant part (docs/rotary-free-rev-research.md),
+    // so the engine does not hang above idle after a blip.
+    Simulation s(VehicleParams{}, scen::skidpad());
+    const EngineParams& e = s.params().engine;
+    scen::run(s, {.throttle = 1.0, .clutch = 1.0}, 0.5);
+    double t = 0.0;
+    double t_8000 = -1.0;
+    double t_1000 = -1.0;
+    double rate_2000 = 0.0;
+    double min_rpm = 1e9;
+    double prev = s.state().engine_rpm;
+    for (int i = 0; i < static_cast<int>(Simulation::kHz) * 4; ++i) {
+        s.step({.clutch = 1.0});
+        t += Simulation::kDt;
+        const double rpm = s.state().engine_rpm;
+        if (t_8000 < 0.0 && rpm <= 8000.0) t_8000 = t;
+        if (rate_2000 == 0.0 && rpm <= 2000.0) rate_2000 = (prev - rpm) / Simulation::kDt;
+        if (t_1000 < 0.0 && rpm <= 1000.0) t_1000 = t;
+        min_rpm = std::min(min_rpm, rpm);
+        prev = rpm;
+    }
+    REQUIRE(t_8000 >= 0.0);
+    REQUIRE(t_1000 >= 0.0);
+    CHECK_MSG(t_1000 - t_8000 > 1.5 && t_1000 - t_8000 < 2.6, "8000 -> 1000 rpm took %.2f s",
+              t_1000 - t_8000);
+    CHECK_MSG(rate_2000 > 2000.0, "only %.0f rpm/s at 2,000 rpm", rate_2000);
+    CHECK_MSG(min_rpm > e.idle_rpm - 50.0, "undershot idle to %.0f rpm", min_rpm);
+    CHECK(std::abs(s.state().engine_rpm - e.idle_rpm) < 30.0);
+}
+
+TEST_CASE(drift, braking_downshift_keeps_its_tuned_rpm_drop) {
+    // The free-rev friction curve is for a declutched engine at rest in neutral; the auto box's
+    // 160 ms shift window keeps its own lighter drag so braking downshifts do not chirp the rears.
+    Simulation s(VehicleParams{}, scen::skidpad());
+    scen::cruise_to(s, 25.0);
+    REQUIRE(s.state().gear >= 2);
+    const int start_gear = s.state().gear;
+    double before = 0.0;
+    double lowest = 1e9;
+    bool shifted = false;
+    for (int i = 0; i < static_cast<int>(Simulation::kHz) * 3 && !shifted; ++i) {
+        const double rpm = s.state().engine_rpm;
+        s.step({.brake = 0.6});
+        if (s.state().gear < start_gear) {
+            before = rpm;
+            while (s.state().shift_timer > 0.0) {
+                lowest = std::min(lowest, s.state().engine_rpm);
+                s.step({.brake = 0.6});
+            }
+            shifted = true;
+        }
+    }
+    REQUIRE(shifted);
+    CHECK_MSG(before - lowest < 300.0, "engine fell %.0f rpm during the downshift",
+              before - lowest);
+}
+
+TEST_CASE(drift, stock_engine_map_matches_factory_figures_and_pulls_less) {
+    const EngineParams street{};
+    CHECK(street.map == EngineMap::StreetTune);
+    CHECK(street.curve_nm == engine_map_curve(EngineMap::StreetTune));
+
+    auto peak = [&](EngineMap map, double& torque_nm, double& power_kw) {
+        const auto curve = engine_map_curve(map);
+        torque_nm = 0.0;
+        power_kw = 0.0;
+        for (std::size_t i = 0; i < curve.size(); ++i) {
+            torque_nm = std::max(torque_nm, curve[i]);
+            power_kw = std::max(power_kw, curve[i] * street.curve_rpm[i] * kPi / 30.0 / 1000.0);
+        }
+    };
+    double stock_nm = 0.0;
+    double stock_kw = 0.0;
+    double street_nm = 0.0;
+    double street_kw = 0.0;
+    peak(EngineMap::Stock, stock_nm, stock_kw);
+    peak(EngineMap::StreetTune, street_nm, street_kw);
+    CHECK_NEAR(stock_nm, 314.0, 0.5);                // Mazda: 314 Nm @ 5,000 rpm
+    CHECK_MSG(std::abs(stock_kw - 206.0) < 3.0, "stock peak %.1f kW", stock_kw);  // 280 PS
+    CHECK_MSG(street_kw > 230.0, "street peak %.1f kW", street_kw);
+
+    // From standstill both maps are traction-limited in 1st and 2nd, so compare a rolling pull
+    // from 25 m/s, where the extra torque reaches the road.
+    auto gain = [](EngineMap map) {
+        Simulation s(VehicleParams{}, scen::skidpad());
+        s.set_engine_map(map);
+        scen::cruise_to(s, 25.0);
+        const double v0 = local_velocity(s.state()).x;
+        scen::run(s, {.throttle = 1.0}, 2.0);
+        return local_velocity(s.state()).x - v0;
+    };
+    const double dv_stock = gain(EngineMap::Stock);
+    const double dv_street = gain(EngineMap::StreetTune);
+    CHECK_MSG(dv_stock < dv_street - 0.25, "stock +%.2f m/s vs street +%.2f m/s in 2 s", dv_stock,
+              dv_street);
+    CHECK(dv_stock > 2.0);
+}
+
+TEST_CASE(drift, holding_brake_at_rest_reverses_in_auto_and_throttle_returns_to_first) {
+    Simulation s(VehicleParams{}, scen::skidpad());
+    REQUIRE(!s.state().manual);
+    scen::run(s, {.brake = 1.0}, 2.0);
+    CHECK(s.state().gear == -1);
+    CHECK_MSG(local_velocity(s.state()).x < -1.0, "reverse vx %.2f", local_velocity(s.state()).x);
+    CHECK(s.state().engine_rpm < s.params().engine.limiter_rpm + 150.0);
+
+    // W brakes the reversing car to a stop, then selects 1st and drives forward.
+    scen::run(s, {.throttle = 1.0}, 3.0);
+    CHECK(s.state().gear == 1);
+    CHECK_MSG(local_velocity(s.state()).x > 1.0, "forward vx %.2f", local_velocity(s.state()).x);
+}
+
 TEST_CASE(drift, scoring_preserves_multiplier_across_s_turn_and_scores_high_angle_entry) {
     const VehicleParams vp{};
     DriftScore sc{};

@@ -17,6 +17,7 @@ ctest --preset debug --output-on-failure
 cmake --preset release && cmake --build --preset release
 ./build/release/bin/rx7drift     # -O3 -mcpu=apple-m1 -flto=thin
 ./build/release/bin/rx7drift --capture ./captures  # headless Metal PPM showcase capture
+./build/release/drift_bench      # handling figures per engine map and diff (--csv for a sheet)
 ```
 
 **metal-cpp lookup order:** `-DMETAL_CPP_DIR=…`, then `$METAL_CPP_DIR`, then `third_party/metal-cpp`,
@@ -35,13 +36,14 @@ come in as SYSTEM includes.
 | Key | Action | Gamepad |
 |---|---|---|
 | W / Up | throttle | RT |
-| S / Down | brake (hold at a standstill to reverse) | LT |
+| S / Down | brake; in auto, hold at a standstill to reverse (in manual, Q from 1st at a standstill selects R) | LT |
 | A D / Left Right | steer | left stick |
 | Space | handbrake (auto-declutches) | A |
 | Left / Right Shift | clutch kick | X |
 | Q / E | shift down / up (switches to manual) | LB / RB |
 | T | toggle auto / manual | |
 | V | cycle rear differential (2-Way LSD / 1.5-Way / OEM Torsen / Spool) | |
+| B | engine map: light street tune (~325 PS, default) / factory Series 8 (280 PS, 314 N·m) | |
 | R | reset to spawn | B |
 | M | mute (click-free ramp) | Back |
 | C | camera: chase / bonnet / TV | Y |
@@ -49,6 +51,7 @@ come in as SYSTEM includes.
 | K | cycle factory FD3S paint (Vintage Red / Yellow / Blue / White / Black) | |
 | P | pause (also pauses automatically on focus loss) | Start |
 | F | fullscreen | |
+| G | telemetry: per-tyre load, grip use and slip angle; LSD torque; steering / countersteer | |
 | H | hide or show help | |
 | Esc | quit | |
 
@@ -73,7 +76,8 @@ physics/   drift_physics: a headless static library (links only the C++ runtime)
               deterministic per-wheel surface_grip_at map matching concrete sheen & parking bays
   simulation  240 Hz step, anti-tunnelling sweep, contact resolution, drift scoring, input shaping
   timestep    integer-exact fixed-step accumulator (frame-delta clamp + step cap)
-tests/     zero-dependency harness, 64 cases in 7 CTest suites (including procedural geometry)
+tests/     zero-dependency harness, 73 cases in 8 CTest suites (incl. procedural geometry and the HUD)
+tools/     drift_bench: 0-100, 400 m, 100-0, free-rev, lift turn-in and held-drift figures
 game/      rx7drift executable
   metal_impl.cpp  the only TU defining NS_/CA_/MTL_PRIVATE_IMPLEMENTATION
   renderer        CAMetalLayer from SDL_Metal_GetLayer, 4x memoryless MSAA, reverse-Z Depth32Float,
@@ -85,7 +89,7 @@ game/      rx7drift executable
   hud             5x7 bitmap-font HUD, integer-scaled from the drawable's pixel size
   audio           SDL audio callback: two-rotor pulse synthesis, exhaust resonances, overrun pops,
                   limiter, sequential-turbo whistle and blow-off, tyre screech, impact thuds
-  main            loop, input, cameras, skids, smoke, per-frame NS::AutoreleasePool
+  main            loop, input, cameras, skids, smoke, exhaust flames, per-frame NS::AutoreleasePool
 ```
 
 **Frame loop:** measured frame time, in integer ns, goes into `FixedStepClock`. Deltas are capped
@@ -120,9 +124,9 @@ shrinks in narrow windows.
 
 **Verified on Apple Silicon:** both Debug (ASan + UBSan) and Release (ThinLTO) builds compile with
 zero warnings under full `-Werror` and link against Metal, QuartzCore, Foundation, and SDL2; all
-**7 of 7 CTest suites (64 cases)** pass in Debug and Release; the embedded MSL shaders compile
+**8 of 8 CTest suites (73 cases)** pass in Debug and Release; the embedded MSL shaders compile
 cleanly on the local Metal device; and headless 4× memoryless MSAA Metal captures (`--capture`)
 render all 5 factory paints, pop-up states, reverse/brake lighting, and desktop/portrait/tiny HUD
-layouts (including boost bar and active differential readout) cleanly. Live interactive
-keyboard/gamepad steering, audio playback, and windowed display presentation remain unverified in
-this headless pass.
+layouts (including boost bar, active differential readout and the telemetry overlay) cleanly. Live
+interactive keyboard/gamepad steering, audio playback, and windowed display presentation remain
+unverified in this headless pass.
