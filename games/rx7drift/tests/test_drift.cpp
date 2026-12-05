@@ -276,6 +276,47 @@ TEST_CASE(drift, braking_downshift_keeps_its_tuned_rpm_drop) {
               before - lowest);
 }
 
+TEST_CASE(drift, stock_engine_map_matches_factory_figures_and_pulls_less) {
+    const EngineParams street{};
+    CHECK(street.map == EngineMap::StreetTune);
+    CHECK(street.curve_nm == engine_map_curve(EngineMap::StreetTune));
+
+    auto peak = [&](EngineMap map, double& torque_nm, double& power_kw) {
+        const auto curve = engine_map_curve(map);
+        torque_nm = 0.0;
+        power_kw = 0.0;
+        for (std::size_t i = 0; i < curve.size(); ++i) {
+            torque_nm = std::max(torque_nm, curve[i]);
+            power_kw = std::max(power_kw, curve[i] * street.curve_rpm[i] * kPi / 30.0 / 1000.0);
+        }
+    };
+    double stock_nm = 0.0;
+    double stock_kw = 0.0;
+    double street_nm = 0.0;
+    double street_kw = 0.0;
+    peak(EngineMap::Stock, stock_nm, stock_kw);
+    peak(EngineMap::StreetTune, street_nm, street_kw);
+    CHECK_NEAR(stock_nm, 314.0, 0.5);                // Mazda: 314 Nm @ 5,000 rpm
+    CHECK_MSG(std::abs(stock_kw - 206.0) < 3.0, "stock peak %.1f kW", stock_kw);  // 280 PS
+    CHECK_MSG(street_kw > 230.0, "street peak %.1f kW", street_kw);
+
+    // From standstill both maps are traction-limited in 1st and 2nd, so compare a rolling pull
+    // from 25 m/s, where the extra torque reaches the road.
+    auto gain = [](EngineMap map) {
+        Simulation s(VehicleParams{}, scen::skidpad());
+        s.set_engine_map(map);
+        scen::cruise_to(s, 25.0);
+        const double v0 = local_velocity(s.state()).x;
+        scen::run(s, {.throttle = 1.0}, 2.0);
+        return local_velocity(s.state()).x - v0;
+    };
+    const double dv_stock = gain(EngineMap::Stock);
+    const double dv_street = gain(EngineMap::StreetTune);
+    CHECK_MSG(dv_stock < dv_street - 0.25, "stock +%.2f m/s vs street +%.2f m/s in 2 s", dv_stock,
+              dv_street);
+    CHECK(dv_stock > 2.0);
+}
+
 TEST_CASE(drift, holding_brake_at_rest_reverses_in_auto_and_throttle_returns_to_first) {
     Simulation s(VehicleParams{}, scen::skidpad());
     REQUIRE(!s.state().manual);

@@ -551,6 +551,7 @@ int run_headless_capture(const std::string& out_dir) {
     hs.camera_name = "CHASE";
     hs.paint_name = kFactoryPaints[0].name;
     hs.diff_name = drift::diff_name(sim.params().diff.type);
+    hs.engine_map_name = drift::engine_map_name(sim.params().engine.map);
     gfx::build_hud(hud, hs, 1280, 720);
 
     bool ok = true;
@@ -833,6 +834,11 @@ int main(int argc, char** argv) {
                         case SDLK_g: hud_state.show_telemetry = !hud_state.show_telemetry; break;
                         case SDLK_l: headlights = !headlights; break;
                         case SDLK_k: paint_index = (paint_index + 1) % kFactoryPaints.size(); break;
+                        case SDLK_b:
+                            sim.set_engine_map(sim.params().engine.map == drift::EngineMap::Stock
+                                                   ? drift::EngineMap::StreetTune
+                                                   : drift::EngineMap::Stock);
+                            break;
                         case SDLK_v:
                             diff_index = (diff_index + 1) % kDiffCycle.size();
                             sim.set_diff(drift::make_diff_preset(kDiffCycle[diff_index]));
@@ -942,6 +948,7 @@ int main(int argc, char** argv) {
             hud_state.camera_name = camera.name();
             hud_state.paint_name = kFactoryPaints[paint_index].name;
             hud_state.diff_name = drift::diff_name(vp.diff.type);
+            hud_state.engine_map_name = drift::engine_map_name(vp.engine.map);
             gfx::build_hud(hud, hud_state, static_cast<std::uint32_t>(dw), static_cast<std::uint32_t>(dh));
 
             const float time_s = static_cast<float>(std::fmod(elapsed, 3600.0));

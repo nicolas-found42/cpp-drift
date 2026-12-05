@@ -120,6 +120,26 @@ std::pair<double, double> solve_rear_pair_slip(double w_l0, double w_r0, double 
 
 }  // namespace
 
+std::array<double, 10> engine_map_curve(EngineMap map) noexcept {
+    switch (map) {
+        case EngineMap::StreetTune: break;
+        case EngineMap::Stock:
+            // Series 8 factory map (280 PS @ 6,500, 314 Nm @ 5,000) resampled onto curve_rpm
+            // from docs/physics-research.md §2.2; the 1,000 rpm grid puts peak power at
+            // ~279 PS @ 7,000.
+            return {95, 120, 175, 255, 298, 314, 308, 280, 228, 162};
+    }
+    return EngineParams{}.curve_nm;
+}
+
+const char* engine_map_name(EngineMap map) noexcept {
+    switch (map) {
+        case EngineMap::StreetTune: return "STREET 325PS";
+        case EngineMap::Stock: return "STOCK 280PS";
+    }
+    return "";
+}
+
 DiffParams make_diff_preset(DiffType type) noexcept {
     switch (type) {
         case DiffType::TwoWayLsd:
