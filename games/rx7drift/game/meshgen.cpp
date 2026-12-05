@@ -1351,96 +1351,296 @@ std::vector<Vertex> build_headlight_pod(bool /*right_side*/) {
 }
 
 // --------------------------------------------------------------------------------------------
-// Wheels (staggered 17", rounded sidewalls, 3D concave 5-spoke alloys, 314 mm rotors) & decals
+// Wheels (staggered 17" Spirit R BBS 8-Y-spoke forged mesh, 314 mm cross-drilled rotors,
+//         sculpted 4-piston red calipers, 14-ring Potenza tires) & underbody shadow quad
 // --------------------------------------------------------------------------------------------
 
-std::vector<Vertex> build_wheel(float radius, float width, bool outer_positive_z) {
-    MeshBuilder mb;
-    const float s = outer_positive_z ? 1.0f : -1.0f;
-    const V3 axis{0, 0, s};  // points to the outer face
-    const V3 u{1, 0, 0};
-    const V3 v = cross(axis, u);
-    const Color rubber{0.025f, 0.026f, 0.029f};
-    const Color rim{0.72f, 0.74f, 0.77f};
-    const Color rim_inner{0.34f, 0.36f, 0.39f};
-    const Color rotor{0.52f, 0.54f, 0.57f};
-    const Color dark{0.018f, 0.019f, 0.022f};
-    const float hw = 0.5f * width;
-    const float rim_r = 0.215f;
-    const int segs = 36;
+namespace {
 
-    // Beveled tire profile (5-ring rounded shoulder & crown instead of sharp drum).
-    const std::array<std::array<float, 2>, 6> tprof{{
-        {-hw, rim_r},
-        {-hw, radius - 0.022f},
-        {-hw + 0.018f, radius},
-        {hw - 0.018f, radius},
-        {hw, radius - 0.022f},
-        {hw, rim_r},
+/// Smooth 6-sided chamfered beam extruded along a polyline of centers + lateral/depth half-extents.
+void add_sculpted_spoke_strip(MeshBuilder& mb, const std::vector<V3>& pts,
+                              const std::vector<V3>& sides, const std::vector<V3>& depths,
+                              const std::vector<float>& hw, const std::vector<float>& hd,
+                              Color col, float m) {
+    // Hexagonal beveled profile: broad front face, chamfered outer flanks, tapered back ridge.
+    constexpr std::array<std::array<float, 2>, 6> kSec{{
+        {-0.80f, 1.00f},
+        {0.80f, 1.00f},
+        {1.00f, 0.35f},
+        {0.68f, -1.00f},
+        {-0.68f, -1.00f},
+        {-1.00f, 0.35f},
     }};
+    auto ring_pt = [&](std::size_t i, std::size_t k) {
+        return pts[i] + sides[i] * (kSec[k][0] * hw[i]) + depths[i] * (kSec[k][1] * hd[i]);
+    };
+    auto ring_nrm = [&](std::size_t i, std::size_t k) {
+        const std::size_t kp = (k + 1) % 6;
+        const std::size_t km = (k + 5) % 6;
+        const V3 t = ring_pt(i, kp) - ring_pt(i, km);
+        const V3 fwd = (i + 1 < pts.size()) ? (pts[i + 1] - pts[i]) : (pts[i] - pts[i - 1]);
+        V3 n = normalize(cross(t, fwd));
+        if (dot(n, ring_pt(i, k) - pts[i]) < 0.0f) n = -n;
+        return n;
+    };
+    for (std::size_t i = 0; i + 1 < pts.size(); ++i) {
+        for (std::size_t k = 0; k < 6; ++k) {
+            const std::size_t kn = (k + 1) % 6;
+            const V3 a = ring_pt(i, k), b = ring_pt(i + 1, k);
+            const V3 c = ring_pt(i + 1, kn), d = ring_pt(i, kn);
+            const V3 na = ring_nrm(i, k), nb = ring_nrm(i + 1, k);
+            const V3 nc = ring_nrm(i + 1, kn), nd = ring_nrm(i, kn);
+            if (length(cross(b - a, c - a)) > 1e-9f) {
+                mb.vertex(a, na, col, m);
+                mb.vertex(b, nb, col, m);
+                mb.vertex(c, nc, col, m);
+            }
+            if (length(cross(c - a, d - a)) > 1e-9f) {
+                mb.vertex(a, na, col, m);
+                mb.vertex(c, nc, col, m);
+                mb.vertex(d, nd, col, m);
+            }
+        }
+    }
+    // Cap both ends so no hollow tube openings appear from grazing angles.
+    const V3 n_start = normalize(pts[0] - pts[1]);
+    const V3 n_end = normalize(pts.back() - pts[pts.size() - 2]);
+    for (std::size_t k = 0; k < 6; ++k) {
+        const std::size_t kn = (k + 1) % 6;
+        mb.tri(pts[0], ring_pt(0, kn), ring_pt(0, k), n_start, col, m);
+        mb.tri(pts.back(), ring_pt(pts.size() - 1, k), ring_pt(pts.size() - 1, kn), n_end, col, m);
+    }
+}
+
+/// Sweeps a smooth closed surface of revolution around `axis` through (z_along_axis, radius) pairs.
+template <std::size_t N>
+void add_lathe(MeshBuilder& mb, const std::array<std::array<float, 2>, N>& prof, V3 axis, V3 u,
+               int segs, Color col, float m, bool flip_normals = false) {
+    const V3 v = cross(axis, u);
+    const float ns = flip_normals ? -1.0f : 1.0f;
+    auto prof_n = [&](std::size_t k, V3 rad_dir) {
+        const std::size_t km = k > 0 ? k - 1 : 0;
+        const std::size_t kp = (k + 1 < N) ? k + 1 : N - 1;
+        const float dz = prof[kp][0] - prof[km][0];
+        const float dr = prof[kp][1] - prof[km][1];
+        return normalize((rad_dir * dz - axis * dr) * ns);
+    };
     for (int i = 0; i < segs; ++i) {
         const float a0 = 2.0f * kPiF * static_cast<float>(i) / static_cast<float>(segs);
         const float a1 = 2.0f * kPiF * static_cast<float>(i + 1) / static_cast<float>(segs);
         const V3 d0 = u * std::cos(a0) + v * std::sin(a0);
         const V3 d1 = u * std::cos(a1) + v * std::sin(a1);
-        for (std::size_t k = 0; k + 1 < tprof.size(); ++k) {
-            const float z0 = tprof[k][0], r0 = tprof[k][1];
-            const float z1 = tprof[k + 1][0], r1 = tprof[k + 1][1];
-            const float dz = z1 - z0, dr = r1 - r0;
-            const V3 n0 = normalize(d0 * dz - axis * dr);
-            const V3 n1 = normalize(d1 * dz - axis * dr);
+        for (std::size_t k = 0; k + 1 < N; ++k) {
+            const float z0 = prof[k][0], r0 = prof[k][1];
+            const float z1 = prof[k + 1][0], r1 = prof[k + 1][1];
+            if (std::hypot(z1 - z0, r1 - r0) < 1e-6f) continue;
             const V3 p00 = d0 * r0 + axis * z0;
             const V3 p10 = d1 * r0 + axis * z0;
             const V3 p11 = d1 * r1 + axis * z1;
             const V3 p01 = d0 * r1 + axis * z1;
-            mb.vertex(p00, n0, rubber, mat::Rubber);
-            mb.vertex(p10, n1, rubber, mat::Rubber);
-            mb.vertex(p11, n1, rubber, mat::Rubber);
-            mb.vertex(p00, n0, rubber, mat::Rubber);
-            mb.vertex(p11, n1, rubber, mat::Rubber);
-            mb.vertex(p01, n0, rubber, mat::Rubber);
+            const V3 n00 = prof_n(k, d0), n10 = prof_n(k, d1);
+            const V3 n11 = prof_n(k + 1, d1), n01 = prof_n(k + 1, d0);
+            if (length(cross(p10 - p00, p11 - p00)) > 1e-9f) {
+                mb.vertex(p00, n00, col, m);
+                mb.vertex(p10, n10, col, m);
+                mb.vertex(p11, n11, col, m);
+            }
+            if (length(cross(p11 - p00, p01 - p00)) > 1e-9f) {
+                mb.vertex(p00, n00, col, m);
+                mb.vertex(p11, n11, col, m);
+                mb.vertex(p01, n01, col, m);
+            }
         }
     }
-    mb.disc(axis * -hw, -axis, u, rim_r, segs, dark, mat::Trim);  // inner backing
+}
 
-    // Machined 17" outer lip + deep recessed barrel.
-    mb.annulus(axis * (hw + 0.002f), axis, u, rim_r - 0.026f, rim_r + 0.002f, segs, rim,
-               mat::Metal);
-    mb.tube(axis * (hw - 0.036f), axis, u, rim_r - 0.026f, 0.038f, segs, rim_inner, mat::Metal);
-    mb.disc(axis * (hw - 0.078f), axis, u, rim_r - 0.026f, segs, dark, mat::Trim);
+}  // namespace
 
-    // Spinning 314 mm ventilated brake rotor (r = 0.157 m) + dark center rotor hat.
-    mb.annulus(axis * (hw - 0.056f), axis, u, 0.072f, 0.157f, 28, rotor, mat::Metal);
-    mb.disc(axis * (hw - 0.054f), axis, u, 0.074f, 20, {0.10f, 0.105f, 0.115f}, mat::Metal);
-    // Subtle dark radial brake slots on rotor face so wheel rotation reads cleanly.
-    for (int k = 0; k < 6; ++k) {
-        const float a = 2.0f * kPiF * static_cast<float>(k) / 6.0f;
-        const V3 dir = u * std::cos(a) + v * std::sin(a);
-        const V3 side = cross(axis, dir) * 0.0045f;
-        const V3 r0 = dir * 0.082f + axis * (hw - 0.054f);
-        const V3 r1 = dir * 0.148f + axis * (hw - 0.054f);
-        mb.quad(r0 - side, r1 - side, r1 + side, r0 + side, dark, mat::Trim);
+std::vector<Vertex> build_wheel(float radius, float width, bool outer_positive_z) {
+    MeshBuilder mb;
+    const float s = outer_positive_z ? 1.0f : -1.0f;
+    const V3 axis{0, 0, s};  // points to the outer wheel face
+    const V3 u{1, 0, 0};
+    const V3 v = cross(axis, u);
+
+    const Color rubber{0.036f, 0.038f, 0.042f};
+    const Color bbs_face{0.83f, 0.85f, 0.89f};      // Spirit R BBS hyper-silver forged face
+    const Color bbs_lip{0.92f, 0.94f, 0.97f};       // diamond-cut polished stepped rim lip
+    const Color bbs_barrel{0.34f, 0.36f, 0.40f};    // shaded inner wheel barrel
+    const Color rotor_iron{0.60f, 0.62f, 0.66f};    // 314 mm cross-drilled cast-iron rotor
+    const Color rotor_hat{0.14f, 0.145f, 0.16f};    // anodized center rotor hat
+    const Color cap_black{0.025f, 0.028f, 0.034f};  // Mazda center cap background
+    const Color dark{0.015f, 0.016f, 0.019f};
+    const Color lug_chrome{0.86f, 0.88f, 0.92f};
+
+    const float hw = 0.5f * width;
+    const float rim_r = 0.2159f;  // exact 17" bead seat radius (431.8 mm / 2)
+    const int segs = 48;
+    const bool is_rear = width > 0.245f;
+
+    // 14-ring rounded Bridgestone Potenza profile (rim protector lip, convex sidewall belly,
+    // smoothly rounded tread shoulders, subtle tread crown — stays strictly inside +/-hw).
+    const float hw_tread = hw - 0.016f;
+    const float hw_bead = hw - 0.005f;
+    const std::array<std::array<float, 2>, 14> tprof{{
+        {-hw_bead, rim_r - 0.003f},
+        {-hw, rim_r + 0.008f},
+        {-hw, rim_r + 0.032f},
+        {-hw + 0.002f, radius - 0.052f},
+        {-hw + 0.006f, radius - 0.026f},
+        {-hw + 0.014f, radius - 0.008f},
+        {-hw_tread - 0.012f, radius - 0.001f},
+        {hw_tread + 0.012f, radius - 0.001f},
+        {hw - 0.014f, radius - 0.008f},
+        {hw - 0.006f, radius - 0.026f},
+        {hw - 0.002f, radius - 0.052f},
+        {hw, rim_r + 0.032f},
+        {hw, rim_r + 0.008f},
+        {hw_bead, rim_r - 0.003f},
+    }};
+    add_lathe(mb, tprof, axis, u, segs, rubber, mat::Rubber, false);
+    // Subtle center tread crown highlight ring & inner barrel closure disc.
+    mb.disc(axis * (-hw_bead + 0.004f), -axis, u, rim_r - 0.003f, segs, dark, mat::Trim);
+
+    // Diamond-cut stepped 17" BBS outer lip (polished Chrome material catches crisp rim rings).
+    const float lip_z = hw - 0.003f;
+    const std::array<std::array<float, 2>, 7> lip_prof{{
+        {lip_z - 0.006f, rim_r + 0.001f},
+        {lip_z + 0.001f, rim_r - 0.002f},
+        {lip_z + 0.002f, rim_r - 0.010f},
+        {lip_z - 0.008f, rim_r - 0.014f},
+        {lip_z - 0.015f, rim_r - 0.024f},
+        {lip_z - 0.026f, rim_r - 0.026f},
+        {lip_z - 0.034f, rim_r - 0.028f},
+    }};
+    add_lathe(mb, lip_prof, axis, u, segs, bbs_lip, mat::Chrome, true);
+
+    // Deep concave shaded inner rim barrel (135 mm deep behind outer lip).
+    const std::array<std::array<float, 2>, 4> barrel_prof{{
+        {lip_z - 0.033f, rim_r - 0.028f},
+        {lip_z - 0.072f, rim_r - 0.030f},
+        {lip_z - 0.125f, rim_r - 0.032f},
+        {-hw + 0.012f, rim_r - 0.034f},
+    }};
+    add_lathe(mb, barrel_prof, axis, u, segs, bbs_barrel, mat::Metal, true);
+
+    // 314 mm ventilated cross-drilled Spirit R brake rotor (r = 0.157 m, 32 mm F / 20 mm R thick).
+    const float rot_front_z = hw - (is_rear ? 0.074f : 0.068f);
+    const float rot_thick = is_rear ? 0.020f : 0.028f;
+    const float rot_back_z = rot_front_z - rot_thick;
+    mb.annulus(axis * rot_front_z, axis, u, 0.084f, 0.157f, 40, rotor_iron, mat::BrakeRotor);
+    mb.annulus(axis * rot_back_z, -axis, u, 0.084f, 0.157f, 40, rotor_iron, mat::BrakeRotor);
+    // Vented dark outer rotor edge + stepped cast rotor hat.
+    mb.tube(axis * (0.5f * (rot_front_z + rot_back_z)), axis, u, 0.157f, 0.5f * rot_thick, 40,
+            {0.24f, 0.25f, 0.27f}, mat::Metal);
+    const std::array<std::array<float, 2>, 4> hat_prof{{
+        {rot_front_z - 0.002f, 0.086f},
+        {rot_front_z + 0.016f, 0.082f},
+        {rot_front_z + 0.020f, 0.076f},
+        {rot_front_z + 0.020f, 0.042f},
+    }};
+    add_lathe(mb, hat_prof, axis, u, 28, rotor_hat, mat::Metal, false);
+
+    // Spirit R BBS RG-R forged 8-Y-spoke (16-spoke mesh) center face with staggered rear concavity.
+    const float dish = is_rear ? 0.014f : 0.008f;
+    const float z_hub = hw - 0.028f - dish;
+    const float z_rim_seat = hw - 0.015f;
+    const float r_rim_seat = rim_r - 0.025f;
+
+    for (int k = 0; k < 8; ++k) {
+        const float a_root = 2.0f * kPiF * static_cast<float>(k) / 8.0f;
+        const V3 d_root = u * std::cos(a_root) + v * std::sin(a_root);
+        const V3 s_root = cross(axis, d_root);
+        // Sculpted Y-stem from hub ring (r = 0.062) to crotch (r = 0.095).
+        {
+            std::vector<V3> pts;
+            std::vector<V3> sides;
+            std::vector<V3> depths;
+            std::vector<float> hws;
+            std::vector<float> hds;
+            for (int st = 0; st <= 2; ++st) {
+                const float t = static_cast<float>(st) / 2.0f;
+                const float r = mixf(0.060f, 0.094f, t);
+                const float z = mixf(z_hub, mixf(z_hub, z_rim_seat, 0.34f), t);
+                pts.push_back(d_root * r + axis * z);
+                sides.push_back(s_root);
+                depths.push_back(axis);
+                hws.push_back(mixf(0.0145f, 0.0125f, t));
+                hds.push_back(mixf(0.0095f, 0.0085f, t));
+            }
+            add_sculpted_spoke_strip(mb, pts, sides, depths, hws, hds, bbs_face, mat::Metal);
+        }
+        // Twin curved Y-fork arms sweeping +/-14.8 deg out to the stepped rim lip.
+        for (const float arm_sign : {-1.0f, 1.0f}) {
+            std::vector<V3> pts;
+            std::vector<V3> sides;
+            std::vector<V3> depths;
+            std::vector<float> hws;
+            std::vector<float> hds;
+            constexpr int kSteps = 5;
+            for (int st = 0; st <= kSteps; ++st) {
+                const float t = static_cast<float>(st) / static_cast<float>(kSteps);
+                const float r = mixf(0.088f, r_rim_seat + 0.003f, t);
+                // Graceful convex S-curve opening cleanly into the BBS mesh diamond rhythm.
+                const float spread = arm_sign * 0.255f * std::pow(t, 0.76f);
+                const float a = a_root + spread;
+                const V3 dir = u * std::cos(a) + v * std::sin(a);
+                const float z = mixf(mixf(z_hub, z_rim_seat, 0.32f), z_rim_seat,
+                                     t * (0.70f + 0.30f * t));
+                pts.push_back(dir * r + axis * z);
+                sides.push_back(cross(axis, dir));
+                depths.push_back(axis);
+                // Muscular root and outer rim fillet foot tapering smoothly at mid-spoke.
+                const float waist = 0.0072f + 0.0040f * (1.0f - std::sin(t * kPiF));
+                hws.push_back(waist);
+                hds.push_back(mixf(0.0082f, 0.0062f, t));
+            }
+            add_sculpted_spoke_strip(mb, pts, sides, depths, hws, hds, bbs_face, mat::Metal);
+        }
     }
 
-    // Five 3D concave sculpted alloy spokes with real depth + beveled side walls.
-    for (int k = 0; k < 5; ++k) {
-        const float a = 2.0f * kPiF * static_cast<float>(k) / 5.0f;
-        const V3 dir = u * std::cos(a) + v * std::sin(a);
-        const V3 side = cross(axis, dir);
-        const V3 p_in = dir * 0.048f + axis * (hw - 0.024f);
-        const V3 p_out = dir * (rim_r - 0.024f) + axis * (hw - 0.006f);
-        add_tapered_bar(mb, p_in, p_out, side, 0.022f, 0.029f, axis, 0.010f, 0.008f, rim,
-                        mat::Metal);
-    }
-    // Recessed center hub cap + 5 lug-nut pockets.
-    mb.tube(axis * (hw - 0.026f), axis, u, 0.056f, 0.012f, 18, rim_inner, mat::Metal);
-    mb.disc(axis * (hw - 0.014f), axis, u, 0.056f, 18, rim, mat::Metal);
-    mb.disc(axis * (hw - 0.011f), axis, u, 0.022f, 14, {0.14f, 0.145f, 0.16f}, mat::Metal);
+    // Sculpted recessed 5-lug center hub bowl (exact OEM 5x114.3 mm PCD -> r = 0.05715 m).
+    const std::array<std::array<float, 2>, 5> hub_prof{{
+        {z_hub - 0.012f, 0.068f},
+        {z_hub + 0.006f, 0.068f},
+        {z_hub + 0.007f, 0.062f},
+        {z_hub - 0.002f, 0.052f},
+        {z_hub - 0.002f, 0.028f},
+    }};
+    add_lathe(mb, hub_prof, axis, u, 32, bbs_face, mat::Metal, false);
+    mb.disc(axis * (z_hub - 0.002f), axis, u, 0.062f, 32, bbs_face, mat::Metal);
+
+    // Five recessed dark lug-nut pockets + gleaming 6-sided chrome lug nuts at r = 0.044 m (scaled
+    // cleanly inside the compact 66 mm BBS hub ring).
     for (int k = 0; k < 5; ++k) {
         const float a = 2.0f * kPiF * (static_cast<float>(k) + 0.5f) / 5.0f;
-        const V3 p = (u * std::cos(a) + v * std::sin(a)) * 0.036f + axis * (hw - 0.012f);
-        mb.disc(p, axis, u, 0.007f, 8, dark, mat::Trim);
+        const V3 pc = (u * std::cos(a) + v * std::sin(a)) * 0.044f;
+        mb.disc(pc + axis * (z_hub + 0.0005f), axis, u, 0.0095f, 12, dark, mat::Trim);
+        mb.tube(pc + axis * (z_hub + 0.003f), axis, u, 0.0058f, 0.0045f, 6, lug_chrome,
+                mat::Chrome);
+        mb.disc(pc + axis * (z_hub + 0.0075f), axis, u, 0.0058f, 6, lug_chrome, mat::Chrome);
     }
+
+    // Glossy black center cap with chrome bezel ring + stylized silver Mazda Flying-M gullwing.
+    const float z_cap = z_hub + 0.0045f;
+    mb.tube(axis * (z_cap - 0.003f), axis, u, 0.027f, 0.004f, 24, bbs_lip, mat::Chrome);
+    mb.disc(axis * z_cap, axis, u, 0.026f, 24, cap_black, mat::GlossTrim);
+    mb.annulus(axis * (z_cap + 0.0008f), axis, u, 0.017f, 0.0205f, 24, lug_chrome, mat::Chrome);
+    // Crisp Flying-M V-wings inside center cap ring.
+    const V3 cap_c = axis * (z_cap + 0.0012f);
+    for (const float sv : {-1.0f, 1.0f}) {
+        const V3 p0 = cap_c + u * (sv * 0.0155f) + v * 0.006f;
+        const V3 p1 = cap_c + u * (sv * 0.004f) - v * 0.009f;
+        const V3 p2 = cap_c + u * (sv * 0.001f) - v * 0.009f;
+        const V3 p3 = cap_c + u * (sv * 0.013f) + v * 0.009f;
+        mb.quad(p0, p1, p2, p3, lug_chrome, mat::Chrome);
+    }
+
+    // Small chrome tire inflation valve stem on outer rim step.
+    const V3 valve_c = u * (rim_r - 0.018f) + axis * (lip_z - 0.011f);
+    mb.tube(valve_c, axis, u, 0.0032f, 0.008f, 8, lug_chrome, mat::Chrome);
+    mb.disc(valve_c + axis * 0.008f, axis, u, 0.0035f, 8, dark, mat::Trim);
+
     return mb.verts;
 }
 
@@ -1448,14 +1648,77 @@ std::vector<Vertex> build_brake_caliper(bool outer_positive_z, bool front) {
     MeshBuilder mb;
     const float s = outer_positive_z ? 1.0f : -1.0f;
     const float hw = front ? 0.1175f : 0.1275f;
-    const Color spirit_red{0.82f, 0.032f, 0.022f};
-    // Mount trailing on front hubs (-X) and leading on rear hubs (+X) around the 314 mm rotor.
-    const float cx = front ? -0.126f : 0.124f;
-    const float cz = s * (hw - 0.044f);
-    const float len_y = front ? 0.066f : 0.054f;
-    mb.box({cx, 0.012f, cz}, {0.030f, len_y, 0.020f}, spirit_red, mat::Caliper);
-    mb.box({cx * 0.96f, 0.012f, cz - s * 0.018f}, {0.022f, len_y * 0.85f, 0.012f},
-           {0.25f, 0.02f, 0.02f}, mat::Trim);
+    const float rot_front_z = hw - (front ? 0.068f : 0.074f);
+    const float rot_thick = front ? 0.028f : 0.020f;
+    const float rot_mid_z = rot_front_z - 0.5f * rot_thick;
+
+    const Color spirit_red{0.84f, 0.026f, 0.018f};
+    const Color dark_red{0.48f, 0.018f, 0.014f};
+    const Color pad_dark{0.055f, 0.058f, 0.065f};
+    const Color silver{0.82f, 0.84f, 0.88f};
+
+    // Mount trailing on front hubs (center angle = pi -> -X) and leading on rear hubs (angle = 0 -> +X).
+    // Curved 8-segment opposed 4-piston caliper hugging the 314 mm rotor (AABB corner radius < 0.180 m).
+    const float base_a = front ? kPiF : 0.0f;
+    const float half_span = front ? 0.37f : 0.30f;
+    const float r_in = front ? 0.108f : 0.114f;
+    const float r_out = front ? 0.164f : 0.160f;
+    const float z_outer_face = s * (rot_front_z + 0.024f);
+    const float z_inner_face = s * (rot_mid_z - 0.5f * rot_thick - 0.018f);
+
+    constexpr int kArc = 8;
+    auto arc_pt = [&](int i, float r, float z) -> V3 {
+        const float t = -1.0f + 2.0f * static_cast<float>(i) / static_cast<float>(kArc);
+        const float a = base_a + t * half_span;
+        // Gentle chamfer/taper at the caliper tips so it reads as a sculpted casting, not a brick.
+        const float tip = 1.0f - 0.08f * t * t;
+        const float rc = mixf(0.5f * (r_in + r_out), r, tip);
+        return {rc * std::cos(a), rc * std::sin(a), z};
+    };
+
+    // Main curved caliper bridge straddling both sides of the ventilated rotor.
+    for (int i = 0; i < kArc; ++i) {
+        const V3 o0i = arc_pt(i, r_in, z_outer_face), o1i = arc_pt(i + 1, r_in, z_outer_face);
+        const V3 o0o = arc_pt(i, r_out, z_outer_face), o1o = arc_pt(i + 1, r_out, z_outer_face);
+        const V3 n0i = arc_pt(i, r_in, z_inner_face), n1i = arc_pt(i + 1, r_in, z_inner_face);
+        const V3 n0o = arc_pt(i, r_out, z_inner_face), n1o = arc_pt(i + 1, r_out, z_inner_face);
+        // Outer red face, inner backing face, outer curved bridge crown, inner rotor arch wall.
+        mb.quad(o0i, o1i, o1o, o0o, spirit_red, mat::Caliper);
+        mb.quad(n1i, n0i, n0o, n1o, dark_red, mat::Caliper);
+        mb.quad(o0o, o1o, n1o, n0o, spirit_red, mat::Caliper);
+        mb.quad(n0i, n1i, o1i, o0i, pad_dark, mat::Trim);
+    }
+    // Curved end-caps closing both tips of the caliper housing.
+    mb.quad(arc_pt(0, r_in, z_inner_face), arc_pt(0, r_in, z_outer_face),
+            arc_pt(0, r_out, z_outer_face), arc_pt(0, r_out, z_inner_face), spirit_red,
+            mat::Caliper);
+    mb.quad(arc_pt(kArc, r_in, z_outer_face), arc_pt(kArc, r_in, z_inner_face),
+            arc_pt(kArc, r_out, z_inner_face), arc_pt(kArc, r_out, z_outer_face), spirit_red,
+            mat::Caliper);
+
+    // Sculpted raised twin outer piston bosses + silver pad retention bolts on outer face.
+    const float r_boss = 0.5f * (r_in + r_out);
+    for (const float off_a : {-0.18f, 0.18f}) {
+        const float a = base_a + (front ? off_a : off_a * 0.7f);
+        const V3 pc{r_boss * std::cos(a), r_boss * std::sin(a), z_outer_face + s * 0.005f};
+        mb.tube(pc - V3{0, 0, s * 0.003f}, {0, 0, s}, {1, 0, 0}, front ? 0.017f : 0.014f, 0.004f,
+                14, spirit_red, mat::Caliper);
+        mb.disc(pc + V3{0, 0, s * 0.001f}, {0, 0, s}, {1, 0, 0}, front ? 0.017f : 0.014f, 14,
+                spirit_red, mat::Caliper);
+    }
+    // Subtle silver caliper mounting bolts + cast rib detail (clean through BBS spokes).
+    const float x_sign = front ? -1.0f : 1.0f;
+    for (const float by : {-0.032f, 0.0f, 0.032f}) {
+        mb.disc({x_sign * (r_boss + 0.015f), by, z_outer_face + s * 0.0025f}, {0, 0, s}, {1, 0, 0},
+                0.0042f, 8, silver, mat::Chrome);
+    }
+    // Dark recessed center brake-pad window & twin stainless bridge pins across outer crown.
+    mb.box({x_sign * (r_out + 0.001f), 0.0f, s * rot_mid_z},
+           {0.003f, front ? 0.028f : 0.020f, 0.014f}, pad_dark, mat::Trim);
+    for (const float py : {-0.022f, 0.022f}) {
+        mb.tube({x_sign * (r_out - 0.001f), py, s * rot_mid_z}, {0, 0, 1}, {1, 0, 0}, 0.0028f,
+                0.016f, 8, silver, mat::Chrome);
+    }
     return mb.verts;
 }
 

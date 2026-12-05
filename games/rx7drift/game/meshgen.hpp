@@ -42,6 +42,8 @@ inline constexpr float HeadLamp = 18.0f;
 inline constexpr float TrenchGrate = 19.0f;
 inline constexpr float Caliper = 20.0f;
 inline constexpr float Flame = 21.0f;
+inline constexpr float BrakeRotor = 22.0f;
+inline constexpr float Chrome = 23.0f;
 }  // namespace mat
 
 struct Color {

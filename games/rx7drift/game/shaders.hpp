@@ -36,6 +36,7 @@ struct ObjectUniforms {
 struct VOut {
     float4 position [[position]];
     float3 world;
+    float3 local_pos;
     float3 normal;
     float3 color;
     float mat [[flat]];
@@ -51,6 +52,7 @@ vertex VOut scene_vs(uint vid [[vertex_id]],
     VOut o;
     o.position = fu.view_proj * wp;
     o.world = wp.xyz;
+    o.local_pos = float3(v.pos);
     o.normal = (ou.model * float4(float3(v.nrm), 0.0)).xyz;
     // skid / shadow / smoke / exhaust flame carry uv in colour
     const bool packed_uv = (v.mat > 9.5 && v.mat < 12.5) || (v.mat > 20.5 && v.mat < 21.5);
@@ -484,13 +486,74 @@ fragment float4 scene_fs(VOut in [[stage_in]],
         env_scale = 1.45;
         const float f_glass = f_schlick_scalar(ndv, 0.06);
         out_alpha = clamp(mix(0.64, 0.95, f_glass) * in.alpha_scale, 0.58, 0.96);
-    } else if (m == 6) {  // vulcanized rubber (tires, pillar corner guards)
-        roughness = 0.84;
-        env_scale = 0.18;
-    } else if (m == 7) {  // forged alloy wheels, rotors, exhaust, ducts, convex mirrors
-        metallic = 0.90;
-        roughness = 0.22;
-        env_scale = 1.1;
+    } else if (m == 6) {  // vulcanized rubber (Potenza tires with tread/sidewall detail, pillar guards)
+        const float r_wheel = length(in.local_pos.xy);
+        const float az = abs(in.local_pos.z);
+        // Tire meshes live in wheel-local space (r in [0.21, 0.325], |z| < 0.14); garage guards live at large P.
+        if (r_wheel > 0.20 && r_wheel < 0.335 && az < 0.145) {
+            const float is_tread = smoothstep(0.296, 0.312, r_wheel);
+            // Four circumferential rain channels + angled directional shoulder sipes.
+            const float groove =
+                max(filtered_pulse((in.local_pos.z + 0.072) / 0.048, 0.20),
+                    filtered_pulse((in.local_pos.z + 0.024) / 0.048, 0.20)) *
+                step(az, 0.095);
+            const float theta = atan2(in.local_pos.y, in.local_pos.x);
+            const float sipe_phase = theta * (56.0 / (2.0 * kPi)) + az * 14.0;
+            const float sipe = filtered_pulse(sipe_phase, 0.16) * smoothstep(0.025, 0.085, az);
+            const float tread_cut = max(groove, sipe * 0.65) * is_tread;
+
+            // Subtle Bridgestone Potenza sidewall shoulder blocks, styling rings & lettering band.
+            const float shoulder_lug =
+                filtered_pulse(theta * (64.0 / (2.0 * kPi)), 0.42) *
+                smoothstep(0.284, 0.302, r_wheel) * (1.0 - smoothstep(0.304, 0.314, r_wheel));
+            const float ring1 = 1.0 - smoothstep(0.001, 0.0045, abs(r_wheel - 0.232));
+            const float ring2 = 1.0 - smoothstep(0.001, 0.0045, abs(r_wheel - 0.280));
+            const float letter_band =
+                smoothstep(0.242, 0.248, r_wheel) * (1.0 - smoothstep(0.270, 0.276, r_wheel));
+            const float rib = filtered_pulse(theta * (132.0 / (2.0 * kPi)), 0.48) * letter_band * 0.28;
+            const float sidewall_mod =
+                (1.0 - is_tread) * (0.28 * max(ring1, ring2) + rib + 0.35 * shoulder_lug);
+
+            const float3 rubber_base = mix(float3(0.056, 0.060, 0.066), float3(0.044, 0.046, 0.051), is_tread);
+            base = rubber_base * (1.0 - 0.58 * tread_cut) + float3(0.022, 0.024, 0.027) * sidewall_mod;
+            roughness = mix(0.54, 0.72, is_tread) + 0.14 * tread_cut;
+            env_scale = mix(0.46, 0.24, is_tread);
+        } else {
+            roughness = 0.84;
+            env_scale = 0.18;
+        }
+    } else if (m == 7) {  // forged alloy wheels (BBS hyper-silver), exhaust, ducts, convex mirrors
+        metallic = 0.92;
+        roughness = 0.18;
+        env_scale = 1.25;
+    } else if (m == 22) {  // Spirit R 314 mm cross-drilled ventilated cast-iron brake rotor
+        const float r_rot = length(in.local_pos.xy);
+        const float theta = atan2(in.local_pos.y, in.local_pos.x);
+        // Fine concentric lathe / pad-sweep score lines.
+        const float fp_r = max(fwidth(r_rot * 360.0), 1e-3);
+        const float sweep = mix(0.5, 0.5 + 0.5 * sin(r_rot * 360.0), 1.0 - smoothstep(0.25, 0.85, fp_r));
+        // 10 curved arcs x 3 cross-drilled cooling holes across the swept face (r in 0.098..0.146 m).
+        float hole = 0.0;
+        if (r_rot > 0.092 && r_rot < 0.152) {
+            const float sector = 2.0 * kPi / 10.0;
+            const float curved_a = theta + (r_rot - 0.105) * 4.2;
+            const float a_cell = fract(curved_a / sector + 0.5) * sector - 0.5 * sector;
+            for (int k = 0; k < 3; ++k) {
+                const float r_h = 0.105 + 0.0175 * float(k);
+                const float d_h = length(float2(r_rot - r_h, a_cell * r_h));
+                const float fw = max(fwidth(d_h), 0.0008);
+                hole = max(hole, 1.0 - smoothstep(0.0024 - fw, 0.0024 + fw, d_h));
+            }
+        }
+        const float3 iron = base * (0.86 + 0.24 * sweep);
+        base = mix(iron, float3(0.018, 0.020, 0.024), hole);
+        metallic = mix(0.90, 0.10, hole);
+        roughness = mix(0.26 + 0.08 * (1.0 - sweep), 0.85, hole);
+        env_scale = mix(1.05, 0.10, hole);
+    } else if (m == 23) {  // mirror-polished chrome / diamond-cut rim lip / badges / exhaust tips
+        metallic = 0.98;
+        roughness = 0.07;
+        env_scale = 1.55;
     } else if (m == 14) {  // satin black automotive trim (lip, skirts, grilles, arch liners)
         roughness = 0.46;
         env_scale = 0.30;
