@@ -565,12 +565,16 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
 
     rf.car_ground = car_ground_matrix(car);
     rf.car_body = car_body_matrix(car);
-    // Articulated pop-up headlight pods hinged on the sloping front fenders.
-    const float pod_angle = std::clamp(headlight_open, 0.0f, 1.0f) * 0.62f;
+    // Articulated pop-up headlight pods hinged flush on the sloping front fenders.
+    const float pod_angle = std::clamp(headlight_open, 0.0f, 1.0f) * gfx::kHeadlightOpenRad;
     rf.headlight_pods[0] =
-        rf.car_body * gfx::translate({1.44f, 0.758f, -0.56f}) * gfx::rotate_z(pod_angle);
+        rf.car_body *
+        gfx::translate({gfx::kHeadlightHingeX, gfx::kHeadlightHingeY, -gfx::kHeadlightHingeZ}) *
+        gfx::rotate_z(pod_angle);
     rf.headlight_pods[1] =
-        rf.car_body * gfx::translate({1.44f, 0.758f, 0.56f}) * gfx::rotate_z(pod_angle);
+        rf.car_body *
+        gfx::translate({gfx::kHeadlightHingeX, gfx::kHeadlightHingeY, gfx::kHeadlightHingeZ}) *
+        gfx::rotate_z(pod_angle);
     for (std::size_t w = 0; w < 4; ++w) {
         const drift::Vec2 o = vp.wheel_offset(w);
         const V3 wp{static_cast<float>(o.x), static_cast<float>(vp.wheel_radius),
@@ -664,23 +668,62 @@ int run_headless_capture(const std::string& out_dir) {
     hero.steer_angle = 0.35;
     hero.front_steer = {0.35, 0.35};
     hero.brake = 1.0;
+    drift::CarState hero_straight = drift::make_rest_state(sim.params(), {-12.0, -9.25}, 0.0);
     const V3 hp = gfx::from_plan(hero.pos.x, hero.pos.y, 0.0f);
 
+    // Rear angles (right 3/4, straight, left 3/4, elevated top-3/4, tail/wing macro).
     ok = ok && capture("02_car_rear34_brake.ppm", 1280, 720, hero, hp + V3{-4.4f, 1.45f, 2.5f},
                        hp + V3{0.0f, 0.62f, 0.0f}, 0.85f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
-    ok = ok && capture("02b_car_rear_straight.ppm", 1280, 720, hero, hp + V3{-4.6f, 1.18f, 0.0f},
-                       hp + V3{0.0f, 0.60f, 0.0f}, 0.72f, 0.0f, 0, 1.5f, nullptr, nullptr, nullptr);
+    drift::CarState rear_brk = hero_straight;
+    rear_brk.brake = 1.0;
+    ok = ok && capture("02b_car_rear_straight.ppm", 1280, 720, rear_brk, hp + V3{-4.6f, 1.12f, 0.0f},
+                       hp + V3{0.0f, 0.58f, 0.0f}, 0.72f, 0.0f, 0, 1.5f, nullptr, nullptr, nullptr);
+    ok = ok && capture("02c_car_rear34_left.ppm", 1280, 720, hero_straight,
+                       hp + V3{-4.1f, 1.05f, -2.5f}, hp + V3{-0.2f, 0.58f, 0.0f}, 0.82f, 0.0f, 0,
+                       1.5f, nullptr, nullptr, nullptr);
+    ok = ok && capture("02d_car_rear_top34.ppm", 1280, 720, hero_straight,
+                       hp + V3{-3.1f, 2.20f, -2.9f}, hp + V3{-0.2f, 0.68f, 0.0f}, 0.78f, 0.0f, 0,
+                       1.5f, nullptr, nullptr, nullptr);
+    ok = ok && capture("02e_rear_tail_wing_closeup.ppm", 1280, 720, hero_straight,
+                       hp + V3{-3.45f, 1.05f, 1.35f}, hp + V3{-1.82f, 0.66f, 0.25f}, 0.68f, 0.0f,
+                       0, 1.5f, nullptr, nullptr, nullptr);
+
+    // Front angles (right 3/4 open & closed, straight closed & open, low left 3/4, macros).
     hero.brake = 0.0;
     ok = ok && capture("03_car_front34_lights.ppm", 1280, 720, hero, hp + V3{4.4f, 1.35f, 2.4f},
                        hp + V3{0.2f, 0.58f, 0.0f}, 0.85f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
     ok = ok && capture("03b_car_front34_closed.ppm", 1280, 720, hero, hp + V3{4.4f, 1.35f, 2.4f},
                        hp + V3{0.2f, 0.58f, 0.0f}, 0.85f, 0.0f, 0, 1.5f, nullptr, nullptr, nullptr);
-    ok = ok && capture("03c_car_front_straight.ppm", 1280, 720, hero, hp + V3{4.6f, 1.05f, 0.0f},
-                       hp + V3{0.0f, 0.56f, 0.0f}, 0.72f, 0.0f, 0, 1.5f, nullptr, nullptr, nullptr);
-    ok = ok && capture("04_car_side.ppm", 1280, 720, hero, hp + V3{0.0f, 0.95f, 4.7f},
+    ok = ok && capture("03c_car_front_straight.ppm", 1280, 720, hero_straight,
+                       hp + V3{4.5f, 0.98f, 0.0f}, hp + V3{0.0f, 0.55f, 0.0f}, 0.72f, 0.0f, 0, 1.5f,
+                       nullptr, nullptr, nullptr);
+    ok = ok && capture("03d_car_front_straight_open.ppm", 1280, 720, hero_straight,
+                       hp + V3{4.5f, 0.98f, 0.0f}, hp + V3{0.0f, 0.55f, 0.0f}, 0.72f, 1.0f, 0, 1.5f,
+                       nullptr, nullptr, nullptr);
+    ok = ok && capture("03e_car_front34_low_left.ppm", 1280, 720, hero_straight,
+                       hp + V3{4.1f, 1.02f, -2.45f}, hp + V3{0.25f, 0.56f, 0.0f}, 0.82f, 0.0f, 0,
+                       1.5f, nullptr, nullptr, nullptr);
+    ok = ok && capture("03f_front_popup_open_closeup.ppm", 1280, 720, hero_straight,
+                       hp + V3{3.05f, 0.92f, 1.15f}, hp + V3{1.76f, 0.56f, 0.42f}, 0.68f, 1.0f, 0,
+                       1.5f, nullptr, nullptr, nullptr);
+    ok = ok && capture("03g_front_popup_closed_closeup.ppm", 1280, 720, hero_straight,
+                       hp + V3{3.10f, 0.96f, 1.15f}, hp + V3{1.78f, 0.52f, 0.36f}, 0.68f, 0.0f, 0,
+                       1.5f, nullptr, nullptr, nullptr);
+
+    // Side profiles (right open, left closed), elevated front top-3/4, overhead plan, cabin macro.
+    ok = ok && capture("04_car_side.ppm", 1280, 720, hero_straight, hp + V3{0.0f, 0.95f, 4.7f},
                        hp + V3{0.0f, 0.62f, 0.0f}, 0.72f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
-    ok = ok && capture("04b_car_top34.ppm", 1280, 720, hero, hp + V3{3.2f, 2.25f, 3.1f},
+    ok = ok && capture("04b_car_top34.ppm", 1280, 720, hero_straight, hp + V3{3.2f, 2.25f, 3.1f},
                        hp + V3{-0.1f, 0.75f, 0.0f}, 0.78f, 0.0f, 0, 1.5f, nullptr, nullptr, nullptr);
+    ok = ok && capture("04c_car_side_left.ppm", 1280, 720, hero_straight,
+                       hp + V3{0.0f, 0.95f, -4.7f}, hp + V3{0.0f, 0.62f, 0.0f}, 0.72f, 0.0f, 0,
+                       1.5f, nullptr, nullptr, nullptr);
+    ok = ok && capture("04d_car_top_plan.ppm", 1280, 720, hero_straight,
+                       hp + V3{0.05f, 2.66f, 0.85f}, hp + V3{0.0f, 0.55f, 0.0f}, 1.30f, 0.0f, 0,
+                       1.5f, nullptr, nullptr, nullptr);
+    ok = ok && capture("04e_greenhouse_cabin_closeup.ppm", 1280, 720, hero_straight,
+                       hp + V3{0.95f, 1.18f, 2.15f}, hp + V3{-0.45f, 0.86f, 0.15f}, 0.68f, 0.0f, 0,
+                       1.5f, nullptr, nullptr, nullptr);
     ok = ok && capture("05_garage_wide_west.ppm", 1280, 720, hero, {-14.0f, 1.85f, 13.5f},
                        {-42.0f, 1.25f, 2.0f}, 1.12f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
     ok = ok && capture("06_garage_wide_east.ppm", 1280, 720, hero, {-26.0f, 1.95f, 18.0f},

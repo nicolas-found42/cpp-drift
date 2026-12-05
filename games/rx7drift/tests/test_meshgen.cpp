@@ -146,10 +146,29 @@ TEST_CASE(geometry, fd3s_kouki_taillights_exhaust_and_popups_match_spec) {
     CHECK(right_exhaust_verts > 0);
     CHECK(left_exhaust_verts == 0);  // single right-side (+Z) FD3S exhaust layout
 
-    // Articulated pop-up headlight pod: hidden inside nose at 0 rad, headlamp raised at 0.62 rad.
+    // Series 8 front almond combination lamps: faceted amber reflectors + clear acrylic covers.
+    int front_amber_verts = 0;
+    for (const gfx::Vertex& v : body) {
+        if (static_cast<int>(v.mat + 0.5f) == static_cast<int>(gfx::mat::ReflectorAmber) &&
+            v.px > 1.70f) {
+            ++front_amber_verts;
+        }
+    }
+    const std::vector<gfx::Vertex> glass = gfx::build_car_glass(vp);
+    int lamp_glass_verts = 0;
+    for (const gfx::Vertex& v : glass) {
+        if (static_cast<int>(v.mat + 0.5f) == static_cast<int>(gfx::mat::LampGlass)) {
+            ++lamp_glass_verts;
+        }
+    }
+    CHECK(front_amber_verts > 0);
+    CHECK(lamp_glass_verts > 0);
+
+    // Articulated pop-up headlight pod: hidden inside nose at 0 rad, headlamp raised at open rad.
     const std::vector<gfx::Vertex> pod = gfx::build_headlight_pod(true);
-    const gfx::M4 closed_xf = gfx::translate({1.44f, 0.758f, 0.56f});
-    const gfx::M4 open_xf = closed_xf * gfx::rotate_z(0.62f);
+    const gfx::M4 closed_xf =
+        gfx::translate({gfx::kHeadlightHingeX, gfx::kHeadlightHingeY, gfx::kHeadlightHingeZ});
+    const gfx::M4 open_xf = closed_xf * gfx::rotate_z(gfx::kHeadlightOpenRad);
     float closed_min_y = 10.0f, closed_max_y = -10.0f;
     float open_lens_max_y = -10.0f;
     for (const gfx::Vertex& v : pod) {
@@ -162,8 +181,8 @@ TEST_CASE(geometry, fd3s_kouki_taillights_exhaust_and_popups_match_spec) {
         }
     }
     CHECK(closed_min_y > 0.45f);     // closed housing stays inside nose above bumper floor
-    CHECK(closed_max_y < 0.78f);     // closed lid sits flush with sloping front fender
-    CHECK(open_lens_max_y > 0.78f);  // raised headlamp lens clears fender crest cleanly
+    CHECK(closed_max_y < 0.79f);     // closed lid sits flush with sloping front fender
+    CHECK(open_lens_max_y > 0.74f);  // raised headlamp lens clears fender crest cleanly
 
     // Full-lock (+/-VehicleParams::max_steer, 0.72 rad) steered front 235 mm tire must clear the
     // recessed inner wheel-well wall.

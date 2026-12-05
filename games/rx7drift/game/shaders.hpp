@@ -460,17 +460,58 @@ fragment float4 scene_fs(VOut in [[stage_in]],
             cc_roughness = 0.08;
             env_scale = 0.8;
         }
-    } else if (m == 18) {  // pop-up headlight projector lens
+    } else if (m == 18) {  // pop-up fluted glass headlamp (Koito rounded-rect ribbed optics)
         const float hl = fu.head_pos.w;
+        // Procedural vertical Fresnel glass lens fluting + horizontal beam prism band + warm core.
+        const float fp_fl = max(fwidth(in.local_pos.z * 320.0), 1e-3);
+        const float flutes = mix(0.5, 0.5 + 0.5 * sin(in.local_pos.z * 320.0),
+                                 1.0 - smoothstep(0.25, 0.85, fp_fl));
+        const float h_rib_fp = max(fwidth(in.local_pos.y * 180.0), 1e-3);
+        const float h_ribs = mix(0.5, 0.5 + 0.5 * sin(in.local_pos.y * 180.0),
+                                 1.0 - smoothstep(0.25, 0.85, h_rib_fp));
+        // Local headlamp lens center is face_c = (0.258, -0.180, 0.0), half-extents (0.079, 0.042).
+        const float2 luv = float2(in.local_pos.z / 0.079, (in.local_pos.y + 0.180) / 0.042);
+        const float radial = saturate(1.0 - length(luv));
+        const float center_band = 1.0 - smoothstep(0.18, 0.65, abs(luv.y));
+        const float glass_tex = 0.52 + 0.34 * flutes + 0.14 * h_ribs;
         if (hl > 0.05) {
-            emissive = float3(1.0, 0.96, 0.86) * (3.4 * hl);
-            pure_emissive = true;
+            const float beam = (0.28 + 0.45 * center_band + 1.35 * radial * radial) * glass_tex;
+            const float3 warm_halo = mix(float3(0.76, 0.83, 0.90), float3(1.0, 0.94, 0.76), radial);
+            emissive = warm_halo * (1.35 * beam * hl);
+            base = float3(0.58, 0.64, 0.70) * glass_tex;
+            metallic = 0.48;
+            roughness = 0.07;
+            clearcoat = 1.0;
+            cc_roughness = 0.04;
+            env_scale = 1.45;
         } else {
-            base = float3(0.28, 0.30, 0.33);
-            roughness = 0.10;
-            metallic = 0.35;
-            env_scale = 1.0;
+            base = mix(float3(0.38, 0.42, 0.48), float3(0.84, 0.88, 0.92), 0.30 + 0.50 * flutes);
+            roughness = 0.08 + 0.08 * (1.0 - flutes);
+            metallic = 0.78;
+            clearcoat = 1.0;
+            cc_roughness = 0.04;
+            env_scale = 1.50;
         }
+    } else if (m == 24) {  // faceted deep amber turn-signal multi-reflector (Series 8 combo / Kouki)
+        const float facet = 0.5 + 0.5 * sin(in.local_pos.y * 440.0) * cos(in.local_pos.z * 440.0);
+        const float hl = fu.head_pos.w;
+        base = mix(float3(0.76, 0.24, 0.006), float3(1.0, 0.46, 0.016), 0.32 + 0.58 * facet);
+        metallic = 0.56;
+        roughness = 0.12 + 0.08 * (1.0 - facet);
+        clearcoat = 1.0;
+        cc_roughness = 0.04;
+        env_scale = 1.40;
+        if (in.local_pos.x > 1.0 && hl > 0.05) {
+            emissive = float3(1.0, 0.42, 0.015) * (0.42 * hl * (0.65 + 0.55 * facet));
+        }
+    } else if (m == 25) {  // crystal-clear curved acrylic cover lens (over recessed combo lamps)
+        base = float3(0.06, 0.07, 0.08);
+        roughness = 0.03;
+        clearcoat = 1.0;
+        cc_roughness = 0.03;
+        env_scale = 1.75;
+        const float f_lens = f_schlick_scalar(ndv, 0.05);
+        out_alpha = clamp(mix(0.14, 0.72, f_lens) * in.alpha_scale, 0.12, 0.76);
     } else if (m == 4) {  // FD3S dual-lobe clearcoat automotive paint
         // Vertex colour acts as subtle shade multiplier so panel seams/crevices can darken cleanly.
         base = fu.paint_color.rgb * in.color;
@@ -644,7 +685,7 @@ fragment float4 scene_fs(VOut in [[stage_in]],
             const float fc_env = f_schlick_scalar(ndv, 0.04) * clearcoat;
             refl = refl * (1.0 - fc_env) + environment(R, P, cc_roughness) * (fc_env * env_scale * 1.15);
         }
-        color = diff_acc + spec_acc + refl * mix(0.45, 1.0, ao);
+        color = diff_acc + spec_acc + refl * mix(0.45, 1.0, ao) + emissive;
     }
 
     // Subtle cool underground haze, exposure, Khronos PBR Neutral, and 1-LSB sRGB-space dither.

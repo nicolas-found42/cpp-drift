@@ -44,7 +44,15 @@ inline constexpr float Caliper = 20.0f;
 inline constexpr float Flame = 21.0f;
 inline constexpr float BrakeRotor = 22.0f;
 inline constexpr float Chrome = 23.0f;
+inline constexpr float ReflectorAmber = 24.0f;
+inline constexpr float LampGlass = 25.0f;
 }  // namespace mat
+
+/// Shared pop-up headlight hinge pivot in car-local metres (+X forward, +Y up, +/-Z right/left).
+inline constexpr float kHeadlightHingeX = 1.44f;
+inline constexpr float kHeadlightHingeY = 0.728f;
+inline constexpr float kHeadlightHingeZ = 0.535f;
+inline constexpr float kHeadlightOpenRad = 0.60f;
 
 struct Color {
     float r, g, b;
