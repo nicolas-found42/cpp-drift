@@ -357,10 +357,25 @@ drift::ControlInput sample_input(const PadState& pad) {
 
 void copy_matrix(float dst[16], const M4& m) { std::memcpy(dst, m.m, sizeof(float) * 16); }
 
+struct PaintPreset {
+    const char* name;
+    float r, g, b;
+    float metallic;
+};
+
+constexpr std::array<PaintPreset, 5> kFactoryPaints{{
+    {"VINTAGE RED", 0.52f, 0.024f, 0.020f, 0.16f},
+    {"COMP YELLOW", 0.82f, 0.56f, 0.015f, 0.26f},
+    {"INNOCENT BLUE", 0.022f, 0.145f, 0.52f, 0.34f},
+    {"CHASTE WHITE", 0.76f, 0.77f, 0.75f, 0.06f},
+    {"BRILLIANT BLK", 0.018f, 0.020f, 0.024f, 0.12f},
+}};
+
 gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift::VehicleParams& vp,
                                        const drift::CarState& car, V3 eye, V3 look, float fov,
                                        std::uint32_t dw, std::uint32_t dh, float time_s,
-                                       float headlight_open, const std::vector<gfx::Vertex>* skids,
+                                       float headlight_open, std::size_t paint_index,
+                                       const std::vector<gfx::Vertex>* skids,
                                        const std::vector<gfx::Vertex>* smoke,
                                        const gfx::HudBatch* hud) {
     gfx::RenderFrame rf{};
@@ -421,11 +436,11 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
     rf.frame.params[2] = flicker;
     rf.frame.params[3] = 1.18f;
     rf.frame.extra[0] = car.gear < 0 ? 1.0f : 0.0f;
-    // Default FD3S Vintage Red (NU) linear albedo + subtle base sheen under clearcoat.
-    rf.frame.paint_color[0] = 0.52f;
-    rf.frame.paint_color[1] = 0.024f;
-    rf.frame.paint_color[2] = 0.020f;
-    rf.frame.paint_color[3] = 0.16f;
+    const PaintPreset& pp = kFactoryPaints[paint_index % kFactoryPaints.size()];
+    rf.frame.paint_color[0] = pp.r;
+    rf.frame.paint_color[1] = pp.g;
+    rf.frame.paint_color[2] = pp.b;
+    rf.frame.paint_color[3] = pp.metallic;
 
     rf.car_ground = gfx::translate(car_pos) * gfx::rotate_y(yaw);
     const float pitch = std::clamp(static_cast<float>(car.accel_long) * 0.0045f, -0.05f, 0.05f);
@@ -477,12 +492,12 @@ int run_headless_capture(const std::string& out_dir) {
 
     auto capture = [&](const std::string& name, std::uint32_t w, std::uint32_t h,
                        const drift::CarState& car, V3 eye, V3 look, float fov, float headlight_open,
-                       float time_s, const std::vector<gfx::Vertex>* skids,
+                       std::size_t paint_idx, float time_s, const std::vector<gfx::Vertex>* skids,
                        const std::vector<gfx::Vertex>* smoke, const gfx::HudBatch* hud) -> bool {
         NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
         const gfx::RenderFrame rf = populate_render_frame(sim.garage(), sim.params(), car, eye,
                                                           look, fov, w, h, time_s, headlight_open,
-                                                          skids, smoke, hud);
+                                                          paint_idx, skids, smoke, hud);
         const bool ok = renderer.render_to_ppm(rf, w, h, out_dir + "/" + name, err);
         pool->release();
         if (!ok) std::fprintf(stderr, "capture '%s' failed: %s\n", name.c_str(), err.c_str());
@@ -499,11 +514,12 @@ int run_headless_capture(const std::string& out_dir) {
     hs.fps = 120.0;
     hs.physics_hz = static_cast<int>(drift::Simulation::kHz);
     hs.camera_name = "CHASE";
+    hs.paint_name = kFactoryPaints[0].name;
     gfx::build_hud(hud, hs, 1280, 720);
 
     bool ok = true;
     ok = ok && capture("01_chase_spawn.ppm", 1280, 720, spawn_car, sp + V3{-6.0f, 2.0f, 0.0f},
-                       sp + V3{1.2f, 0.8f, 0.0f}, 1.08f, 1.0f, 1.5f, nullptr, nullptr, &hud);
+                       sp + V3{1.2f, 0.8f, 0.0f}, 1.08f, 1.0f, 0, 1.5f, nullptr, nullptr, &hud);
 
     drift::CarState hero = drift::make_rest_state(sim.params(), {-12.0, -9.25}, 0.0);
     hero.steer_angle = 0.35;
@@ -511,22 +527,36 @@ int run_headless_capture(const std::string& out_dir) {
     const V3 hp = gfx::from_plan(hero.pos.x, hero.pos.y, 0.0f);
 
     ok = ok && capture("02_car_rear34_brake.ppm", 1280, 720, hero, hp + V3{-4.4f, 1.45f, 2.5f},
-                       hp + V3{0.0f, 0.62f, 0.0f}, 0.85f, 1.0f, 1.5f, nullptr, nullptr, nullptr);
+                       hp + V3{0.0f, 0.62f, 0.0f}, 0.85f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
     hero.brake = 0.0;
     ok = ok && capture("03_car_front34_lights.ppm", 1280, 720, hero, hp + V3{4.4f, 1.35f, 2.4f},
-                       hp + V3{0.2f, 0.58f, 0.0f}, 0.85f, 1.0f, 1.5f, nullptr, nullptr, nullptr);
+                       hp + V3{0.2f, 0.58f, 0.0f}, 0.85f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
     ok = ok && capture("03b_car_front34_closed.ppm", 1280, 720, hero, hp + V3{4.4f, 1.35f, 2.4f},
-                       hp + V3{0.2f, 0.58f, 0.0f}, 0.85f, 0.0f, 1.5f, nullptr, nullptr, nullptr);
+                       hp + V3{0.2f, 0.58f, 0.0f}, 0.85f, 0.0f, 0, 1.5f, nullptr, nullptr, nullptr);
     ok = ok && capture("04_car_side.ppm", 1280, 720, hero, hp + V3{0.0f, 0.95f, 4.7f},
-                       hp + V3{0.0f, 0.62f, 0.0f}, 0.72f, 1.0f, 1.5f, nullptr, nullptr, nullptr);
+                       hp + V3{0.0f, 0.62f, 0.0f}, 0.72f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
     ok = ok && capture("05_garage_wide_west.ppm", 1280, 720, hero, {-14.0f, 1.85f, 13.5f},
-                       {-42.0f, 1.25f, 2.0f}, 1.12f, 1.0f, 1.5f, nullptr, nullptr, nullptr);
+                       {-42.0f, 1.25f, 2.0f}, 1.12f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
     ok = ok && capture("06_garage_wide_east.ppm", 1280, 720, hero, {-26.0f, 1.95f, 18.0f},
-                       {10.0f, 1.15f, 6.0f}, 1.12f, 1.0f, 1.5f, nullptr, nullptr, nullptr);
+                       {10.0f, 1.15f, 6.0f}, 1.12f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
     ok = ok && capture("07_wheel_arch_closeup.ppm", 1280, 720, hero, hp + V3{1.55f, 0.52f, 2.05f},
-                       hp + V3{1.05f, 0.42f, 0.65f}, 0.75f, 1.0f, 1.5f, nullptr, nullptr, nullptr);
+                       hp + V3{1.05f, 0.42f, 0.65f}, 0.75f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
     ok = ok && capture("08_bonnet_cam.ppm", 1280, 720, hero, hp + V3{0.35f, 1.12f, 0.0f},
-                       hp + V3{12.0f, 0.85f, 0.0f}, 1.20f, 1.0f, 1.5f, nullptr, nullptr, nullptr);
+                       hp + V3{12.0f, 0.85f, 0.0f}, 1.20f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
+
+    // Competition Yellow Mica showcase + Reverse gear narrow portrait HUD check.
+    ok = ok && capture("10_paint_yellow.ppm", 1280, 720, hero, hp + V3{4.4f, 1.35f, 2.4f},
+                       hp + V3{0.2f, 0.58f, 0.0f}, 0.85f, 1.0f, 1, 1.5f, nullptr, nullptr, nullptr);
+    drift::CarState rev_car = hero;
+    rev_car.gear = -1;
+    gfx::HudBatch hud_narrow;
+    gfx::HudState hsn = hs;
+    hsn.gear = -1;
+    hsn.paint_name = kFactoryPaints[2].name;
+    gfx::build_hud(hud_narrow, hsn, 560, 900);
+    ok = ok && capture("11_reverse_blue_narrow.ppm", 560, 900, rev_car, hp + V3{-4.8f, 1.55f, 2.2f},
+                       hp + V3{0.0f, 0.62f, 0.0f}, 0.95f, 1.0f, 2, 1.5f, nullptr, nullptr,
+                       &hud_narrow);
 
     // Scripted drift with real skids and tire smoke.
     SkidMarks dskids;
@@ -564,7 +594,7 @@ int run_headless_capture(const std::string& out_dir) {
     const M4 dview = gfx::look_at(deye, dlook, {0, 1, 0});
     dsmoke.build(deye, {dview.at(0, 0), dview.at(0, 1), dview.at(0, 2)},
                  {dview.at(1, 0), dview.at(1, 1), dview.at(1, 2)});
-    ok = ok && capture("09_drift_chase.ppm", 1280, 720, dc, deye, dlook, 1.14f, 1.0f, 3.0f,
+    ok = ok && capture("09_drift_chase.ppm", 1280, 720, dc, deye, dlook, 1.14f, 1.0f, 0, 3.0f,
                        &dskids.vertices(), &dsmoke.vertices(), nullptr);
 
     {
@@ -573,7 +603,7 @@ int run_headless_capture(const std::string& out_dir) {
         pool->release();
     }
     if (ok) {
-        std::printf("Captured 10 headless Metal frames (%ux MSAA) to %s\n",
+        std::printf("Captured 12 headless Metal frames (%ux MSAA) to %s\n",
                     renderer.sample_count(), out_dir.c_str());
     }
     return ok ? 0 : 1;
@@ -647,6 +677,7 @@ int main(int argc, char** argv) {
     bool paused = false;
     bool headlights = true;
     float headlight_open = 1.0f;
+    std::size_t paint_index = 0;
     int pending_shift = 0;
     bool pending_toggle_auto = false;
     float impact_flash = 0.0f;
@@ -656,7 +687,8 @@ int main(int argc, char** argv) {
     Uint64 last = SDL_GetPerformanceCounter();
 
     std::printf("RX-7 garage drift — W/S throttle/brake, A/D steer, SPACE handbrake, R reset, "
-                "M mute, C camera, Q/E shift, T auto/manual, P pause, F fullscreen, H help\n");
+                "M mute, C camera, L lights, K paint, Q/E shift, T auto/manual, P pause, "
+                "F fullscreen, H help\n");
 
     while (running) {
         // One autorelease pool per frame: drawables, render pass descriptors and command
@@ -709,6 +741,7 @@ int main(int argc, char** argv) {
                         case SDLK_p: paused = !paused; break;
                         case SDLK_h: hud_state.show_help = !hud_state.show_help; break;
                         case SDLK_l: headlights = !headlights; break;
+                        case SDLK_k: paint_index = (paint_index + 1) % kFactoryPaints.size(); break;
                         case SDLK_f: {
                             const bool fs = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0;
                             SDL_SetWindowFullscreen(window, fs ? 0u : static_cast<Uint32>(SDL_WINDOW_FULLSCREEN_DESKTOP));
@@ -806,13 +839,14 @@ int main(int argc, char** argv) {
             hud_state.controller = pad.pad != nullptr;
             hud_state.impact_flash = impact_flash;
             hud_state.camera_name = camera.name();
+            hud_state.paint_name = kFactoryPaints[paint_index].name;
             gfx::build_hud(hud, hud_state, static_cast<std::uint32_t>(dw), static_cast<std::uint32_t>(dh));
 
             const float time_s = static_cast<float>(std::fmod(elapsed, 3600.0));
             const gfx::RenderFrame rf = populate_render_frame(
                 sim.garage(), vp, car, eye, camera.look(), camera.fov(),
                 static_cast<std::uint32_t>(dw), static_cast<std::uint32_t>(dh), time_s,
-                headlight_open, &skids.vertices(), &smoke.vertices(), &hud);
+                headlight_open, paint_index, &skids.vertices(), &smoke.vertices(), &hud);
             renderer.render(rf);
         } else {
             SDL_Delay(16);  // minimised: no drawable to present

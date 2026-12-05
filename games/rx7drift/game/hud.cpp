@@ -148,6 +148,11 @@ void build_hud(HudBatch& b, const HudState& s, std::uint32_t w, std::uint32_t h)
         const std::string cam = buf;
         b.text(cam, W - m - HudBatch::text_width(cam, u), y, u, kDim);
         y += 10.0f * u;
+        if (s.paint_name != nullptr && s.paint_name[0] != '\0') {
+            const std::string pt = s.paint_name;
+            b.text(pt, W - m - HudBatch::text_width(pt, u), y, u, kDim);
+            y += 10.0f * u;
+        }
         if (s.muted) {
             const std::string t = "MUTED (M)";
             b.text(t, W - m - HudBatch::text_width(t, u), y, u, kRed);
@@ -213,7 +218,7 @@ void build_hud(HudBatch& b, const HudState& s, std::uint32_t w, std::uint32_t h)
         static const char* lines[] = {
             "W/UP THROTTLE  S/DOWN BRAKE (HOLD TO REVERSE)",
             "A D / LEFT RIGHT STEER  SPACE HANDBRAKE",
-            "Q E SHIFT  T AUTO/MANUAL  C CAMERA",
+            "Q E SHIFT  T AUTO/MANUAL  C CAMERA  L LIGHTS  K PAINT",
             "R RESET  M MUTE  P PAUSE  F FULLSCREEN  H HIDE HELP",
         };
         const float avail = std::max(40.0f * u, tcx - R - 4.0f * u - 2.0f * m);

@@ -39,6 +39,7 @@ struct HudState {
     bool controller{false};
     double impact_flash{0};  ///< 0..1
     const char* camera_name{"CHASE"};
+    const char* paint_name{"VINTAGE RED"};
 };
 
 class HudBatch {
