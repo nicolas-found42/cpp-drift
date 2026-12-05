@@ -520,13 +520,41 @@ fragment float4 scene_fs(VOut in [[stage_in]],
         clearcoat = 1.0;
         cc_roughness = 0.07;
         env_scale = 1.25;
-    } else if (m == 5) {  // Fresnel-tinted automotive glass
-        base = float3(0.010, 0.016, 0.022);
-        roughness = 0.05;
+    } else if (m == 5) {  // JDM Fresnel-tinted automotive glass w/ black ceramic frit & rear defroster
+        const float edge_d = in.color.r;       // 0 at black weatherstrip -> 1 at 48 mm inward
+        const float is_hatch = in.color.g;     // 1 on compound-curved bubble rear hatch
+        const float is_windshield = in.color.b;
+        // Solid black ceramic frit border (0..18 mm) fading via fine dot-matrix (18..32 mm).
+        const float frit_solid = 1.0 - smoothstep(0.32, 0.42, edge_d);
+        const float dot_grid =
+            0.5 + 0.5 * sin(in.local_pos.x * 460.0) * sin((in.local_pos.y + in.local_pos.z) * 460.0);
+        const float frit_dots =
+            (1.0 - smoothstep(0.40, 0.72, edge_d)) * smoothstep(0.38, 0.78, dot_grid);
+        const float frit = saturate(max(frit_solid, frit_dots * 0.75));
+
+        // Subtle upper windshield sun-visor shade band behind rearview mirror.
+        const float visor = is_windshield * smoothstep(1.09, 1.155, in.local_pos.y) * 0.38;
+
+        // 12 fine horizontal copper-brown rear-hatch defroster filaments + twin vertical busbars.
+        const float def_line =
+            is_hatch * step(0.45, edge_d) * step(abs(in.local_pos.z), 0.46) *
+            filtered_pulse(in.local_pos.x * 16.5, 0.036);
+        const float def_bus =
+            is_hatch * step(0.40, edge_d) *
+            (1.0 - smoothstep(0.002, 0.006, abs(abs(in.local_pos.z) - 0.455)));
+        const float defroster = max(def_line, def_bus);
+
+        base = mix(float3(0.014, 0.030, 0.028), float3(0.006, 0.007, 0.008), max(frit, visor));
+        base = mix(base, float3(0.28, 0.14, 0.05), defroster * 0.75);
+        roughness = mix(0.04, 0.22, frit);
         clearcoat = 0.0;
-        env_scale = 1.45;
-        const float f_glass = f_schlick_scalar(ndv, 0.06);
-        out_alpha = clamp(mix(0.64, 0.95, f_glass) * in.alpha_scale, 0.58, 0.96);
+        env_scale = mix(1.65, 0.55, frit);
+        const float f_glass = f_schlick_scalar(ndv, 0.05);
+        // Crystal-clear JDM automotive glazing revealing red Recaros, Kevlar backs & RHD Nardi cabin!
+        const float clear_alpha = mix(0.25, 0.90, f_glass);
+        out_alpha = clamp(max(max(clear_alpha, frit * 0.96), max(visor * 0.65, defroster * 0.55)) *
+                              in.alpha_scale,
+                          0.22, 0.97);
     } else if (m == 6) {  // vulcanized rubber (Potenza tires with tread/sidewall detail, pillar guards)
         const float r_wheel = length(in.local_pos.xy);
         const float az = abs(in.local_pos.z);
