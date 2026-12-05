@@ -388,9 +388,11 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
     const double t_wot = interp_curve(e.curve_rpm, e.curve_nm, s.engine_rpm);
     const double t_full = t_na + s.boost * std::max(0.0, t_wot - t_na);
     double engine_torque = 0.0;
+    double closed_drag = 0.0;  // the in-gear drag folded into engine_torque
     if (s.shift_timer > 0.0) {
         s.shift_timer = std::max(0.0, s.shift_timer - dt);
-        engine_torque = -0.45 * e.engine_brake_nm * (s.engine_rpm / e.redline_rpm);
+        closed_drag = 0.45 * e.engine_brake_nm * (s.engine_rpm / e.redline_rpm);
+        engine_torque = -closed_drag;
     } else {
         const double cut_scale =
             full_cut ? 0.0 : ((s.limiter_cut_timer > 0.0) ? e.limiter_cut_scale : 1.0);
@@ -398,7 +400,8 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
         if (s.engine_rpm > e.idle_rpm + 250.0) {
             // With every rotor cut, rotor friction remains even at wide-open throttle.
             const double drag_share = full_cut ? std::max(0.6, 1.0 - throttle) : (1.0 - throttle);
-            engine_torque -= e.engine_brake_nm * drag_share * (s.engine_rpm / e.redline_rpm);
+            closed_drag = e.engine_brake_nm * drag_share * (s.engine_rpm / e.redline_rpm);
+            engine_torque -= closed_drag;
         }
     }
 
@@ -537,10 +540,16 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
             const double t_idle = (omega_e0 < idle_omega && throttle <= 0.05)
                                       ? (idle_omega - omega_e0) * (i_e * 8.0)
                                       : 0.0;
-            const double free_drag = (throttle <= 0.05 && omega_e0 > idle_omega)
-                                         ? -e.engine_brake_nm * 0.6 * (s.engine_rpm / e.redline_rpm)
-                                         : 0.0;
-            omega_e1 = omega_e0 + (dt / i_e) * (engine_torque + t_idle + free_drag);
+            // Off throttle and declutched, the engine sheds rpm against its own friction and
+            // pumping, which have a large constant part; ramp it in above idle for the governor.
+            double free_torque = engine_torque;
+            if (throttle <= 0.05) {
+                const double ramp = clamp01((s.engine_rpm - e.idle_rpm) / 250.0);
+                const double drag =
+                    e.free_rev_drag_nm + e.free_rev_drag_per_rpm * std::max(s.engine_rpm, 0.0);
+                free_torque += closed_drag - ramp * std::max(drag, 0.0);
+            }
+            omega_e1 = omega_e0 + (dt / i_e) * (free_torque + t_idle);
         }
 
         // Compute differential locking torque capacity T_lock_cap for the active DiffType.

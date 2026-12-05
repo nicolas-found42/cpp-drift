@@ -218,6 +218,37 @@ TEST_CASE(drift, rev_limiter_holds_an_unloaded_engine_below_the_hard_clamp) {
     CHECK(std::abs(local_velocity(s.state()).x) < 0.05);  // declutched: the car stays put
 }
 
+TEST_CASE(drift, declutched_engine_drops_from_redline_to_idle_in_about_two_seconds) {
+    // Friction + pumping of a 13B has a large constant part (docs/rotary-free-rev-research.md),
+    // so the engine does not hang above idle after a blip.
+    Simulation s(VehicleParams{}, scen::skidpad());
+    const EngineParams& e = s.params().engine;
+    scen::run(s, {.throttle = 1.0, .clutch = 1.0}, 0.5);
+    double t = 0.0;
+    double t_8000 = -1.0;
+    double t_1000 = -1.0;
+    double rate_2000 = 0.0;
+    double min_rpm = 1e9;
+    double prev = s.state().engine_rpm;
+    for (int i = 0; i < static_cast<int>(Simulation::kHz) * 4; ++i) {
+        s.step({.clutch = 1.0});
+        t += Simulation::kDt;
+        const double rpm = s.state().engine_rpm;
+        if (t_8000 < 0.0 && rpm <= 8000.0) t_8000 = t;
+        if (rate_2000 == 0.0 && rpm <= 2000.0) rate_2000 = (prev - rpm) / Simulation::kDt;
+        if (t_1000 < 0.0 && rpm <= 1000.0) t_1000 = t;
+        min_rpm = std::min(min_rpm, rpm);
+        prev = rpm;
+    }
+    REQUIRE(t_8000 >= 0.0);
+    REQUIRE(t_1000 >= 0.0);
+    CHECK_MSG(t_1000 - t_8000 > 1.5 && t_1000 - t_8000 < 2.6, "8000 -> 1000 rpm took %.2f s",
+              t_1000 - t_8000);
+    CHECK_MSG(rate_2000 > 2000.0, "only %.0f rpm/s at 2,000 rpm", rate_2000);
+    CHECK_MSG(min_rpm > e.idle_rpm - 50.0, "undershot idle to %.0f rpm", min_rpm);
+    CHECK(std::abs(s.state().engine_rpm - e.idle_rpm) < 30.0);
+}
+
 TEST_CASE(drift, holding_brake_at_rest_reverses_in_auto_and_throttle_returns_to_first) {
     Simulation s(VehicleParams{}, scen::skidpad());
     REQUIRE(!s.state().manual);
