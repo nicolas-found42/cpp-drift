@@ -1,0 +1,185 @@
+// (7) Procedural car and garage geometry invariants: finite vertices, unit normals, zero
+// degenerate triangles, FD3S proportions/detail placement, and garage MEP clearance.
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <vector>
+
+#include "drift/garage.hpp"
+#include "drift/vehicle.hpp"
+#include "meshgen.hpp"
+#include "testing.hpp"
+
+namespace {
+
+struct Bounds {
+    float min_x{std::numeric_limits<float>::infinity()};
+    float max_x{-std::numeric_limits<float>::infinity()};
+    float min_y{std::numeric_limits<float>::infinity()};
+    float max_y{-std::numeric_limits<float>::infinity()};
+    float min_z{std::numeric_limits<float>::infinity()};
+    float max_z{-std::numeric_limits<float>::infinity()};
+};
+
+Bounds check_mesh_validity(const std::vector<gfx::Vertex>& verts, const char* label) {
+    CHECK_MSG(!verts.empty(), "%s mesh is empty", label);
+    CHECK_MSG(verts.size() % 3 == 0, "%s vertex count %zu not divisible by 3", label,
+              verts.size());
+    Bounds b{};
+    int bad_finite = 0;
+    int bad_normal = 0;
+    int degenerate = 0;
+    for (std::size_t i = 0; i < verts.size(); ++i) {
+        const gfx::Vertex& v = verts[i];
+        const bool fin = std::isfinite(v.px) && std::isfinite(v.py) && std::isfinite(v.pz) &&
+                         std::isfinite(v.nx) && std::isfinite(v.ny) && std::isfinite(v.nz) &&
+                         std::isfinite(v.r) && std::isfinite(v.g) && std::isfinite(v.b) &&
+                         std::isfinite(v.mat);
+        if (!fin) ++bad_finite;
+        const float nlen = std::sqrt(v.nx * v.nx + v.ny * v.ny + v.nz * v.nz);
+        if (std::abs(nlen - 1.0f) > 1e-2f) ++bad_normal;
+        b.min_x = std::min(b.min_x, v.px);
+        b.max_x = std::max(b.max_x, v.px);
+        b.min_y = std::min(b.min_y, v.py);
+        b.max_y = std::max(b.max_y, v.py);
+        b.min_z = std::min(b.min_z, v.pz);
+        b.max_z = std::max(b.max_z, v.pz);
+    }
+    for (std::size_t i = 0; i + 2 < verts.size(); i += 3) {
+        const gfx::V3 a{verts[i].px, verts[i].py, verts[i].pz};
+        const gfx::V3 bb{verts[i + 1].px, verts[i + 1].py, verts[i + 1].pz};
+        const gfx::V3 c{verts[i + 2].px, verts[i + 2].py, verts[i + 2].pz};
+        const float area2 = gfx::length(gfx::cross(bb - a, c - a));
+        if (!(area2 > 1e-10f)) ++degenerate;
+    }
+    CHECK_MSG(bad_finite == 0, "%s had %d non-finite vertices", label, bad_finite);
+    CHECK_MSG(bad_normal == 0, "%s had %d non-unit normals", label, bad_normal);
+    CHECK_MSG(degenerate == 0, "%s had %d degenerate triangles", label, degenerate);
+    return b;
+}
+
+}  // namespace
+
+TEST_CASE(geometry, all_procedural_meshes_are_valid_and_non_degenerate) {
+    const drift::Garage g = drift::make_tokyo_garage();
+    const drift::VehicleParams vp{};
+    const float r = static_cast<float>(vp.wheel_radius);
+
+    const Bounds gb = check_mesh_validity(gfx::build_garage(g), "garage");
+    CHECK(gb.min_x >= static_cast<float>(g.min_x) - 1.5f);
+    CHECK(gb.max_x <= static_cast<float>(g.max_x) + 1.5f);
+    CHECK(gb.min_y >= -0.01f && gb.max_y <= static_cast<float>(g.ceiling_height) + 0.05f);
+
+    const Bounds cb = check_mesh_validity(gfx::build_car_body(vp), "car_body");
+    // FD3S dimensions: length 4.285 m (+/-2.1425 + 1.8 cm exhaust tip/plate), width 1.76 m
+    // (+ door mirrors to ~0.99 m), height ~1.23 m, underbody clearance ~0.135 m.
+    CHECK(cb.min_x >= -2.18f && cb.max_x <= 2.18f);
+    CHECK(cb.min_y >= 0.12f && cb.min_y <= 0.16f);
+    CHECK(cb.max_y >= 1.20f && cb.max_y <= 1.25f);
+    CHECK(cb.max_z <= 1.02f && cb.min_z >= -1.02f);
+
+    check_mesh_validity(gfx::build_car_glass(vp), "car_glass");
+    check_mesh_validity(gfx::build_headlight_pod(false), "headlight_pod_left");
+    check_mesh_validity(gfx::build_headlight_pod(true), "headlight_pod_right");
+
+    const Bounds wf = check_mesh_validity(gfx::build_wheel(r, 0.235f, true), "wheel_front");
+    const Bounds wr = check_mesh_validity(gfx::build_wheel(r, 0.255f, true), "wheel_rear");
+    CHECK_NEAR(wf.max_x, r, 0.005f);
+    CHECK_NEAR(wr.max_x, r, 0.005f);
+    CHECK(wr.max_z - wr.min_z > wf.max_z - wf.min_z + 0.015f);  // staggered 255 vs 235 mm
+
+    for (const bool outer_pos : {false, true}) {
+        for (const bool front : {false, true}) {
+            const Bounds cal =
+                check_mesh_validity(gfx::build_brake_caliper(outer_pos, front), "brake_caliper");
+            // Caliper must stay clear inside the 17" inner wheel barrel (r ~ 0.189 m).
+            const float max_r = std::hypot(std::max(std::abs(cal.min_x), std::abs(cal.max_x)),
+                                           std::max(std::abs(cal.min_y), std::abs(cal.max_y)));
+            CHECK_MSG(max_r < 0.185f, "caliper radial extent %.3f intrudes on rim barrel", max_r);
+        }
+    }
+    check_mesh_validity(gfx::build_shadow_quad(2.50f, 1.30f), "shadow_quad");
+}
+
+TEST_CASE(geometry, fd3s_kouki_taillights_exhaust_and_popups_match_spec) {
+    const drift::VehicleParams vp{};
+    const std::vector<gfx::Vertex> body = gfx::build_car_body(vp);
+
+    // Kouki FD3S: inner twin red tail/brake lamps (|z| < 0.50), center CHMSL, lower reverse lamps.
+    float max_tail_abs_z = 0.0f;
+    int tail_verts = 0;
+    int chmsl_verts = 0;
+    int reverse_verts = 0;
+    int right_exhaust_verts = 0;
+    int left_exhaust_verts = 0;
+    for (const gfx::Vertex& v : body) {
+        const int m = static_cast<int>(v.mat + 0.5f);
+        if (m == static_cast<int>(gfx::mat::Taillight)) {
+            ++tail_verts;
+            max_tail_abs_z = std::max(max_tail_abs_z, std::abs(v.pz));
+        } else if (m == static_cast<int>(gfx::mat::Chmsl)) {
+            ++chmsl_verts;
+        } else if (m == static_cast<int>(gfx::mat::ReverseLamp)) {
+            ++reverse_verts;
+        } else if (m == static_cast<int>(gfx::mat::Metal) && v.px < -2.05f && v.py < 0.32f) {
+            if (v.pz > 0.30f) ++right_exhaust_verts;
+            if (v.pz < -0.30f) ++left_exhaust_verts;
+        }
+    }
+    CHECK(tail_verts > 0);
+    CHECK(max_tail_abs_z < 0.52f);  // red tail rings sit inboard of outermost 0.585 m amber turns
+    CHECK(chmsl_verts > 0);
+    CHECK(reverse_verts > 0);
+    CHECK(right_exhaust_verts > 0);
+    CHECK(left_exhaust_verts == 0);  // single right-side (+Z) FD3S exhaust layout
+
+    // Articulated pop-up headlight pod: hidden inside nose at 0 rad, headlamp raised at 0.62 rad.
+    const std::vector<gfx::Vertex> pod = gfx::build_headlight_pod(true);
+    const gfx::M4 closed_xf = gfx::translate({1.44f, 0.758f, 0.56f});
+    const gfx::M4 open_xf = closed_xf * gfx::rotate_z(0.62f);
+    float closed_min_y = 10.0f, closed_max_y = -10.0f;
+    float open_lens_max_y = -10.0f;
+    for (const gfx::Vertex& v : pod) {
+        const gfx::V3 pc = closed_xf.transform_point({v.px, v.py, v.pz});
+        closed_min_y = std::min(closed_min_y, pc.y);
+        closed_max_y = std::max(closed_max_y, pc.y);
+        if (static_cast<int>(v.mat + 0.5f) == static_cast<int>(gfx::mat::HeadLamp)) {
+            const gfx::V3 po = open_xf.transform_point({v.px, v.py, v.pz});
+            open_lens_max_y = std::max(open_lens_max_y, po.y);
+        }
+    }
+    CHECK(closed_min_y > 0.45f);     // closed housing stays inside nose above bumper floor
+    CHECK(closed_max_y < 0.78f);     // closed lid sits flush with sloping front fender
+    CHECK(open_lens_max_y > 0.78f);  // raised headlamp lens clears fender crest cleanly
+}
+
+TEST_CASE(geometry, garage_overhead_signs_and_grates_respect_clearances) {
+    const drift::Garage g = drift::make_tokyo_garage();
+    const std::vector<gfx::Vertex> garage = gfx::build_garage(g);
+
+    int grate_verts = 0;
+    int flicker_verts = 0;
+    for (const gfx::Vertex& v : garage) {
+        const int m = static_cast<int>(v.mat + 0.5f);
+        if (m == static_cast<int>(gfx::mat::TrenchGrate)) {
+            ++grate_verts;
+            CHECK_NEAR(v.py, 0.004f, 0.002f);  // strictly flush below paint/skid layers
+        }
+        if (m == static_cast<int>(gfx::mat::Flicker)) ++flicker_verts;
+    }
+    CHECK(grate_verts > 0);
+    CHECK(flicker_verts > 0);
+
+    // Verify hanging aisle exit signs at x = +/-15, z = +/-9.25 stay clear of all light fixtures.
+    for (const float sx : {-15.0f, 15.0f}) {
+        for (const float sz : {-9.25f, 9.25f}) {
+            for (const drift::Vec2& l : g.lights) {
+                const float lx = static_cast<float>(l.x);
+                const float lz = static_cast<float>(-l.y);
+                const float dist = std::hypot(sx - lx, sz - lz);
+                CHECK_MSG(dist > 2.0f, "hanging sign (%.1f, %.2f) overlaps light (%.1f, %.2f)", sx,
+                          sz, lx, lz);
+            }
+        }
+    }
+}

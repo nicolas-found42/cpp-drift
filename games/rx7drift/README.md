@@ -16,6 +16,7 @@ ctest --preset debug --output-on-failure
 
 cmake --preset release && cmake --build --preset release
 ./build/release/bin/rx7drift     # -O3 -mcpu=apple-m1 -flto=thin
+./build/release/bin/rx7drift --capture ./captures  # headless Metal PPM showcase capture
 ```
 
 **metal-cpp lookup order:** `-DMETAL_CPP_DIR=…`, then `$METAL_CPP_DIR`, then `third_party/metal-cpp`,
@@ -42,7 +43,8 @@ come in as SYSTEM includes.
 | R | reset to spawn | B |
 | M | mute (click-free ramp) | Back |
 | C | camera: chase / bonnet / TV | Y |
-| L | headlights | |
+| L | headlights (animated pop-up pods) | |
+| K | cycle factory FD3S paint (Vintage Red / Yellow / Blue / White / Black) | |
 | P | pause (also pauses automatically on focus loss) | Start |
 | F | fullscreen | |
 | H | hide or show help | |
@@ -63,13 +65,15 @@ physics/   drift_physics: a headless static library (links only the C++ runtime)
   garage      B2 level layout (pillars, angled jersey barriers, walls, paint, lights, spawn)
   simulation  240 Hz step, anti-tunnelling sweep, contact resolution, drift scoring, input shaping
   timestep    integer-exact fixed-step accumulator (frame-delta clamp + step cap)
-tests/     zero-dependency harness, 42 cases in 6 CTest suites
+tests/     zero-dependency harness, 45 cases in 7 CTest suites (including procedural geometry)
 game/      rx7drift executable
   metal_impl.cpp  the only TU defining NS_/CA_/MTL_PRIVATE_IMPLEMENTATION
-  renderer        CAMetalLayer from SDL_Metal_GetLayer, reverse-Z Depth32Float, 3 frames in
-                  flight, runtime-compiled MSL (shaders.hpp)
-  meshgen         lofted FD3S body (wheel arches, bubble canopy, hoop wing, round tail lamps),
-                  wheels, garage
+  renderer        CAMetalLayer from SDL_Metal_GetLayer, 4x memoryless MSAA, reverse-Z Depth32Float,
+                  3 frames in flight, offscreen PPM capture, runtime-compiled MSL (shaders.hpp)
+  meshgen         lofted Series 8 FD3S (double-bubble roof, animated pop-up headlights, Kouki
+                  taillights, RHD interior, staggered 17" wheels + 314 mm rotors + Spirit R
+                  calipers), Tokyo B2F garage (troffers, HVAC ducts, grates, convex mirrors, JIS
+                  exit signage)
   hud             5x7 bitmap-font HUD, integer-scaled from the drawable's pixel size
   audio           SDL audio callback: two-rotor pulse synthesis, exhaust resonances, overrun pops,
                   limiter, sequential-turbo whistle and blow-off, tyre screech, impact thuds

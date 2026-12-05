@@ -88,12 +88,16 @@ if(DRIFT_BUILD_TESTS)
         tests/test_tire.cpp
         tests/test_drift.cpp
         tests/test_collision.cpp
-        tests/test_timestep.cpp)
-    target_include_directories(drift_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        tests/test_timestep.cpp
+        tests/test_meshgen.cpp
+        game/meshgen.cpp)
+    target_include_directories(drift_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/game)
     target_link_libraries(drift_tests PRIVATE drift_physics)
     drift_strict(drift_tests)
 
-    foreach(suite IN ITEMS weight_transfer tire_slip drift collision timestep determinism)
+    foreach(suite IN ITEMS weight_transfer tire_slip drift collision timestep determinism geometry)
         add_test(NAME ${suite} COMMAND drift_tests ${suite})
         set_tests_properties(${suite} PROPERTIES
             TIMEOUT 120
