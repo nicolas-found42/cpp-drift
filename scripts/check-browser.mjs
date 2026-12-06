@@ -98,7 +98,7 @@ try {
     await call('Page.navigate', { url: url.href });
     await until(() => evaluate("document.querySelector('.launch')?.getAttribute('href') === 'play.html'"),
         'The site has no bundled game link');
-    assert.equal(await evaluate("getComputedStyle(document.querySelector('.hero')).display"), 'grid',
+    await until(() => evaluate("getComputedStyle(document.querySelector('.hero')).display === 'grid'"),
         'The home page stylesheet did not load');
     const guide = await evaluate("document.querySelector('a[href=\"docs/BUILDING.html\"]').href");
     await call('Page.navigate', { url: guide });
