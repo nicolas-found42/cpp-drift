@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "cramped-padding",
+        "value": "*",
+        "files": [
+          "index.html"
+        ],
+        "createdAt": "2026-12-06T08:48:52.293Z",
+        "reason": "Codex verified: Quick start, Learn to drift, Guides, and Reference have 32–54 CSS px below their top dividers and 16–64 CSS px page gutters at 320, 390, and 1280 px; the detector does not account for padding-block on .doc-section."
+      }
+    ]
+  }
+}
