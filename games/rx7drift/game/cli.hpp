@@ -9,11 +9,12 @@ struct Options {
     bool help{false};
     bool mute{false};          ///< start with audio muted
     std::string capture_dir;   ///< non-empty: headless capture into this directory, then exit
+    std::string smoke_dir;     ///< non-empty: run scripted driving in a real window
     std::string error;         ///< non-empty: bad command line, print with usage and exit 2
 };
 
 /// Parses argv. macOS passes "-psn_<n>_<n>" when a bundle is launched from Finder; it is
-/// ignored. Options may come in any order; --capture takes the next argument.
+/// ignored. The mutually exclusive capture and smoke options take an output directory.
 Options parse_options(int argc, const char* const* argv);
 
 /// One line: the options, for an error message.

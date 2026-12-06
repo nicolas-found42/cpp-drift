@@ -12,17 +12,18 @@ Options parse_options(int argc, const char* const* argv) {
             o.help = true;
         } else if (arg == "--mute") {
             o.mute = true;
-        } else if (arg == "--capture") {
+        } else if (arg == "--capture" || arg == "--smoke-test") {
+            std::string& directory = arg == "--capture" ? o.capture_dir : o.smoke_dir;
             if (i + 1 >= argc || argv[i + 1] == nullptr || argv[i + 1][0] == '\0' ||
                 argv[i + 1][0] == '-') {
-                o.error = "--capture needs an output directory";
+                o.error = std::string(arg) + " needs an output directory";
                 return o;
             }
-            if (!o.capture_dir.empty()) {
-                o.error = "--capture given twice";
+            if (!directory.empty()) {
+                o.error = std::string(arg) + " given twice";
                 return o;
             }
-            o.capture_dir = argv[++i];
+            directory = argv[++i];
         } else if (arg.starts_with("-psn_")) {
             // Finder's process serial number: not ours to interpret.
         } else {
@@ -30,12 +31,15 @@ Options parse_options(int argc, const char* const* argv) {
             return o;
         }
     }
+    if (!o.capture_dir.empty() && !o.smoke_dir.empty()) {
+        o.error = "--capture and --smoke-test cannot be combined";
+    }
     return o;
 }
 
 std::string usage_line(const char* program) {
     const std::string p = program != nullptr && program[0] != '\0' ? program : "rx7drift";
-    return "usage: " + p + " [--mute] [--capture <output-dir>] [--help]\n";
+    return "usage: " + p + " [--mute] [--capture <output-dir> | --smoke-test <output-dir>] [--help]\n";
 }
 
 std::string usage(const char* program) {
@@ -43,6 +47,7 @@ std::string usage(const char* program) {
            "\n"
            "  --mute                  start with audio muted (M toggles)\n"
            "  --capture <output-dir>  render the reference frames headlessly, then exit\n"
+           "  --smoke-test <out-dir>  drive, resize and capture the live game window, then exit\n"
            "  -h, --help              show this help\n"
            "\n"
            "keys: W/up throttle  S/down brake  A D/left right steer  space handbrake\n"

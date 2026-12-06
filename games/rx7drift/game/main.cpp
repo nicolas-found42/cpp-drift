@@ -11,6 +11,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,7 @@
 #include "mathx.hpp"
 #include "meshgen.hpp"
 #include "renderer.hpp"
+#include "window_smoke.hpp"
 
 namespace {
 
@@ -49,6 +51,16 @@ float frand_hash(float x) {
 // --------------------------------------------------------------------------------------------
 struct PadState {
     SDL_GameController* pad{nullptr};
+    ~PadState() { if (pad != nullptr) SDL_GameControllerClose(pad); }
+};
+
+struct SdlSession {
+    ~SdlSession() { SDL_Quit(); }
+};
+
+struct AutoreleasePool {
+    NS::AutoreleasePool* pool{NS::AutoreleasePool::alloc()->init()};
+    ~AutoreleasePool() { pool->release(); }
 };
 
 /// The first attached game controller, or nullptr.
@@ -271,9 +283,8 @@ int run_headless_capture(const std::string& out_dir) {
     gfx::Renderer renderer;
     std::string err;
     {
-        NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+        AutoreleasePool pool;
         const bool ok = renderer.init_offscreen(sim.garage(), sim.params(), err);
-        pool->release();
         if (!ok) {
             std::fprintf(stderr, "offscreen renderer init failed: %s\n", err.c_str());
             return 1;
@@ -286,12 +297,11 @@ int run_headless_capture(const std::string& out_dir) {
                        std::size_t paint_idx, float time_s, const std::vector<gfx::Vertex>* skids,
                        const std::vector<gfx::Vertex>* smoke, const gfx::HudBatch* hud,
                        float hit_flash = 0.0f) -> bool {
-        NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+        AutoreleasePool pool;
         const gfx::RenderFrame rf = populate_render_frame(sim.garage(), sim.params(), car, eye,
                                                           look, fov, w, h, time_s, headlight_open,
                                                           paint_idx, skids, smoke, hud, hit_flash);
         const bool ok = renderer.render_to_ppm(rf, w, h, out_dir + "/" + name, err);
-        pool->release();
         if (!ok) {
             std::fprintf(stderr, "capture '%s' failed: %s\n", name.c_str(), err.c_str());
         } else {
@@ -545,9 +555,8 @@ int run_headless_capture(const std::string& out_dir) {
     // The roof deck: the same car and setup moved upstairs under the night sky.
     sim = drift::Simulation(sim.params(), drift::make_open_deck());
     {
-        NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+        AutoreleasePool pool;
         const bool swapped = renderer.set_garage(sim.garage());
-        pool->release();
         if (!swapped) {
             std::fprintf(stderr, "capture: could not build the roof deck mesh\n");
             ok = false;
@@ -617,9 +626,8 @@ int run_headless_capture(const std::string& out_dir) {
                        &rskids.vertices(), &rsmoke.vertices(), &hud_deck);
 
     {
-        NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+        AutoreleasePool pool;
         renderer.shutdown();
-        pool->release();
     }
     if (ok) {
         std::printf("Captured %d headless Metal frames (%ux MSAA) to %s\n", captured,
@@ -662,40 +670,36 @@ int run_game(const app::Options& options) {
         std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return 1;
     }
+    const SdlSession session;
+    app::WindowSmoke window_smoke(options.smoke_dir);
     const bool audio_ok = SDL_InitSubSystem(SDL_INIT_AUDIO) == 0;
 
-    SDL_Window* window = SDL_CreateWindow(
+    const std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> owned_window(SDL_CreateWindow(
         "RX-7 FD3S  -  Tokyo Garage Drift (B2F)", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-        1280, 720, SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_METAL);
+        1280, 720, SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_METAL), SDL_DestroyWindow);
+    SDL_Window* window = owned_window.get();
     if (window == nullptr) {
         std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
-        SDL_Quit();
         return 1;
     }
     SDL_SetWindowMinimumSize(window, 320, 200);
-    SDL_MetalView view = SDL_Metal_CreateView(window);
-    if (view == nullptr) {
+    const std::unique_ptr<void, decltype(&SDL_Metal_DestroyView)> view(SDL_Metal_CreateView(window),
+                                                                      SDL_Metal_DestroyView);
+    if (!view) {
         std::fprintf(stderr, "SDL_Metal_CreateView failed: %s\n", SDL_GetError());
-        SDL_DestroyWindow(window);
-        SDL_Quit();
         return 1;
     }
-    // SDL owns the CAMetalLayer; metal-cpp's CA::MetalLayer is a toll-free view of it.
-    auto* layer = static_cast<CA::MetalLayer*>(SDL_Metal_GetLayer(view));
+    auto* layer = static_cast<CA::MetalLayer*>(SDL_Metal_GetLayer(view.get()));
 
     drift::Simulation sim;
     drift::FixedStepClock clock(drift::Simulation::kHz, 100'000'000ULL, 24);
     gfx::Renderer renderer;
     {
-        NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+        AutoreleasePool pool;
         std::string err;
-        const bool ok = renderer.init(layer, sim.garage(), sim.params(), err);
-        pool->release();
+        const bool ok = renderer.init(layer, sim.garage(), sim.params(), err, window_smoke.enabled());
         if (!ok) {
             std::fprintf(stderr, "renderer init failed: %s\n", err.c_str());
-            SDL_Metal_DestroyView(view);
-            SDL_DestroyWindow(window);
-            SDL_Quit();
             return 1;
         }
     }
@@ -733,7 +737,8 @@ int run_game(const app::Options& options) {
     double fps_avg = 60.0;
     double elapsed = 0.0;
     const Uint64 freq = SDL_GetPerformanceFrequency();
-    Uint64 last = SDL_GetPerformanceCounter();
+    const Uint64 started = SDL_GetPerformanceCounter();
+    Uint64 last = started;
 
     std::printf("RX-7 garage drift — W/S throttle/brake, A/D steer, SPACE handbrake, SHIFT clutch, "
                 "R reset, M mute, C camera, L lights, K paint, V diff, B engine map, X assist, "
@@ -764,7 +769,7 @@ int run_game(const app::Options& options) {
     while (running) {
         // One autorelease pool per frame: drawables, render pass descriptors and command
         // buffers handed out autoreleased by Metal are drained here every iteration.
-        NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+        AutoreleasePool pool;
 
         SDL_Event e;
         while (SDL_PollEvent(&e) != 0) {
@@ -781,7 +786,7 @@ int run_game(const app::Options& options) {
                     if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
                         // Keys held while focus leaves never send their key-up: drop them, and
                         // let the clock forget the time spent away.
-                        paused = true;
+                        if (!window_smoke.enabled()) paused = true;
                         SDL_ResetKeyboard();
                         clock.reset();
                     }
@@ -873,6 +878,8 @@ int run_game(const app::Options& options) {
             }
         }
 
+        if (!running) break;
+
         // ---- frame timing (integer ns, clamped inside the fixed-step clock) ----------------
         const Uint64 now = SDL_GetPerformanceCounter();
         const Uint64 ticks = now - last;
@@ -881,10 +888,26 @@ int run_game(const app::Options& options) {
         const float frame_dt = std::min(static_cast<float>(frame_ns) * 1e-9f, 0.1f);
         if (frame_dt > 0.0f) fps_avg += (1.0 / static_cast<double>(frame_dt) - fps_avg) * 0.05;
 
+        if (window_smoke.enabled()) {
+            const double wall_seconds = static_cast<double>(now - started) / static_cast<double>(freq);
+            if (window_smoke.switch_to_deck(wall_seconds)) {
+                switch_level();
+                if (sim.garage().level != drift::Level::OpenDeck ||
+                    drift::length(sim.state().vel) != 0.0 || sim.ticks() != 0) {
+                    throw std::runtime_error("window smoke level switch did not reset the car");
+                }
+                camera.cycle();
+                audio.set_muted(true);
+            }
+            window_smoke.tick(window, wall_seconds);
+            window_smoke.finish_if_due(renderer.gpu_errors());
+            if (window_smoke.complete()) break;
+        }
+
         // ---- fixed-step physics -------------------------------------------------------------
         double max_impact = 0.0;
         if (!paused && !minimised) {
-            const drift::ControlInput sampled = sample_input(pad);
+            const drift::ControlInput sampled = window_smoke.enabled() ? window_smoke.controls() : sample_input(pad);
             const std::uint32_t steps = clock.advance(frame_ns);
             for (std::uint32_t i = 0; i < steps; ++i) {
                 drift::ControlInput in = sampled;
@@ -895,6 +918,8 @@ int run_game(const app::Options& options) {
                     pending_toggle_auto = false;
                 }
                 sim.step(in);
+                if (window_smoke.enabled()) window_smoke.observe(sim);
+                best_this_session = std::max(best_this_session, sim.score().combo);
                 max_impact = std::max(max_impact, sim.last_impact_impulse());
             }
             elapsed += static_cast<double>(frame_dt);
@@ -1003,23 +1028,29 @@ int run_game(const app::Options& options) {
                 sim.garage(), vp, car, eye, camera.look(), camera.fov(),
                 static_cast<std::uint32_t>(dw), static_cast<std::uint32_t>(dh), time_s,
                 headlight_open, paint_index, &skids.vertices(), &fx_verts, &hud, impact_flash);
-            if (!renderer.render(rf)) SDL_Delay(4);  // no drawable: don't spin
+            if (window_smoke.enabled() && window_smoke.capture_due(window)) {
+                std::string error;
+                if (!renderer.render_window_to_ppm(rf, window_smoke.capture_path(), error)) {
+                    throw std::runtime_error(error);
+                }
+                window_smoke.captured(dw, dh, sim.garage().level);
+            } else if (!renderer.render(rf)) {
+                SDL_Delay(4);  // no drawable: don't spin
+            }
         } else {
             SDL_Delay(16);  // minimised: no drawable to present
         }
 
-        pool->release();
     }
 
     audio.close();
     {
-        NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+        AutoreleasePool pool;
         renderer.shutdown();
-        pool->release();
     }
-    if (pad.pad != nullptr) SDL_GameControllerClose(pad.pad);
-    SDL_Metal_DestroyView(view);
-    SDL_DestroyWindow(window);
-    SDL_Quit();
+    if (window_smoke.enabled() && !window_smoke.complete()) {
+        std::fputs("window smoke test ended before completion\n", stderr);
+        return 1;
+    }
     return 0;
 }

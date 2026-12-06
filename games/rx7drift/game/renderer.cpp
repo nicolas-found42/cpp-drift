@@ -3,10 +3,10 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
 #include <string>
 #include <vector>
 
+#include "ppm.hpp"
 #include "shaders.hpp"
 
 namespace gfx {
@@ -37,7 +37,7 @@ void release(T*& p) {
 }  // namespace
 
 bool Renderer::init(CA::MetalLayer* layer, const drift::Garage& garage,
-                    const drift::VehicleParams& car, std::string& error) {
+                    const drift::VehicleParams& car, std::string& error, bool window_readback) {
     if (layer == nullptr) {
         error = "SDL_Metal_GetLayer returned no CAMetalLayer";
         return false;
@@ -49,7 +49,7 @@ bool Renderer::init(CA::MetalLayer* layer, const drift::Garage& garage,
     }
     layer_->setDevice(device_);
     layer_->setPixelFormat(kColorFormat);
-    layer_->setFramebufferOnly(true);
+    layer_->setFramebufferOnly(!window_readback);
     // CAMetalLayer defaults to three drawables and display synchronization.
     return true;
 }
@@ -402,6 +402,19 @@ bool Renderer::encode_frame(MTL::CommandBuffer* cmd, MTL::Texture* resolve_targe
 }
 
 bool Renderer::render(const RenderFrame& f) {
+    return render_window(f, nullptr, nullptr);
+}
+
+bool Renderer::render_window_to_ppm(const RenderFrame& f, const std::string& path, std::string& error) {
+    if (layer_ == nullptr || layer_->framebufferOnly()) {
+        error = "window readback was not enabled";
+        return false;
+    }
+    error = "no drawable available for window capture";
+    return render_window(f, &path, &error);
+}
+
+bool Renderer::render_window(const RenderFrame& f, const std::string* path, std::string* error) {
     if (layer_ == nullptr || width_ == 0 || height_ == 0 || depth_ == nullptr) return false;
 
     // Frame pacing: at most kFramesInFlight frames queued; the slot's dynamic buffer is only
@@ -426,6 +439,7 @@ bool Renderer::render(const RenderFrame& f) {
     MTL::CommandBuffer* cmd = queue_->commandBuffer();
     if (cmd == nullptr) return false;
     if (!encode_frame(cmd, drawable->texture(), f, slot_)) return false;
+    if (path != nullptr) return commit_capture(cmd, drawable->texture(), drawable, *path, *error);
     cmd->presentDrawable(drawable);
     cmd->commit();
     in_flight_[s] = cmd->retain();
@@ -453,37 +467,36 @@ bool Renderer::render_to_ppm(const RenderFrame& f, std::uint32_t w, std::uint32_
         return false;
     }
 
+    MTL::CommandBuffer* cmd = queue_->commandBuffer();
+    if (cmd == nullptr || !encode_frame(cmd, offscreen_color_, f, 0)) {
+        error = "failed to encode offscreen Metal render pass";
+        return false;
+    }
+    return commit_capture(cmd, offscreen_color_, nullptr, path, error);
+}
+
+bool Renderer::commit_capture(MTL::CommandBuffer* cmd, MTL::Texture* source, CA::MetalDrawable* drawable,
+                              const std::string& path, std::string& error) {
+    const auto w = static_cast<std::uint32_t>(source->width());
+    const auto h = static_cast<std::uint32_t>(source->height());
     const std::size_t row_bytes = align_up(static_cast<std::size_t>(w) * 4u, 256u);
     MTL::Buffer* readback = device_->newBuffer(
-        static_cast<NS::UInteger>(row_bytes * static_cast<std::size_t>(h)),
-        MTL::ResourceStorageModeShared);
+        static_cast<NS::UInteger>(row_bytes * static_cast<std::size_t>(h)), MTL::ResourceStorageModeShared);
     if (readback == nullptr) {
         error = "failed to allocate readback buffer";
         return false;
     }
-
-    MTL::CommandBuffer* cmd = queue_->commandBuffer();
-    if (cmd == nullptr) {
-        readback->release();
-        error = "failed to create Metal command buffer";
-        return false;
-    }
-    if (!encode_frame(cmd, offscreen_color_, f, 0)) {
-        readback->release();
-        error = "failed to encode offscreen Metal render pass";
-        return false;
-    }
-
     MTL::BlitCommandEncoder* blit = cmd->blitCommandEncoder();
     if (blit == nullptr) {
         readback->release();
         error = "failed to create Metal blit encoder";
         return false;
     }
-    blit->copyFromTexture(offscreen_color_, 0, 0, MTL::Origin{0, 0, 0}, MTL::Size{w, h, 1},
+    blit->copyFromTexture(source, 0, 0, MTL::Origin{0, 0, 0}, MTL::Size{w, h, 1},
                           readback, 0, static_cast<NS::UInteger>(row_bytes),
                           static_cast<NS::UInteger>(row_bytes * static_cast<std::size_t>(h)));
     blit->endEncoding();
+    if (drawable != nullptr) cmd->presentDrawable(drawable);
     cmd->commit();
     cmd->waitUntilCompleted();
     if (cmd->status() == MTL::CommandBufferStatusError) {
@@ -492,31 +505,10 @@ bool Renderer::render_to_ppm(const RenderFrame& f, std::uint32_t w, std::uint32_
         return false;
     }
 
-    std::ofstream out(path, std::ios::binary);
-    if (!out) {
-        error = "cannot open capture output: " + path;
-        readback->release();
-        return false;
-    }
-    out << "P6\n" << w << ' ' << h << "\n255\n";
-    const auto* bytes = static_cast<const std::uint8_t*>(readback->contents());
-    std::vector<char> row(static_cast<std::size_t>(w) * 3u);
-    for (std::uint32_t y = 0; y < h; ++y) {
-        const std::size_t off = static_cast<std::size_t>(y) * row_bytes;
-        for (std::uint32_t x = 0; x < w; ++x) {
-            const std::size_t px = static_cast<std::size_t>(x);
-            row[px * 3u + 0u] = static_cast<char>(bytes[off + px * 4u + 2u]);
-            row[px * 3u + 1u] = static_cast<char>(bytes[off + px * 4u + 1u]);
-            row[px * 3u + 2u] = static_cast<char>(bytes[off + px * 4u + 0u]);
-        }
-        out.write(row.data(), static_cast<std::streamsize>(row.size()));
-    }
+    const auto* pixels = static_cast<const std::uint8_t*>(readback->contents());
+    const bool saved = write_bgra_ppm(path, w, h, pixels, row_bytes, false, error);
     readback->release();
-    if (!out) {
-        error = "failed writing capture output: " + path;
-        return false;
-    }
-    return true;
+    return saved;
 }
 
 }  // namespace gfx

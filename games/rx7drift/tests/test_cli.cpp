@@ -20,6 +20,7 @@ TEST_CASE(cli, no_arguments_runs_the_game) {
     CHECK(!o.help);
     CHECK(!o.mute);
     CHECK(o.capture_dir.empty());
+    CHECK(o.smoke_dir.empty());
     CHECK(o.error.empty());
 }
 
@@ -43,6 +44,17 @@ TEST_CASE(cli, finder_process_serial_number_is_ignored) {
     CHECK(o.mute);
 }
 
+TEST_CASE(cli, windowed_smoke_requires_one_output_directory_and_no_capture) {
+    const auto smoke = parse({"--mute", "--smoke-test", "window captures"});
+    CHECK(smoke.error.empty());
+    CHECK(smoke.smoke_dir == "window captures");
+    CHECK(smoke.mute);
+    CHECK(!parse({"--smoke-test"}).error.empty());
+    CHECK(!parse({"--smoke-test", "a", "--smoke-test", "b"}).error.empty());
+    CHECK(!parse({"--smoke-test", "a", "--capture", "b"}).error.empty());
+    CHECK(!parse({"--capture", "a", "--smoke-test", "b"}).error.empty());
+}
+
 TEST_CASE(cli, bad_command_lines_name_the_problem) {
     CHECK(parse({"--capture"}).error.find("output directory") != std::string::npos);
     CHECK(parse({"--capture", ""}).error.find("output directory") != std::string::npos);
@@ -56,10 +68,11 @@ TEST_CASE(cli, bad_command_lines_name_the_problem) {
 
 TEST_CASE(cli, help_lists_every_option_and_the_quit_key) {
     const std::string u = app::usage("rx7drift");
-    for (const char* needle : {"--mute", "--capture", "--help", "cmd+Q", "X stability assist",
+    for (const char* needle : {"--mute", "--capture", "--smoke-test", "--help", "cmd+Q", "X stability assist",
                                "P/esc pause", "usage: rx7drift"}) {
         CHECK_MSG(u.find(needle) != std::string::npos, "help is missing '%s'", needle);
     }
     CHECK(app::usage(nullptr).find("usage: rx7drift") != std::string::npos);
-    CHECK(app::usage_line("x") == "usage: x [--mute] [--capture <output-dir>] [--help]\n");
+    CHECK(app::usage_line("x") ==
+          "usage: x [--mute] [--capture <output-dir> | --smoke-test <output-dir>] [--help]\n");
 }

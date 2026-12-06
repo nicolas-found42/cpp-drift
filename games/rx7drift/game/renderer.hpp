@@ -71,7 +71,7 @@ public:
     /// Binds the device to SDL's CAMetalLayer, compiles the embedded MSL and uploads the
     /// mesh buffers. On failure returns false and fills `error`.
     bool init(CA::MetalLayer* layer, const drift::Garage& garage, const drift::VehicleParams& car,
-              std::string& error);
+              std::string& error, bool window_readback = false);
     /// Initializes Metal without a window/CAMetalLayer for headless offscreen captures.
     bool init_offscreen(const drift::Garage& garage, const drift::VehicleParams& car,
                         std::string& error);
@@ -91,6 +91,8 @@ public:
     /// Encodes and presents one frame; false when there was nothing to draw into (no drawable
     /// yet, a zero-sized or hidden window), so the caller can sleep instead of spinning.
     bool render(const RenderFrame& f);
+    /// Presents and saves the same drawable. Requires window_readback at initialization.
+    bool render_window_to_ppm(const RenderFrame& f, const std::string& path, std::string& error);
     /// Frames whose command buffer finished in error (each is logged, then rate-limited).
     std::uint64_t gpu_errors() const { return gpu_errors_; }
     /// Encodes one frame into an offscreen resolve texture and writes a binary P6 PPM image.
@@ -105,6 +107,9 @@ private:
     void allocate_targets(std::uint32_t width, std::uint32_t height);
     bool encode_frame(MTL::CommandBuffer* cmd, MTL::Texture* resolve_target, const RenderFrame& f,
                       int slot);
+    bool render_window(const RenderFrame& f, const std::string* path, std::string* error);
+    bool commit_capture(MTL::CommandBuffer* cmd, MTL::Texture* source, CA::MetalDrawable* drawable,
+                        const std::string& path, std::string& error);
     MTL::Buffer* upload_static(const std::vector<Vertex>& v, NS::UInteger& count);
     MTL::RenderPipelineState* make_pipeline(MTL::Library* lib, const char* vs, const char* fs,
                                             bool blend, std::string& error);
