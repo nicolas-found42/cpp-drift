@@ -383,6 +383,9 @@ int run_headless_capture(const std::string& out_dir) {
                        {-42.0f, 1.25f, 2.0f}, 1.12f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
     ok = ok && capture("06_garage_wide_east.ppm", 1280, 720, hero, {-26.0f, 1.95f, 18.0f},
                        {10.0f, 1.15f, 6.0f}, 1.12f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
+    // B2 floor paint: DRIFT ZONE across the east turnaround.
+    ok = ok && capture("06d_garage_drift_zone.ppm", 1280, 720, hero, {38.3f, 2.6f, 17.5f},
+                       {38.3f, 0.0f, 9.8f}, 1.0f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
     ok = ok && capture("07_wheel_arch_closeup.ppm", 1280, 720, hero, hp + V3{1.55f, 0.52f, 2.05f},
                        hp + V3{1.05f, 0.42f, 0.65f}, 0.75f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
     ok = ok && capture("08_bonnet_cam.ppm", 1280, 720, hero, hp + V3{0.35f, 1.12f, 0.0f},

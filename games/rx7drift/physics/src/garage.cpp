@@ -66,6 +66,10 @@ Garage make_tokyo_garage() {
     }
     // Stop lines in red before the turn-arounds.
     line({-34.0, -20.5}, {-34.0, -15.5}, PaintColor::Red, 0.3);
+    // Yellow spawn box round the start, closed ahead of the car.
+    line({-35.6, -20.4}, {-30.2, -20.4}, PaintColor::Yellow, 0.14);
+    line({-35.6, -17.6}, {-30.2, -17.6}, PaintColor::Yellow, 0.14);
+    line({-30.2, -20.4}, {-30.2, -17.6}, PaintColor::Yellow, 0.14);
     line({34.0, 15.5}, {34.0, 20.5}, PaintColor::Red, 0.3);
     // Counter-clockwise one-way arrows.
     for (const double x : {-20.0, 0.0, 20.0}) {

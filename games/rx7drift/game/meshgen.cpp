@@ -557,6 +557,11 @@ std::vector<Vertex> build_garage(const drift::Garage& g) {
             mat::FloorPaint);  // south lane, travelling +x
     mb.text("STOP", {37.6f, 0.0105f, -18.0f + stop_half}, {0, 0, -1}, {-1, 0, 0}, 0.12f, white,
             mat::FloorPaint);  // north lane, travelling -x
+    // DRIFT ZONE across the east turnaround, read by drivers swinging north out of the south lane.
+    const float dz_px = 0.10f;
+    const float dz_w = static_cast<float>(font::text_width("DRIFT ZONE")) * dz_px;
+    mb.text("DRIFT ZONE", {38.3f - 0.5f * dz_w, 0.0105f, 10.2f}, {1, 0, 0}, {0, 0, -1}, dz_px, white,
+            mat::FloorPaint);
     return mb.verts;
 }
 

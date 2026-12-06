@@ -384,6 +384,27 @@ TEST_CASE(collision, the_roof_deck_layout_is_consistent) {
     }
 }
 
+TEST_CASE(collision, the_b2_spawn_sits_in_its_painted_box) {
+    const Garage g = make_tokyo_garage();
+    // Two yellow rails either side of the car and a closing line ahead of it.
+    int rails = 0;
+    bool front = false;
+    for (const Marking& m : g.markings) {
+        if (m.color != PaintColor::Yellow || m.arrow) continue;
+        const bool along_x = std::abs(m.a.y - m.b.y) < 1e-9;
+        if (along_x && std::min(m.a.x, m.b.x) < g.spawn_pos.x - 2.2 && std::max(m.a.x, m.b.x) > g.spawn_pos.x + 2.2 &&
+            std::abs(std::abs(m.a.y - g.spawn_pos.y) - 1.4) < 1e-9) {
+            ++rails;
+        }
+        if (!along_x && std::abs(m.a.x - m.b.x) < 1e-9 && m.a.x > g.spawn_pos.x + 2.2 && m.a.x < g.spawn_pos.x + 3.5 &&
+            std::min(m.a.y, m.b.y) <= g.spawn_pos.y - 1.4 && std::max(m.a.y, m.b.y) >= g.spawn_pos.y + 1.4) {
+            front = true;
+        }
+    }
+    CHECK(rails == 2);
+    CHECK(front);
+}
+
 TEST_CASE(collision, levels_cycle_and_build_their_own_layout) {
     CHECK(next_level(Level::TokyoB2) == Level::OpenDeck);
     CHECK(next_level(Level::OpenDeck) == Level::TokyoB2);
