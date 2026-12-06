@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <utility>
 #include <vector>
 
@@ -1056,6 +1057,93 @@ void add_rear_recess_tunnel(MeshBuilder& mb, const std::vector<std::pair<float, 
 }
 
 }  // namespace
+
+namespace {
+
+/// Eased stretch past one start point: u in [0, 1] across the blend, then constant scale k.
+float overhang_offset(float d, float k) {
+    if (d <= 0.0f) return d;
+    const float w = kOverhangBlend;
+    if (d >= w) return w * (1.0f + 0.5f * (k - 1.0f)) + (d - w) * k;
+    const float u = d / w;
+    return w * (u + (k - 1.0f) * (u * u * u - 0.5f * u * u * u * u));
+}
+
+float overhang_offset_slope(float d, float k) {
+    if (d <= 0.0f) return 1.0f;
+    if (d >= kOverhangBlend) return k;
+    const float u = d / kOverhangBlend;
+    return 1.0f + (k - 1.0f) * u * u * (3.0f - 2.0f * u);
+}
+
+float overhang_offset_inverse(float e, float k) {
+    if (e <= 0.0f) return e;
+    const float w = kOverhangBlend;
+    const float e_w = w * (1.0f + 0.5f * (k - 1.0f));
+    if (e >= e_w) return w + (e - e_w) / k;
+    float d = e;  // Newton on a monotone quartic; slope stays within [min(1,k), max(1,k)].
+    for (int i = 0; i < 8; ++i) d -= (overhang_offset(d, k) - e) / overhang_offset_slope(d, k);
+    return d;
+}
+
+/// Moves every vertex from the design grid to the FD3S overhangs. `x0` is the frame origin's
+/// car-local x (the pop-up hinge for pods), which must lie in the identity span.
+void apply_overhangs(std::vector<Vertex>& verts, float x0 = 0.0f) {
+    for (Vertex& v : verts) {
+        const float x = v.px + x0;
+        const float k = overhang_slope(x);
+        v.px = overhang_x(x) - x0;
+        if (k != 1.0f) {
+            // Normals transform by the inverse transpose of diag(k, 1, 1).
+            const V3 n = normalize(V3{v.nx / k, v.ny, v.nz});
+            v.nx = n.x;
+            v.ny = n.y;
+            v.nz = n.z;
+        }
+    }
+}
+
+}  // namespace
+
+float overhang_x(float x) {
+    if (x > kOverhangFrontStart)
+        return kOverhangFrontStart + overhang_offset(x - kOverhangFrontStart, kOverhangFrontScale);
+    if (x < -kOverhangRearStart)
+        return -kOverhangRearStart - overhang_offset(-kOverhangRearStart - x, kOverhangRearScale);
+    return x;
+}
+
+float overhang_slope(float x) {
+    if (x > kOverhangFrontStart)
+        return overhang_offset_slope(x - kOverhangFrontStart, kOverhangFrontScale);
+    if (x < -kOverhangRearStart)
+        return overhang_offset_slope(-kOverhangRearStart - x, kOverhangRearScale);
+    return 1.0f;
+}
+
+float overhang_design_x(float x) {
+    if (x > kOverhangFrontStart)
+        return kOverhangFrontStart +
+               overhang_offset_inverse(x - kOverhangFrontStart, kOverhangFrontScale);
+    if (x < -kOverhangRearStart)
+        return -kOverhangRearStart -
+               overhang_offset_inverse(-kOverhangRearStart - x, kOverhangRearScale);
+    return x;
+}
+
+std::string overhang_msl_constants() {
+    char buf[512];
+    std::snprintf(buf, sizeof buf,
+                  "constant float kOverhangFrontStart = %.9g;\n"
+                  "constant float kOverhangRearStart = %.9g;\n"
+                  "constant float kOverhangBlend = %.9g;\n"
+                  "constant float kOverhangFrontScale = %.9g;\n"
+                  "constant float kOverhangRearScale = %.9g;\n",
+                  static_cast<double>(kOverhangFrontStart), static_cast<double>(kOverhangRearStart),
+                  static_cast<double>(kOverhangBlend), static_cast<double>(kOverhangFrontScale),
+                  static_cast<double>(kOverhangRearScale));
+    return buf;
+}
 
 std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
     MeshBuilder mb;
@@ -2411,6 +2499,7 @@ std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
         }
     }
 
+    apply_overhangs(mb.verts);
     return mb.verts;
 }
 
@@ -2581,6 +2670,7 @@ std::vector<Vertex> build_car_glass(const drift::VehicleParams& /*p*/) {
             }
         }
     }
+    apply_overhangs(mb.verts);
     return mb.verts;
 }
 
@@ -2785,6 +2875,7 @@ std::vector<Vertex> build_headlight_pod(bool right_side) {
         mb.vertex(l_center, face_n, lens, mat::HeadLamp);
     }
 
+    apply_overhangs(mb.verts, kHeadlightHingeX);
     return mb.verts;
 }
 
@@ -3126,12 +3217,14 @@ std::vector<Vertex> build_brake_caliper(bool outer_positive_z, bool front) {
 std::vector<Vertex> build_shadow_quad(float hl, float hw) {
     MeshBuilder mb;
     const float y = 0.016f;
-    mb.vertex({-hl, y, -hw}, {0, 1, 0}, {-1, -1, 0}, mat::Shadow);
-    mb.vertex({-hl, y, hw}, {0, 1, 0}, {-1, 1, 0}, mat::Shadow);
-    mb.vertex({hl, y, hw}, {0, 1, 0}, {1, 1, 0}, mat::Shadow);
-    mb.vertex({-hl, y, -hw}, {0, 1, 0}, {-1, -1, 0}, mat::Shadow);
-    mb.vertex({hl, y, hw}, {0, 1, 0}, {1, 1, 0}, mat::Shadow);
-    mb.vertex({hl, y, -hw}, {0, 1, 0}, {1, -1, 0}, mat::Shadow);
+    // Centred on the body, which sits behind the CG (see kOverhangFront).
+    const float cx = 0.5f * (kOverhangFront - kOverhangRear);
+    mb.vertex({cx - hl, y, -hw}, {0, 1, 0}, {-1, -1, 0}, mat::Shadow);
+    mb.vertex({cx - hl, y, hw}, {0, 1, 0}, {-1, 1, 0}, mat::Shadow);
+    mb.vertex({cx + hl, y, hw}, {0, 1, 0}, {1, 1, 0}, mat::Shadow);
+    mb.vertex({cx - hl, y, -hw}, {0, 1, 0}, {-1, -1, 0}, mat::Shadow);
+    mb.vertex({cx + hl, y, hw}, {0, 1, 0}, {1, 1, 0}, mat::Shadow);
+    mb.vertex({cx + hl, y, -hw}, {0, 1, 0}, {1, -1, 0}, mat::Shadow);
     return mb.verts;
 }
 

@@ -1,6 +1,7 @@
 // meshgen.hpp — procedural geometry: FD3S RX-7 body and wheels, the garage, decals.
 #pragma once
 
+#include <string>
 #include <vector>
 
 #include "drift/garage.hpp"
@@ -53,6 +54,35 @@ inline constexpr float kHeadlightHingeX = 1.44f;
 inline constexpr float kHeadlightHingeY = 0.728f;
 inline constexpr float kHeadlightHingeZ = 0.535f;
 inline constexpr float kHeadlightOpenRad = 0.60f;
+
+/// FD3S overhangs: the body is designed on a symmetric +/-2.1425 m grid, then remapped
+/// lengthwise so it reaches 0.815 m ahead of the front axle and 1.045 m behind the rear axle
+/// (docs/rx7-fd3s-reference-images.md, Q5: a near-orthographic side photo scaled by the
+/// 2425 mm wheelbase, with three game models agreeing within 40 mm). Between the start points the map is the identity, so the
+/// wheel arches, doors and scoop keep their design positions; past them it eases over
+/// kOverhangBlend into a constant scale.
+inline constexpr float kDesignTip = 2.1425f;
+inline constexpr float kAxleX = 1.2125f;
+inline constexpr float kOverhangFront = 0.815f;
+inline constexpr float kOverhangRear = 1.045f;
+inline constexpr float kOverhangFrontStart = 1.68f;
+inline constexpr float kOverhangRearStart = 1.74f;  ///< magnitude; applies at x < -1.74
+inline constexpr float kOverhangBlend = 0.12f;
+inline constexpr float kOverhangFrontScale =
+    (kAxleX + kOverhangFront - kOverhangFrontStart - 0.5f * kOverhangBlend) /
+    (kDesignTip - kOverhangFrontStart - 0.5f * kOverhangBlend);
+inline constexpr float kOverhangRearScale =
+    (kAxleX + kOverhangRear - kOverhangRearStart - 0.5f * kOverhangBlend) /
+    (kDesignTip - kOverhangRearStart - 0.5f * kOverhangBlend);
+
+/// Design-grid x -> car-local x (see kOverhangFront).
+float overhang_x(float x_design);
+/// d(overhang_x)/dx at a design-grid x.
+float overhang_slope(float x_design);
+/// Car-local x -> design-grid x: the inverse of overhang_x.
+float overhang_design_x(float x_local);
+/// MSL declarations of the overhang constants, prepended to kShaderSource.
+std::string overhang_msl_constants();
 
 struct Color {
     float r, g, b;
