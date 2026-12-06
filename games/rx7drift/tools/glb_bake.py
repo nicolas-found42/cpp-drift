@@ -13,11 +13,14 @@ is meant to see is kept and the other dropped, since two surfaces in one plane f
 slivers are left out. Each surface is filed under one of the game's material ids (meshgen.hpp
 `namespace mat`) with a vertex colour chosen for what the game's shader expects: paint stays
 white so the factory paints tint it, glass carries the frit distance and the windshield and hatch
-flags in its colour, lamps keep their red, amber and clear roles. The interior slots are mirrored
-across the centre plane so a left-hand-drive donor becomes right-hand drive. The pop-up headlight
-pods are cut out of the headlight part into one hinge-local mesh (the game mirrors it for the
-other side), and the round tail lamps, headlamp lens and exhaust mouths are measured for the
-game. Standard library only; nothing else is written.
+flags in its colour, lamps keep their red, amber and clear roles, and paint, chrome and trim are
+darkened by how much of each face the outside sees from the sides, above and both ends (the
+game's tyres stand in as occluders), so ducts, wheel wells and panel returns read as sheltered.
+The interior slots are mirrored across the centre plane so a left-hand-drive donor becomes
+right-hand drive. The pop-up headlight pods are cut out of the headlight part into one
+hinge-local mesh (the game mirrors it for the other side), and the round tail lamps, headlamp
+lens and exhaust mouths are measured for the game. Standard library only; nothing else is
+written.
 """
 
 import argparse
@@ -252,7 +255,141 @@ def unstack(items):
     return dropped
 
 
-def bake(glb_path, wheelbase, mirror_interior=True):
+# Where the outside of a car is seen from: both sides, above, both ends ((projected axes), depth
+# axis, sign). Nothing is seen from below, so faces that only look at the road read as hidden.
+VIEWS = (((0, 1), 2, 1.0), ((0, 1), 2, -1.0), ((0, 2), 1, 1.0), ((2, 1), 0, 1.0), ((2, 1), 0, -1.0))
+# Surfaces shaded by how much of them the outside sees; lamps glow and glass is tinted instead,
+# and a plate stays white.
+EXPOSED = {"Paint", "Chrome", "Metal", "GlossTrim", "Trim"}
+SHELTER_DEPTH = 0.10  # a face this far behind the outer skin along a view is fully sheltered
+
+
+def tyre_occluders(wheelbase, track, radius, width_front, width_rear, sides=16):
+    """The game's wheels as closed 16-sided cylinders (triangles with outward normals), so
+    wheel wells read as sheltered."""
+    tris = []
+    for x, width in ((0.5 * wheelbase, width_front), (-0.5 * wheelbase, width_rear)):
+        for z in (0.5 * track, -0.5 * track):
+            ring = [(x + radius * math.cos(2.0 * math.pi * k / sides),
+                     radius + radius * math.sin(2.0 * math.pi * k / sides)) for k in range(sides)]
+            for k in range(sides):
+                (ax, ay), (bx, by) = ring[k], ring[(k + 1) % sides]
+                mx, my = 0.5 * (ax + bx) - x, 0.5 * (ay + by) - radius  # tread normal (outward)
+                length = math.hypot(mx, my)
+                tread = (mx / length, my / length, 0.0)
+                a0, a1 = (ax, ay, z - 0.5 * width), (ax, ay, z + 0.5 * width)
+                b0, b1 = (bx, by, z - 0.5 * width), (bx, by, z + 0.5 * width)
+                tris.extend((((a0, b0, b1), tread), ((a0, b1, a1), tread),
+                             (((x, radius, z - 0.5 * width), b0, a0), (0.0, 0.0, -1.0)),
+                             (((x, radius, z + 0.5 * width), a1, b1), (0.0, 0.0, 1.0))))
+    return tris
+
+
+def exposure(tris, normals, res=0.006):
+    """Share of each triangle's projected area that is the nearest surface seen from the views it
+    faces: 1 for a bonnet or a door, 0 for the inside of a duct. A face that points at no view
+    (it only looks at the road) is 0."""
+    footprint = [0] * len(tris)
+    visible = [0.0] * len(tris)
+    for (pa, pb), axis, sign in VIEWS:
+        facing = [i for i, n in enumerate(normals) if n[axis] * sign > 0.05]
+        uv = [(v[pa], v[pb]) for i in facing for v in tris[i]]
+        u0, v0 = min(u for u, _ in uv), min(v for _, v in uv)
+        w = int((max(u for u, _ in uv) - u0) / res) + 1
+        h = int((max(v for _, v in uv) - v0) / res) + 1
+        depth = [-1e30] * (w * h)
+        index = [-1] * (w * h)
+        for ti in facing:
+            a, b, c = tris[ti]
+            ua, va, ub, vb, uc, vc = a[pa], a[pb], b[pa], b[pb], c[pa], c[pb]
+            area = (ub - ua) * (vc - va) - (uc - ua) * (vb - va)
+            if abs(area) < 1e-14:
+                continue
+            inv = 1.0 / area
+            da, db, dc = a[axis] * sign, b[axis] * sign, c[axis] * sign
+            i0, i1 = max(0, int((min(ua, ub, uc) - u0) / res)), min(w - 1, int((max(ua, ub, uc) - u0) / res))
+            j0, j1 = max(0, int((min(va, vb, vc) - v0) / res)), min(h - 1, int((max(va, vb, vc) - v0) / res))
+            for i in range(i0, i1 + 1):
+                u = u0 + (i + 0.5) * res
+                for j in range(j0, j1 + 1):
+                    v = v0 + (j + 0.5) * res
+                    l0 = ((uc - ub) * (v - vb) - (vc - vb) * (u - ub)) * inv
+                    l1 = ((ua - uc) * (v - vc) - (va - vc) * (u - uc)) * inv
+                    l2 = ((ub - ua) * (v - va) - (vb - va) * (u - ua)) * inv
+                    if l0 >= 0 and l1 >= 0 and l2 >= 0:
+                        k = j * w + i
+                        d = l0 * da + l1 * db + l2 * dc
+                        if d > depth[k]:
+                            depth[k] = d
+                            index[k] = ti
+        for ti in facing:
+            a, b, c = tris[ti]
+            ua, va, ub, vb, uc, vc = a[pa], a[pb], b[pa], b[pb], c[pa], c[pb]
+            area = (ub - ua) * (vc - va) - (uc - ua) * (vb - va)
+            if abs(area) < 1e-14:
+                continue
+            inv = 1.0 / area
+            i0, i1 = max(0, int((min(ua, ub, uc) - u0) / res)), min(w - 1, int((max(ua, ub, uc) - u0) / res))
+            j0, j1 = max(0, int((min(va, vb, vc) - v0) / res)), min(h - 1, int((max(va, vb, vc) - v0) / res))
+            for i in range(i0, i1 + 1):
+                u = u0 + (i + 0.5) * res
+                for j in range(j0, j1 + 1):
+                    v = v0 + (j + 0.5) * res
+                    l0 = ((uc - ub) * (v - vb) - (vc - vb) * (u - ub)) * inv
+                    l1 = ((ua - uc) * (v - vc) - (va - vc) * (u - uc)) * inv
+                    l2 = ((ub - ua) * (v - va) - (vb - va) * (u - ua)) * inv
+                    if l0 >= 0 and l1 >= 0 and l2 >= 0:
+                        footprint[ti] += 1
+                        if index[j * w + i] == ti:
+                            visible[ti] += 1.0
+                        else:  # lit by how close to the outer surface it sits along this view
+                            behind = depth[j * w + i] - sign * (l0 * a[axis] + l1 * b[axis] + l2 * c[axis])
+                            visible[ti] += max(0.0, 1.0 - behind / SHELTER_DEPTH)
+    return [min(1.0, v / a) if a else 0.0 for a, v in zip(footprint, visible)]
+
+
+def shade_exposure(items, occluders):
+    """Per-corner colour multipliers (0.25..1) for the exposed surfaces among `items`, each
+    corner's share averaged over the triangles around it so a panel shades smoothly."""
+    kept = [it for it in items if not it["drop"] and it["name"] in EXPOSED and it["shader"] != "LicensePlate"
+            and not it["slot"].lower().startswith(INTERIOR_SLOTS)]
+
+    def key(p, n):
+        return (round(p[0], 4), round(p[1], 4), round(p[2], 4), round(n[0], 2), round(n[1], 2),
+                round(n[2], 2))
+
+    def mean_normal(normals):
+        n = tuple(sum(v[k] for v in normals) for k in range(3))
+        length = math.sqrt(sum(c * c for c in n)) or 1.0
+        return tuple(c / length for c in n)
+
+    tris = [it["corners"] for it in kept] + [t for t, _ in occluders]
+    normals = [mean_normal(it["normals"]) for it in kept] + [n for _, n in occluders]
+    around = defaultdict(lambda: [0.0, 0])
+    for it, share in zip(kept, exposure(tris, normals)):
+        it["share"] = share
+        for p, n in zip(it["corners"], it["normals"]):
+            acc = around[key(p, n)]
+            acc[0] += share
+            acc[1] += 1
+    for it in kept:
+        it["shade"] = []
+        for p, n in zip(it["corners"], it["normals"]):
+            total, count = around[key(p, n)]
+            lit = min(1.0, max(0.0, (total / count - 0.05) / 0.60))
+            it["shade"].append(0.25 + 0.75 * lit)
+    return [it["share"] for it in kept]
+
+
+def colours_of(it, colour):
+    """`colour` per corner, darkened where the outside sees little of the surface."""
+    if "shade" not in it:
+        return [colour] * 3
+    return [tuple(int(round(c * s)) for c in colour) for s in it["shade"]]
+
+
+def bake(glb_path, wheelbase, mirror_interior=True, track=1.46, tyre_radius=0.32,
+         tyre_width_front=0.235, tyre_width_rear=0.255):
     model = g.Model(glb_path)
     if not model.wheelbase:
         raise SystemExit("no wheels found in %s" % glb_path)
@@ -310,10 +447,11 @@ def bake(glb_path, wheelbase, mirror_interior=True):
                           (all(i in chmsl_verts for i in idx) if prim.shader == "CarLight"
                            else all(pts[i][1] > 0.805 for i in idx))})
     dropped = unstack(items)
+    shares = shade_exposure(items, tyre_occluders(wheelbase, track, tyre_radius, tyre_width_front,
+                                                 tyre_width_rear))
 
     body, glass, pod = Mesh(), Mesh(), Mesh()
     pod_tris = []        # kept pod triangles in car space
-    pod_paint = []
     stats = Counter()
     for it in items:
         if it["drop"]:
@@ -332,9 +470,16 @@ def bake(glb_path, wheelbase, mirror_interior=True):
             body.flat([mm(p) for p in corners], normals, WHITE, MAT["Chmsl"])  # the high strip
             name = "Chmsl"
         else:
-            body.flat([mm(p) for p in corners], normals, it["colour"], MAT[name])
+            body.add([mm(p) for p in corners], normals, colours_of(it, it["colour"]), MAT[name])
         stats[name] += 1
     stats["collapsed"] = body.collapsed + glass.collapsed + pod.collapsed
+    stats["sheltered"] = sum(1 for s in shares if s < 0.3)
+    by_name = defaultdict(list)
+    for it in items:
+        if "share" in it:
+            by_name[it["slot"].lower() + " " + it["name"]].append(it["share"])
+    exposure_by_name = {name: (sum(v) / len(v), sum(1 for s in v if s < 0.3), len(v))
+                        for name, v in by_name.items()}
     hinge = None
     lens = (0.0, 0.0, 0.0, 0.0)
     if pod_tris:
@@ -349,11 +494,11 @@ def bake(glb_path, wheelbase, mirror_interior=True):
             lens = (0.5 * (min(ly) + max(ly)), 0.5 * (min(lz) + max(lz)),
                     0.5 * (max(ly) - min(ly)), 0.5 * (max(lz) - min(lz)))
         for it in pod_tris:
-            pod.flat([mm((p[0] - hx, p[1] - hy, p[2] - hinge[2])) for p in it["corners"]],
-                     it["normals"], it["colour"], MAT[it["name"]])
+            pod.add([mm((p[0] - hx, p[1] - hy, p[2] - hinge[2])) for p in it["corners"]],
+                    it["normals"], colours_of(it, it["colour"]), MAT[it["name"]])
         stats["pod"] = len(pod_tris)
     tips = exhaust_tips(exhaust, model.to_car) if exhaust else []
-    return model, body, glass, pod, hinge, tail_lamps, stats, lens, tips, dropped
+    return model, body, glass, pod, hinge, tail_lamps, stats, lens, tips, dropped, exposure_by_name
 
 
 def fmt_normal(v):
@@ -430,11 +575,16 @@ def main(argv=None):
     ap.add_argument("glb")
     ap.add_argument("out")
     ap.add_argument("--wheelbase", type=float, default=2.425, help="physics wheelbase in metres")
+    ap.add_argument("--track", type=float, default=1.46, help="physics track in metres")
+    ap.add_argument("--tyre-radius", type=float, default=0.32, help="game wheel radius in metres")
+    ap.add_argument("--tyre-width-front", type=float, default=0.235)
+    ap.add_argument("--tyre-width-rear", type=float, default=0.255)
     opts = ap.parse_args(argv)
     with open(opts.glb, "rb") as f:
         sha = hashlib.sha256(f.read()).hexdigest()[:16]
-    model, body, glass, pod, hinge, tail_lamps, stats, lens, tips, dropped = bake(
-        opts.glb, opts.wheelbase)
+    model, body, glass, pod, hinge, tail_lamps, stats, lens, tips, dropped, by_name = bake(
+        opts.glb, opts.wheelbase, track=opts.track, tyre_radius=opts.tyre_radius,
+        tyre_width_front=opts.tyre_width_front, tyre_width_rear=opts.tyre_width_rear)
     if hinge is None:
         raise SystemExit("no pop-up pod found in %s" % opts.glb)
     write_header(opts.out, model, body, glass, pod, hinge, tail_lamps, lens, tips, opts.wheelbase, sha)
@@ -445,6 +595,8 @@ def main(argv=None):
         hinge[0], hinge[1], hinge[2], ["%.3f" % v for v in lens],
         ["(y %.3f, |z| %.3f, r %.3f)" % l for l in tail_lamps], ["(%.3f, %.3f, %.3f)" % t for t in tips]))
     print("triangles by surface: " + ", ".join("%s %d" % kv for kv in sorted(stats.items())))
+    print("seen from outside (mean share, triangles under 0.3, triangles): " + "; ".join(
+        "%s %.2f/%d/%d" % (name, *v) for name, v in sorted(by_name.items())))
     print("unstacked (dropped under): " + "; ".join(
         "%s/%s under %s/%s %d" % (k[0], k[1], k[2], k[3], n) for k, n in dropped.most_common()))
     print("wrote %s (%d bytes)" % (opts.out, os.path.getsize(opts.out)))
