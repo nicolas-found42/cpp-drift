@@ -1461,16 +1461,18 @@ std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
         const Color dial_cream{0.82f, 0.80f, 0.74f};
 
         // Wrap-around driver-angled FD3S "fighter-jet" curved dashboard + passenger upper cowl.
-        mb.box({0.25f, 0.72f, 0.0f}, {0.22f, 0.11f, 0.62f}, dash_blk, mat::Trim);
+        // Kept inside the greenhouse, which narrows towards the windshield base, and clear of the
+        // side glass; any wider and the dash reads as a black shelf outboard of the A-pillars.
+        mb.box({0.215f, 0.72f, 0.0f}, {0.185f, 0.11f, 0.50f}, dash_blk, mat::Trim);
         // Sculpted curved upper dash pad sloping smoothly under the windshield cowl.
         for (int k = 0; k < 12; ++k) {
-            const float z0 = mixf(-0.62f, 0.62f, static_cast<float>(k) / 12.0f);
-            const float z1 = mixf(-0.62f, 0.62f, static_cast<float>(k + 1) / 12.0f);
-            const float bow0 = 0.035f * (1.0f - (z0 / 0.62f) * (z0 / 0.62f));
-            const float bow1 = 0.035f * (1.0f - (z1 / 0.62f) * (z1 / 0.62f));
-            mb.quad({0.46f + bow0, 0.815f, z0}, {0.46f + bow1, 0.815f, z1},
-                    {0.15f + bow1 * 0.5f, 0.828f, z1}, {0.15f + bow0 * 0.5f, 0.828f, z0}, dash_blk,
-                    mat::Trim);
+            const float u0 = mixf(-1.0f, 1.0f, static_cast<float>(k) / 12.0f);
+            const float u1 = mixf(-1.0f, 1.0f, static_cast<float>(k + 1) / 12.0f);
+            const float bow0 = 0.035f * (1.0f - u0 * u0);
+            const float bow1 = 0.035f * (1.0f - u1 * u1);
+            mb.quad({0.46f + bow0, 0.815f, u0 * 0.44f}, {0.46f + bow1, 0.815f, u1 * 0.44f},
+                    {0.15f + bow1 * 0.5f, 0.828f, u1 * 0.54f},
+                    {0.15f + bow0 * 0.5f, 0.828f, u0 * 0.54f}, dash_blk, mat::Trim);
         }
         // Domed RHD (+Z) 5-gauge instrument binnacle hood + Spirit R white/cream dials w/ chrome rings!
         add_ellipsoid(mb, {0.22f, 0.845f, 0.335f}, {0.14f, 0.068f, 0.195f}, 8, 14, dash_blk,
