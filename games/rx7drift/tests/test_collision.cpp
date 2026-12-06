@@ -327,3 +327,94 @@ TEST_CASE(collision, pillar_clearance_is_the_gap_to_the_nearest_pillar_face) {
     barrier_only.obstacles.push_back({OBB{{0.0, 0.0}, {1.0, 0.3}, 0.0}, ObstacleKind::Barrier});
     CHECK(std::isinf(pillar_clearance(barrier_only, car_at({-kP.half_length - 1.2, 0.0}, 0.0))));
 }
+
+TEST_CASE(collision, the_roof_deck_layout_is_consistent) {
+    const Garage g = make_open_deck();
+    CHECK(g.level == Level::OpenDeck);
+    CHECK(g.open_air);
+    CHECK(!g.surface_variation);
+    CHECK(g.walls.size() == 4);
+    CHECK(g.light_height > make_tokyo_garage().ceiling_height);  // above where the slab would be
+    CHECK(g.ceiling_height > g.light_height);
+    CHECK(is_clear(g, car_at(g.spawn_pos, g.spawn_yaw)));
+    int pillars = 0;
+    int barriers = 0;
+    for (const Obstacle& o : g.obstacles) {
+        for (const Vec2& p : o.box.corners()) {
+            CHECK(p.x > g.min_x && p.x < g.max_x && p.y > g.min_y && p.y < g.max_y);
+        }
+        CHECK(!is_clear(g, car_at(o.box.center, 0.7)));
+        (o.kind == ObstacleKind::Pillar ? pillars : barriers) += 1;
+    }
+    CHECK(pillars == 19);
+    CHECK(barriers == 2);
+    // Every lamp head stands on a lamp post, and every post carries one.
+    CHECK(g.lights.size() == static_cast<std::size_t>(pillars));
+    for (const Vec2& l : g.lights) {
+        bool on_post = false;
+        for (const Obstacle& o : g.obstacles) {
+            on_post = on_post || (o.kind == ObstacleKind::Pillar && length(o.box.center - l) < 1e-9);
+        }
+        CHECK_MSG(on_post, "a lamp head floats free of any post");
+    }
+    // The paint stays on the deck, and the drift ring circles the mast without touching it.
+    for (const Marking& m : g.markings) {
+        for (const Vec2& p : {m.a, m.b}) {
+            CHECK(p.x > g.min_x && p.x < g.max_x && p.y > g.min_y && p.y < g.max_y);
+        }
+    }
+    // A car can lap the mast on the ring: clear all the way round, and close to a post.
+    for (int i = 0; i < 64; ++i) {
+        const double a = 2.0 * kPi * static_cast<double>(i) / 64.0;
+        const OBB box = car_at({8.0 * std::cos(a), 8.0 * std::sin(a)}, a + kPi / 2.0);
+        CHECK_MSG(is_clear(g, box), "the drift ring runs into something");
+        CHECK(pillar_clearance(g, box) < 8.0);
+    }
+}
+
+TEST_CASE(collision, levels_cycle_and_build_their_own_layout) {
+    CHECK(next_level(Level::TokyoB2) == Level::OpenDeck);
+    CHECK(next_level(Level::OpenDeck) == Level::TokyoB2);
+    CHECK(next_level(Level::Count) == Level::TokyoB2);
+    CHECK(make_garage(Level::TokyoB2).level == Level::TokyoB2);
+    CHECK(!make_garage(Level::TokyoB2).open_air);
+    CHECK(make_garage(Level::OpenDeck).level == Level::OpenDeck);
+    CHECK(make_garage(Level::Count).level == Level::TokyoB2);  // out of range falls back
+    CHECK(std::string(level_name(Level::TokyoB2)) != std::string(level_name(Level::OpenDeck)));
+    // Building a level is deterministic: the same call gives the same world.
+    const Garage a = make_open_deck();
+    const Garage b = make_open_deck();
+    REQUIRE(a.obstacles.size() == b.obstacles.size());
+    for (std::size_t i = 0; i < a.obstacles.size(); ++i) {
+        CHECK(a.obstacles[i].box.center.x == b.obstacles[i].box.center.x);
+        CHECK(a.obstacles[i].box.center.y == b.obstacles[i].box.center.y);
+    }
+    // Defaults describe the covered B2 floor, so a hand-built test garage keeps its old lighting.
+    const Garage plain{};
+    CHECK(!plain.open_air);
+    CHECK(plain.light_height == 2.70);
+    CHECK(plain.light_power == 1.0);
+}
+
+TEST_CASE(collision, random_driving_on_the_roof_deck_never_escapes) {
+    Simulation s(VehicleParams{}, make_open_deck());
+    scen::Lcg rng{};
+    ControlInput in{};
+    int impacts = 0;
+    for (int i = 0; i < static_cast<int>(90.0 * Simulation::kHz); ++i) {
+        if (i % 60 == 0) {
+            in.throttle = rng.next01() < 0.75 ? 1.0 : 0.0;
+            in.brake = rng.next01() < 0.1 ? 1.0 : 0.0;
+            in.steer = std::round((rng.next01() - 0.5) * 2.0);
+            in.handbrake = rng.next01() < 0.08 ? 1.0 : 0.0;
+        }
+        s.step(in);
+        const CarState& c = s.state();
+        REQUIRE(is_finite(c.pos));
+        CHECK(max_penetration(s.garage(), s.car_box(c)) < 1e-6);
+        CHECK(c.pos.x > s.garage().min_x && c.pos.x < s.garage().max_x);
+        CHECK(c.pos.y > s.garage().min_y && c.pos.y < s.garage().max_y);
+        if (s.last_impact_impulse() > 0.0) ++impacts;
+    }
+    CHECK(impacts > 0);
+}

@@ -1,6 +1,7 @@
 #include "drift/garage.hpp"
 
 #include <array>
+#include <cmath>
 #include <limits>
 
 namespace drift {
@@ -85,6 +86,104 @@ Garage make_tokyo_garage() {
     g.spawn_yaw = 0.0;
     g.surface_variation = true;
     return g;
+}
+
+Garage make_open_deck() {
+    Garage g{};
+    g.level = Level::OpenDeck;
+    g.open_air = true;
+    g.ceiling_height = 12.0;  // nothing overhead: only caps how high tyre smoke climbs
+    g.light_height = 6.2;
+    g.light_power = 3.6;
+    g.walls = {
+        Wall{{1.0, 0.0}, g.min_x},    // west parapet:  x >= min_x
+        Wall{{-1.0, 0.0}, -g.max_x},  // east parapet:  x <= max_x
+        Wall{{0.0, 1.0}, g.min_y},    // south parapet: y >= min_y
+        Wall{{0.0, -1.0}, -g.max_y},  // north parapet: y <= max_y
+    };
+
+    // Two raised median islands on the centre line make a figure-of-eight round the middle.
+    const Vec2 island_half{7.6, 0.9};
+    for (const double x : {-18.0, 18.0}) {
+        g.obstacles.push_back({OBB{{x, 0.0}, island_half, 0.0}, ObstacleKind::Barrier});
+    }
+    // Lamp posts count as pillars, so clipping one mid-slide earns the pillar bonus: a row along
+    // each parapet, one off each island nose and the tall mast in the drift ring.
+    const Vec2 post_half{0.2, 0.2};
+    for (int i = 0; i < 7; ++i) {
+        const double x = -36.0 + 12.0 * static_cast<double>(i);
+        for (const double y : {-23.0, 23.0}) {
+            g.obstacles.push_back({OBB{{x, y}, post_half, 0.0}, ObstacleKind::Pillar});
+            g.lights.push_back({x, y});
+        }
+    }
+    for (const double x : {-26.6, -9.4, 9.4, 26.6}) {
+        g.obstacles.push_back({OBB{{x, 0.0}, post_half, 0.0}, ObstacleKind::Pillar});
+        g.lights.push_back({x, 0.0});
+    }
+    g.obstacles.push_back({OBB{{0.0, 0.0}, {0.3, 0.3}, 0.0}, ObstacleKind::Pillar});
+    g.lights.push_back({0.0, 0.0});
+
+    // ---- deck paint ------------------------------------------------------------------------
+    auto line = [&g](Vec2 a, Vec2 b, PaintColor c, double w = 0.12) {
+        g.markings.push_back({a, b, w, c, false});
+    };
+    // The drift ring round the mast: red and white kerb segments, 8 m radius.
+    constexpr int kRingSegments = 48;
+    constexpr double kRingRadius = 8.0;
+    for (int i = 0; i < kRingSegments; ++i) {
+        const double a0 = 2.0 * kPi * static_cast<double>(i) / kRingSegments;
+        const double a1 = 2.0 * kPi * static_cast<double>(i + 1) / kRingSegments;
+        line({kRingRadius * std::cos(a0), kRingRadius * std::sin(a0)},
+             {kRingRadius * std::cos(a1), kRingRadius * std::sin(a1)},
+             i % 2 == 0 ? PaintColor::Red : PaintColor::White, 0.35);
+    }
+    // Course edge 2 m inside the lamp rows, so the posts stand in the run-off.
+    line({-38.0, -21.0}, {38.0, -21.0}, PaintColor::White, 0.15);
+    line({-38.0, 21.0}, {38.0, 21.0}, PaintColor::White, 0.15);
+    line({-38.0, -21.0}, {-38.0, 21.0}, PaintColor::White, 0.15);
+    line({38.0, -21.0}, {38.0, 21.0}, PaintColor::White, 0.15);
+    // Yellow keep-off hatching at both noses of each island.
+    for (const double cx : {-18.0, 18.0}) {
+        for (const double side : {-1.0, 1.0}) {
+            const double nose = cx + side * 7.6;
+            for (int k = 0; k < 3; ++k) {
+                const double x = nose + side * (0.6 + 0.6 * static_cast<double>(k));
+                line({x, -0.9}, {x + side * 0.5, 0.9}, PaintColor::Yellow, 0.18);
+            }
+        }
+    }
+    // Counter-clockwise flow arrows, as downstairs.
+    for (const double x : {-20.0, 0.0, 20.0}) {
+        g.markings.push_back({{x - 1.5, -15.0}, {x + 1.5, -15.0}, 0.9, PaintColor::White, true});
+        g.markings.push_back({{x + 1.5, 15.0}, {x - 1.5, 15.0}, 0.9, PaintColor::White, true});
+    }
+    g.markings.push_back({{35.0, -6.0}, {35.0, 6.0}, 0.9, PaintColor::White, true});
+    g.markings.push_back({{-35.0, 6.0}, {-35.0, -6.0}, 0.9, PaintColor::White, true});
+    // The start box the car spawns in.
+    line({-36.0, -20.5}, {-30.0, -20.5}, PaintColor::Red, 0.2);
+    line({-36.0, -17.5}, {-30.0, -17.5}, PaintColor::Red, 0.2);
+    line({-36.0, -20.5}, {-36.0, -17.5}, PaintColor::Red, 0.2);
+    line({-30.0, -20.5}, {-30.0, -17.5}, PaintColor::Red, 0.2);
+
+    g.spawn_pos = {-33.0, -19.0};
+    g.spawn_yaw = 0.0;
+    g.surface_variation = false;  // dry, broom-finished deck: one grip everywhere
+    return g;
+}
+
+Garage make_garage(Level level) {
+    return level == Level::OpenDeck ? make_open_deck() : make_tokyo_garage();
+}
+
+Level next_level(Level level) noexcept {
+    const auto n = static_cast<std::uint8_t>(Level::Count);
+    const auto i = static_cast<std::uint8_t>(level);
+    return static_cast<Level>(i + 1u < n ? i + 1u : 0u);
+}
+
+const char* level_name(Level level) noexcept {
+    return level == Level::OpenDeck ? "ROOF DECK" : "B2 GARAGE";
 }
 
 namespace {

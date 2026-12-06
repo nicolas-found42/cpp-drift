@@ -1,5 +1,6 @@
-// drift/garage.hpp — the B2 level of a Tokyo parking garage: collision world + layout data
-// shared by physics and the renderer (pillars, barriers, walls, paint, ceiling lights).
+// drift/garage.hpp — the levels of a Tokyo parking garage (the covered B2 floor and the open roof
+// deck): collision world + layout data shared by physics and the renderer (pillars, barriers,
+// walls, paint, lights).
 #pragma once
 
 #include <cstdint>
@@ -26,7 +27,15 @@ struct Obstacle {
     ObstacleKind kind{ObstacleKind::Pillar};
 };
 
+/// The playable levels, in the order the level key cycles through them.
+enum class Level : std::uint8_t { TokyoB2, OpenDeck, Count };
+
 struct Garage {
+    Level level{Level::TokyoB2};
+    /// No ceiling slab: the renderer draws night sky and skyline above low parapets instead.
+    bool open_air{false};
+    double light_height{2.70};  ///< m, centre of the light fixtures above the floor
+    double light_power{1.0};    ///< multiplier on the B2 tube intensity (higher fixtures need more)
     double min_x{-42.0};
     double max_x{42.0};
     double min_y{-26.0};
@@ -35,7 +44,7 @@ struct Garage {
     std::vector<Obstacle> obstacles;
     std::vector<Wall> walls;
     std::vector<Marking> markings;
-    std::vector<Vec2> lights;  ///< ceiling fixture positions (x, y on plan)
+    std::vector<Vec2> lights;  ///< light fixture positions (x, y on plan)
     Vec2 spawn_pos{};
     double spawn_yaw{0.0};
     bool surface_variation{false};  ///< enable B2F epoxy stall & damp sheen grip map
@@ -43,6 +52,19 @@ struct Garage {
 
 /// Deterministic, procedurally laid-out garage.
 Garage make_tokyo_garage();
+
+/// The open roof deck: the same footprint under the night sky, ringed by a low parapet, with two
+/// median islands, lamp posts to clip and a painted drift ring around the centre mast.
+Garage make_open_deck();
+
+/// The layout for a level (TokyoB2 for anything out of range).
+Garage make_garage(Level level);
+
+/// The level after `level`, wrapping round.
+Level next_level(Level level) noexcept;
+
+/// Short display name for the HUD ("B2 GARAGE", "ROOF DECK").
+const char* level_name(Level level) noexcept;
 
 /// Deterministic floor grip multiplier at world plan coordinates (1.0 on uniform test pads;
 /// slightly lower in smooth painted parking bays and damp epoxy sheen patches in Tokyo B2F).
