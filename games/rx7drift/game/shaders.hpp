@@ -551,7 +551,10 @@ fragment float4 scene_fs(VOut in [[stage_in]],
             env_scale = 1.50;
         }
     } else if (m == 24) {  // faceted deep amber turn-signal multi-reflector (Series 8 combo / Kouki)
-        const float facet = 0.5 + 0.5 * sin(in.local_pos.y * 440.0) * cos(in.local_pos.z * 440.0);
+        // The facet grid fades to its mean once a pixel covers much of a cell, as the tail lamps' does.
+        const float fp_f = max(length(fwidth(in.local_pos.yz * 440.0)), 1e-3);
+        const float facet = mix(0.5, 0.5 + 0.5 * sin(in.local_pos.y * 440.0) * cos(in.local_pos.z * 440.0),
+                                1.0 - smoothstep(0.25, 0.85, fp_f));
         const float hl = fu.head_pos.w;
         base = mix(float3(0.76, 0.24, 0.006), float3(1.0, 0.46, 0.016), 0.32 + 0.58 * facet);
         metallic = 0.56;
