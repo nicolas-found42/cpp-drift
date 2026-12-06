@@ -64,6 +64,7 @@ public:
     const Garage& garage() const noexcept { return garage_; }
     const VehicleParams& params() const noexcept { return params_; }
     void set_diff(const DiffParams& diff) noexcept { params_.diff = diff; }
+    void set_stability_assist(double amount) noexcept { params_.stability_assist = amount; }
     void set_engine_map(EngineMap map) noexcept {
         params_.engine.map = map;
         params_.engine.curve_nm = engine_map_curve(map);

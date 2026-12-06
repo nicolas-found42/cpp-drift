@@ -87,6 +87,7 @@ struct VehicleParams {
     double caster_trail{0.032};       ///< m, FD3S +6 deg 40 min mechanical caster trail (net of offset)
     double high_speed_steer_scale{0.55}; ///< lock fraction available at 35+ m/s (keyboard aid)
     double countersteer_assist{0.48}; ///< 0..1 SAT/caster-weighted self-alignment toward travel direction
+    double stability_assist{0.0};     ///< 0..1 opt-in arcade anti-spin: resists slip past 35 deg, caps yaw rate
     double brake_front_nm{2600.0};    ///< per wheel (67.5% front brake proportioning)
     double brake_rear_nm{1250.0};     ///< per wheel (32.5% rear brake proportioning)
     double handbrake_nm{3200.0};      ///< total, rear axle

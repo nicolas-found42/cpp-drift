@@ -591,3 +591,56 @@ TEST_CASE(drift, lsd_variants_reverse_boost_valley_and_nan_surface_resilience) {
     CHECK(is_finite(st.pos) && is_finite(st.vel) && std::isfinite(st.sat_nm) &&
           std::isfinite(st.boost) && length(st.vel) > 5.0);
 }
+
+TEST_CASE(drift, stability_assist_catches_a_spin_and_caps_yaw_rate) {
+    auto worst_slip = [](double assist, double& peak_rate) {
+        VehicleParams p{};
+        p.stability_assist = assist;
+        Simulation s = scen::establish_drift(3.0, p);
+        double worst = 0.0;
+        peak_rate = 0.0;
+        for (int i = 0; i < static_cast<int>(1.5 * Simulation::kHz); ++i) {
+            s.step({.throttle = 1.0, .steer = 1.0});
+            worst = std::max(worst, std::abs(deg(body_slip_angle(s.state()))));
+            peak_rate = std::max(peak_rate, std::abs(s.state().yaw_rate));
+        }
+        return worst;
+    };
+    double rate_off = 0.0;
+    double rate_on = 0.0;
+    const double off = worst_slip(0.0, rate_off);
+    const double on = worst_slip(1.0, rate_on);
+    CHECK_MSG(off > 90.0, "assist off spins: worst %.1f deg", off);
+    CHECK_MSG(on < 90.0, "assist on holds: worst %.1f deg", on);
+    CHECK_MSG(rate_on <= 2.6 + 1e-9, "assisted yaw rate %.2f rad/s", rate_on);
+}
+
+TEST_CASE(drift, stability_assist_still_lets_the_car_drift) {
+    VehicleParams p{};
+    p.stability_assist = 1.0;
+    Simulation s = scen::establish_drift(4.0, p);
+    double held = 0.0;
+    for (int i = 0; i < 2 * static_cast<int>(Simulation::kHz); ++i) {
+        s.step(scen::drift_driver(s.state()));
+        if (std::abs(deg(body_slip_angle(s.state()))) > 18.0) held += Simulation::kDt;
+    }
+    CHECK_MSG(held > 1.5, "assisted car held > 18 deg for %.2f of 2 s", held);
+    CHECK(s.score().drifting);
+}
+
+TEST_CASE(drift, a_non_finite_or_out_of_range_assist_is_ignored_or_clamped) {
+    auto run = [](double assist) {
+        VehicleParams p{};
+        p.stability_assist = assist;
+        Simulation s = scen::establish_drift(1.0, p);
+        scen::run(s, {.throttle = 1.0, .steer = 1.0}, 1.0);
+        return s;
+    };
+    CHECK(run(std::numeric_limits<double>::quiet_NaN()) == run(0.0));
+    CHECK(run(-3.0) == run(0.0));
+    CHECK(run(7.0) == run(1.0));
+    // The runtime toggle reaches the vehicle.
+    Simulation s = scen::establish_drift(1.0);
+    s.set_stability_assist(1.0);
+    CHECK(s.params().stability_assist == 1.0);
+}

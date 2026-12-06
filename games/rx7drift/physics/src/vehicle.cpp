@@ -695,9 +695,24 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
     const Vec2 accel = force_world / p.mass;
     const Vec2 accel_body = rotate(accel, -s.yaw);
 
+    // Opt-in arcade stability assist: a restoring torque once body slip passes 0.62 rad and yaw
+    // damping that grows with slip, sized for this yaw inertia; the yaw-rate cap follows below.
+    const double assist = std::isfinite(p.stability_assist) ? std::clamp(p.stability_assist, 0.0, 1.0) : 0.0;
+    if (assist > 0.0 && speed > 2.0) {
+        const double inertia_scale = p.yaw_inertia / 1520.0;
+        const double excess = std::max(0.0, std::abs(beta) - 0.62);
+        yaw_moment += assist * inertia_scale *
+                      (std::copysign(excess * 10500.0, beta) -
+                       480.0 * s.yaw_rate * (1.0 + 0.85 * std::abs(beta)));
+    }
+
     // ---------------------------------------------------------------- integrate (semi-implicit)
     s.vel += accel * dt;
     s.yaw_rate += yaw_moment / p.yaw_inertia * dt;
+    if (assist > 0.0) {
+        const double cap = 2.6 + (1.0 - assist) * 12.0;
+        s.yaw_rate = std::clamp(s.yaw_rate, -cap, cap);
+    }
     s.pos += s.vel * dt;
     s.yaw = wrap_angle(s.yaw + s.yaw_rate * dt);
 

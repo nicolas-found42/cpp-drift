@@ -48,8 +48,8 @@ inline ControlInput drift_driver(const CarState& c, double target_beta_deg = -30
 }
 
 /// Power-over initiation then `hold_seconds` of drift_driver. Returns a sim mid-drift.
-inline Simulation establish_drift(double hold_seconds = 5.0) {
-    Simulation s(VehicleParams{}, skidpad());
+inline Simulation establish_drift(double hold_seconds = 5.0, const VehicleParams& params = {}) {
+    Simulation s(params, skidpad());
     cruise_to(s, 12.0);
     // Initiation: full lock + full throttle until the tail steps out.
     for (int i = 0; i < 3 * static_cast<int>(Simulation::kHz); ++i) {
