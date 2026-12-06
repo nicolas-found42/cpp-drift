@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <utility>
 #include <vector>
 
 #include "font5x7.hpp"
@@ -1250,14 +1251,64 @@ std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
             const float z_rep = sample_fender_outer_z(0.66f, 0.575f, af, ar);
             add_ellipsoid(mb, {0.66f, 0.575f, sz * (z_rep + 0.002f)}, {0.036f, 0.015f, 0.010f}, 8,
                           14, {0.95f, 0.42f, 0.015f}, mat::GlossTrim);
-            // Authentic dark rotor-triangle Spirit R shield badge with thin chrome border.
+            // Spirit R shield badge, ~105 mm aft of the repeater at its height (user close-up
+            // of a Spirit R front fender): ~52 x 44 mm, flat top with rounded shoulders, flanks
+            // curving in to a point; silver rim around a black field carrying a red ring,
+            // white "SPIRIT", a large silver italic "R" and "RX-7" below it.
             const float z_bdg = sample_fender_outer_z(0.555f, 0.575f, af, ar) + 0.004f;
             const V3 bn = normalize(V3{0.0f, 0.08f, sz});
-            mb.tri({0.580f, 0.592f, sz * z_bdg}, {0.530f, 0.592f, sz * z_bdg},
-                   {0.555f, 0.548f, sz * z_bdg}, bn, chrome, mat::Chrome);
-            mb.tri({0.576f, 0.589f, sz * (z_bdg + 0.0012f)},
-                   {0.534f, 0.589f, sz * (z_bdg + 0.0012f)},
-                   {0.555f, 0.553f, sz * (z_bdg + 0.0012f)}, bn, dark_acrylic, mat::GlossTrim);
+            const auto shield = [](float t) -> std::pair<float, float> {
+                // t in [0, 1) walks the outline: right flank down to the tip, up the left flank,
+                // across the top. Returns (dx, dy) from the badge centre.
+                constexpr float hw = 0.026f, top = 0.019f, tip = -0.025f, sh = 0.006f;
+                const float u = t * 3.0f;
+                if (u < 1.0f) {  // right flank: shoulder -> tip, bowing outward
+                    const float a = u;
+                    return {hw * (1.0f - a * a), mixf(top - sh, tip, a)};
+                }
+                if (u < 2.0f) {  // left flank: tip -> shoulder
+                    const float a = 2.0f - u;
+                    return {-hw * (1.0f - a * a), mixf(top - sh, tip, a)};
+                }
+                const float a = (u - 2.0f) * kPiF;  // top edge with rounded shoulders
+                const float c = -std::cos(a);
+                return {hw * c, top - sh * (1.0f - std::sqrt(std::max(1.0f - c * c, 0.0f)))};
+            };
+            const V3 bc{0.555f, 0.572f, sz * z_bdg};
+            const auto lifted = [&](float lift) { return bc + V3{0.0f, 0.0f, sz * lift}; };
+            constexpr int kShieldSegs = 36;
+            for (int pass = 0; pass < 2; ++pass) {
+                const float scale = (pass == 0) ? 1.0f : 0.88f;
+                const V3 c = lifted((pass == 0) ? 0.0f : 0.0010f);
+                for (int k = 0; k < kShieldSegs; ++k) {
+                    const auto [ax, ay] = shield(static_cast<float>(k) / kShieldSegs);
+                    const auto [bx, by] = shield(static_cast<float>(k + 1) / kShieldSegs);
+                    const V3 a{c.x + ax * scale, c.y + ay * scale, c.z};
+                    const V3 b{c.x + bx * scale, c.y + by * scale, c.z};
+                    if (length(cross(a - c, b - c)) < 1e-9f) continue;
+                    mb.tri(c, a, b, bn, (pass == 0) ? chrome : dark_acrylic,
+                           (pass == 0) ? mat::Chrome : mat::Trim);
+                }
+            }
+            // Artwork. Text runs left to right as seen from outside the car on either side.
+            const V3 b_right{sz, 0.0f, 0.0f};
+            const V3 b_out{0.0f, 0.0f, sz};
+            const Color badge_red{0.72f, 0.035f, 0.035f};
+            const Color badge_white{0.90f, 0.90f, 0.88f};
+            const Color badge_silver{0.78f, 0.79f, 0.82f};
+            mb.annulus(lifted(0.0016f) + V3{0.0f, -0.0026f, 0.0f}, b_out, b_right, 0.0140f,
+                       0.0152f, 32, badge_red, mat::Matte);
+            const auto centred_text = [&](const char* str, float px, V3 up, float dy, Color col) {
+                const float w = static_cast<float>(font::text_width(str)) * px;
+                // Shift left by half the width plus half the italic lean at mid-height.
+                const float lean = up.x * sz * 3.5f * px;
+                const V3 origin = lifted(0.0018f) + b_right * (-0.5f * w - lean) + V3{0.0f, dy, 0.0f};
+                mb.text(str, origin, b_right, up, px, col, mat::Matte);
+            };
+            centred_text("SPIRIT", 0.00062f, {0.0f, 1.0f, 0.0f}, 0.0053f, badge_white);
+            // Wide italic "R": 4 mm font pixels across, 0.47 of that upward, leaning forward.
+            centred_text("R", 0.0040f, {sz * 0.14f, 0.47f, 0.0f}, -0.0080f, badge_silver);
+            centred_text("RX-7", 0.00060f, {0.0f, 1.0f, 0.0f}, -0.0137f, badge_white);
 
             // Sleek flush integrated rocker trim strip tucked under the curved lower door undercut.
             mb.box({0.0f, 0.146f, sz * 0.725f}, {0.79f, 0.014f, 0.022f}, trim, mat::Trim);
