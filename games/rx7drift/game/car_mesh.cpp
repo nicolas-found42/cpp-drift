@@ -206,6 +206,15 @@ float greenhouse_gw(float x, float hw) {
     return std::min(curve(rx, rgw, x), hw * 0.78f);
 }
 
+/// Half-width of the greenhouse base footprint over its front (windshield) section, x in
+/// 0.08..0.52, matching eval_greenhouse_pt's front stations; 1 m aft of it, 0 ahead of it.
+float greenhouse_front_base_hz(float x) {
+    if (x <= 0.08f) return 1.0f;
+    if (x >= 0.52f) return 0.0f;
+    const float s = (x - 0.08f) / (0.52f - 0.08f);
+    return 0.685f * std::pow(std::sqrt(std::max(1.0f - s * s, 0.0f)), 0.48f);
+}
+
 /// Top-deck height above the belt shoulder at lateral fraction u (0 = shoulder, 1 = centreline).
 /// Over the hood the front fenders crest ~26 mm above a lower centre: the FD3S's M-shaped nose.
 /// Analytic rather than `curve()` knots, whose per-segment easing would ripple the reflections.
@@ -345,8 +354,8 @@ V3 eval_lower_shell_pt(const StationParam& sp, int j, float af, float ar) {
         const float u = static_cast<float>(j - kSideProf) / static_cast<float>(kTopProf);
         const float z_shoulder = std::min(hw * 0.828f, 0.880f);
 
-        // Cockpit tub opening strictly tucked inside the greenhouse base (-1.58..+0.42).
-        const float open = smooth01(-1.58f, -1.42f, x0) * (1.0f - smooth01(0.28f, 0.42f, x0));
+        // Cockpit tub opening strictly tucked inside the greenhouse base (-1.58..+0.34).
+        const float open = smooth01(-1.58f, -1.42f, x0) * (1.0f - smooth01(0.22f, 0.34f, x0));
 
         const float y_closed = yh + top_deck_dy(x0, u, sp.front_w);
         const float z_closed = z_shoulder * (1.0f - u);
@@ -1127,7 +1136,7 @@ std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
         for (int i = 0; i < kStations; ++i) {
             const float xm = 0.5f * (params[static_cast<std::size_t>(i)].x_base +
                                      params[static_cast<std::size_t>(i + 1)].x_base);
-            const bool in_cockpit = xm > -1.56f && xm < 0.42f;
+            const bool in_cockpit = xm > -1.56f && xm < 0.34f;
 
             // Flat dark underbody pan sealing the belly from z = 0 out to rocker edge j = 0.
             {
@@ -1149,7 +1158,15 @@ std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
 
             for (int j = 0; j < kProfPts - 1; ++j) {
                 const V3 a = P(i, j), b = P(i + 1, j), c = P(i + 1, j + 1), d = P(i, j + 1);
-                if (in_cockpit && j >= kSideProf + 2) {
+                // Deck under the windshield, just ahead of the cockpit opening: the dash top
+                // seen through the glass, so it takes the cabin's dark trim instead of paint.
+                // The greenhouse base sits 12 mm under the deck, so the glass meets the deck
+                // ~70 mm aft of that footprint.
+                const float face_hz = std::max({std::abs(a.z), std::abs(b.z), std::abs(c.z),
+                                                std::abs(d.z)});
+                const bool under_windshield = !in_cockpit && j >= kSideProf + 2 && xm < 0.52f &&
+                                              face_hz < greenhouse_front_base_hz(xm + 0.07f) - 0.04f;
+                if ((in_cockpit && j >= kSideProf + 2) || under_windshield) {
                     if (length(cross(b - a, c - a)) > 1e-9f) mb.tri_auto(a, b, c, interior, mat::Trim);
                     if (length(cross(c - a, d - a)) > 1e-9f) mb.tri_auto(a, c, d, interior, mat::Trim);
                     continue;
@@ -1526,18 +1543,19 @@ std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
         const Color dial_cream{0.82f, 0.80f, 0.74f};
 
         // Wrap-around driver-angled FD3S "fighter-jet" curved dashboard + passenger upper cowl.
-        // Kept inside the greenhouse, which narrows towards the windshield base, and clear of the
-        // side glass; any wider and the dash reads as a black shelf outboard of the A-pillars.
-        mb.box({0.215f, 0.72f, 0.0f}, {0.185f, 0.11f, 0.50f}, dash_blk, mat::Trim);
-        // Sculpted curved upper dash pad sloping smoothly under the windshield cowl.
+        // Kept inside the greenhouse, which narrows towards the windshield base, and aft of
+        // x = 0.30, where the shell's deck closes over (forward of that the deck itself is
+        // darkened as the dash top). Any wider or longer and it pokes out beside the A-pillars.
+        mb.box({0.165f, 0.72f, 0.0f}, {0.135f, 0.11f, 0.50f}, dash_blk, mat::Trim);
+        // Sculpted curved upper dash pad, narrowing forward to stay inside the windshield.
         for (int k = 0; k < 12; ++k) {
             const float u0 = mixf(-1.0f, 1.0f, static_cast<float>(k) / 12.0f);
             const float u1 = mixf(-1.0f, 1.0f, static_cast<float>(k + 1) / 12.0f);
             const float bow0 = 0.035f * (1.0f - u0 * u0);
             const float bow1 = 0.035f * (1.0f - u1 * u1);
-            mb.quad({0.46f + bow0, 0.815f, u0 * 0.44f}, {0.46f + bow1, 0.815f, u1 * 0.44f},
-                    {0.15f + bow1 * 0.5f, 0.828f, u1 * 0.54f},
-                    {0.15f + bow0 * 0.5f, 0.828f, u0 * 0.54f}, dash_blk, mat::Trim);
+            mb.quad({0.42f + bow0, 0.815f, u0 * 0.34f}, {0.42f + bow1, 0.815f, u1 * 0.34f},
+                    {0.15f + bow1 * 0.5f, 0.828f, u1 * 0.50f},
+                    {0.15f + bow0 * 0.5f, 0.828f, u0 * 0.50f}, dash_blk, mat::Trim);
         }
         // Domed RHD (+Z) 5-gauge instrument binnacle hood + Spirit R white/cream dials w/ chrome rings!
         add_ellipsoid(mb, {0.22f, 0.845f, 0.335f}, {0.14f, 0.068f, 0.195f}, 8, 14, dash_blk,
@@ -1656,8 +1674,10 @@ std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
         }
 
         // Interior door cards, rear 2-seater carpeted storage bins, aluminum strut bar, & rearview mirror.
+        // The door cards end at x = 0.22: forward of that the greenhouse narrows inside them and
+        // their top would poke through the deck beside the A-pillar foot.
         for (const float zs : {-1.0f, 1.0f}) {
-            mb.box({-0.15f, 0.68f, zs * 0.655f}, {0.58f, 0.14f, 0.035f}, dash_blk, mat::Trim);
+            mb.box({-0.255f, 0.68f, zs * 0.645f}, {0.475f, 0.14f, 0.025f}, dash_blk, mat::Trim);
         }
         mb.box({-1.22f, 0.64f, 0.0f}, {0.42f, 0.06f, 0.58f}, interior, mat::Trim);
         for (const float zs : {-0.26f, 0.26f}) {
