@@ -10,7 +10,9 @@ bash scripts/validate-macos.sh
 
 The smoke driver accelerates into a collision, resizes from wide to portrait and back, resets
 onto the roof deck, changes camera, and cycles the remaining courses using the normal keyboard
-handler. It records finite car state and GPU errors. The capture verifier checks PPM dimensions, complete pixel data, and
+handler. Its sequence advances with the 240 Hz physics ticks so the car completes the same run
+on slower renderers. The smoke run has a 120-second wall-clock deadline. It records finite car
+state and GPU errors. The capture verifier checks PPM dimensions, complete pixel data, and
 whether the scenes contain image detail. The Linux workflow runs the equivalent OpenGL path
 under Xvfb and software Mesa. [Portable workflow](../.github/workflows/portable.yml)
 

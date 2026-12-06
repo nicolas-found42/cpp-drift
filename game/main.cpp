@@ -785,7 +785,7 @@ int run_game(const app::Options& options) {
 
         const Uint64 now = SDL_GetPerformanceCounter();
         const double wall_seconds = static_cast<double>(now - started) / static_cast<double>(freq);
-        if (window_smoke.enabled()) window_smoke.queue_controls(window, wall_seconds);
+        if (window_smoke.enabled()) window_smoke.queue_controls(window);
 
         SDL_Event e;
         while (SDL_PollEvent(&e) != 0) {
@@ -902,8 +902,8 @@ int run_game(const app::Options& options) {
         if (frame_dt > 0.0f) fps_avg += (1.0 / static_cast<double>(frame_dt) - fps_avg) * 0.05;
 
         if (window_smoke.enabled()) {
-            window_smoke.tick(window, wall_seconds);
-            window_smoke.finish_if_due(renderer.gpu_errors());
+            window_smoke.tick(window);
+            window_smoke.finish_if_due(renderer.gpu_errors(), wall_seconds);
             if (window_smoke.complete()) break;
         }
 
@@ -918,10 +918,10 @@ int run_game(const app::Options& options) {
         // ---- fixed-step physics -------------------------------------------------------------
         double max_impact = 0.0;
         if (!paused) {
-            const drift::ControlInput sampled = window_smoke.enabled() ? window_smoke.controls() : sample_input(pad.get());
+            const drift::ControlInput sampled = window_smoke.enabled() ? drift::ControlInput{} : sample_input(pad.get());
             const std::uint32_t steps = clock.advance(frame_ns);
             for (std::uint32_t i = 0; i < steps; ++i) {
-                drift::ControlInput in = sampled;
+                drift::ControlInput in = window_smoke.enabled() ? window_smoke.controls() : sampled;
                 if (i == 0) {  // edge-triggered events apply to exactly one step
                     in.shift = pending_shift;
                     in.toggle_auto = pending_toggle_auto;
