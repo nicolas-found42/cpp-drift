@@ -162,41 +162,61 @@ void add_spirit_r_badge(MeshBuilder& mb, float side) {
 }
 
 /// Chrome Mazda badge over the donor's flat emblem plate. The '95 mesh carries a 72 x 38 mm
-/// rectangle there; the Spirit R photos show a chrome oval, so a rounded chrome face with a
-/// dark centre sits 1.5 mm proud and covers the rectangle's corners.
+/// rectangle there; the Spirit R photos show an oval, so a chrome ellipse ring around a dark field
+/// carries the winged "M" 1.5 mm proud and covers the rectangle's corners.
 void add_mazda_emblem(MeshBuilder& mb) {
     const V3 up = normalize(V3{-0.044f, 0.038f, 0.0f});
     const V3 normal = normalize(V3{0.038f, 0.044f, 0.0f});
     const V3 across{0.0f, 0.0f, 1.0f};
     const V3 centre{1.922f, 0.518f, 0.0f};
+    constexpr int kSegments = 48;
+    constexpr float kA = 0.038f, kB = 0.0215f;   // 76 x 43 mm oval, over the donor's 72 x 38 plate
+    constexpr float kRim = 0.0040f;              // chrome ring width
+    const auto at = [&](float lift, float a, float b, float ang) {
+        return centre + normal * lift + across * (a * std::cos(ang)) + up * (b * std::sin(ang));
+    };
     const auto face = [&](float half_w, float half_h, float lift, Color col, float m) {
         const V3 c = centre + normal * lift;
-        constexpr int kSegments = 48;
-        constexpr int kPower = 8;  // superellipse: a rounded rectangle, not an ellipse
         for (int k = 0; k < kSegments; ++k) {
             const float a0 = 2.0f * kPiF * static_cast<float>(k) / kSegments;
             const float a1 = 2.0f * kPiF * static_cast<float>(k + 1) / kSegments;
-            const auto corner = [&](float a) {
-                const float cz = std::cos(a), sy = std::sin(a);
-                const float ez = std::pow(std::abs(cz), 2.0f / kPower);
-                const float ey = std::pow(std::abs(sy), 2.0f / kPower);
-                return c + across * (half_w * (cz < 0.0f ? -ez : ez)) +
-                       up * (half_h * (sy < 0.0f ? -ey : ey));
-            };
-            const V3 p0 = corner(a0), p1 = corner(a1);
+            const V3 p0 = c + across * (half_w * std::cos(a0)) + up * (half_h * std::sin(a0));
+            const V3 p1 = c + across * (half_w * std::cos(a1)) + up * (half_h * std::sin(a1));
             if (length(cross(p0 - c, p1 - c)) < 1e-9f) continue;
             mb.tri(c, p0, p1, normal, col, m);
         }
     };
-    face(0.038f, 0.021f, 0.0015f, Color{0.78f, 0.79f, 0.82f}, mat::Chrome);
-    face(0.028f, 0.011f, 0.0022f, Color{0.05f, 0.05f, 0.06f}, mat::Trim);
-    // A small chrome "M" in the dark centre: the Mazda emblem reads as a badge, not a blank mount.
-    constexpr float kPx = 0.0030f;
-    const float w = static_cast<float>(font::text_width("M")) * kPx;
-    const float h = 7.0f * kPx;
-    const V3 right = -across;
-    mb.text("M", centre + normal * 0.0032f - right * (0.5f * w) - up * (0.5f * h), right, up, kPx,
-            Color{0.82f, 0.84f, 0.88f}, mat::Chrome);
+    // Chrome ring, raised 1.5 mm off the paint; the dark field inside it sits 0.7 mm lower, so the
+    // ring's inner wall catches its own highlight instead of reading as a printed outline.
+    const Color chrome{0.80f, 0.81f, 0.84f};
+    for (int k = 0; k < kSegments; ++k) {
+        const float a0 = 2.0f * kPiF * static_cast<float>(k) / kSegments;
+        const float a1 = 2.0f * kPiF * static_cast<float>(k + 1) / kSegments;
+        mb.quad(at(0.0015f, kA, kB, a0), at(0.0015f, kA, kB, a1),
+                at(0.0015f, kA - kRim, kB - kRim * 0.85f, a1),
+                at(0.0015f, kA - kRim, kB - kRim * 0.85f, a0), chrome, mat::Chrome);
+    }
+    face(kA - kRim, kB - kRim * 0.85f, 0.0008f, Color{0.045f, 0.048f, 0.055f}, mat::Trim);
+
+    // The winged "M": two legs sweeping up from the lower edge and a centre V, drawn as tapered bars
+    // in the badge plane.
+    const auto bar = [&](float u0, float v0, float u1, float v1, float half_w) {
+        const float du = u1 - u0, dv = v1 - v0;
+        const float len = std::sqrt(du * du + dv * dv);
+        if (len < 1e-9f) return;
+        const float pu = -dv / len * half_w, pv = du / len * half_w;  // perpendicular
+        const V3 lift = normal * 0.0016f;
+        const V3 a = centre + across * (u0 + pu) + up * (v0 + pv) + lift;
+        const V3 b = centre + across * (u0 - pu) + up * (v0 - pv) + lift;
+        const V3 c = centre + across * (u1 - pu) + up * (v1 - pv) + lift;
+        const V3 d = centre + across * (u1 + pu) + up * (v1 + pv) + lift;
+        mb.quad(a, b, c, d, chrome, mat::Chrome);
+    };
+    // Outer legs rise to just under the ring; the V drops back to the middle of the field.
+    bar(-0.0255f, -0.0075f, -0.0145f, 0.0090f, 0.0022f);
+    bar(0.0255f, -0.0075f, 0.0145f, 0.0090f, 0.0022f);
+    bar(-0.0140f, -0.0075f, 0.0f, 0.0075f, 0.0024f);
+    bar(0.0140f, -0.0075f, 0.0f, 0.0075f, 0.0024f);
 }
 
 /// JDM 330 x 165 mm front plate on the raised body-coloured plinth the Spirit R photos show
