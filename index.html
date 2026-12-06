@@ -27,10 +27,11 @@
         <h1 id="game-title">RX-7 <span>Drift</span></h1>
         <p>Learn to hold a slide in a Mazda RX-7 FD3S across seven Tokyo parking courses.</p>
         <div class="hero-actions" id="games">
-          <a class="launch" href="cpp-drift-garage://play/rx7drift">Launch RX-7 Drift</a>
+          <a class="launch" href="https://nicolas-found42.github.io/cpp-drift/play.html">Play RX-7 Drift</a>
           <a class="text-link" href="#quick-start">Set up the game <span aria-hidden="true">↓</span></a>
         </div>
-        <p class="launch-note" id="status">Browser launch uses the macOS launcher. Linux and Windows use the native executable.</p>
+        <p class="launch-note" id="status">Play in a WebGL 2 browser with a keyboard or gamepad.
+          <a href="https://nicolas-found42.github.io/cpp-drift/rx7-drift-offline.zip" data-offline-download download>Download the offline site</a>.</p>
       </div>
       <figure class="hero-image">
         <img src="hub/rx7-b2.webp" width="1280" height="720" alt="Red Mazda RX-7 with its pop-up headlights raised in the B2 Garage.">
@@ -41,18 +42,18 @@
     <section class="doc-section" aria-labelledby="quick-start">
       <div class="section-intro">
         <h2 id="quick-start">Quick start</h2>
-        <p>Run these commands from the repository root. See the build guide for compilers and graphics dependencies.</p>
-        <a class="text-link" href="docs/BUILDING.md">Build requirements <span aria-hidden="true">↗</span></a>
+        <p>Select <a href="#games">Play RX-7 Drift</a>, then select <strong>Start driving</strong>. Use the instructions below for a native build.</p>
+        <a class="text-link" href="https://nicolas-found42.github.io/cpp-drift/docs/BUILDING.html">Build requirements <span aria-hidden="true">↗</span></a>
       </div>
       <div class="setup-list">
-        <details open>
+        <details>
           <summary>Apple Silicon macOS</summary>
           <div class="setup-body">
             <p>Build the Finder app and register the browser launcher.</p>
             <pre><code>cmake --preset release
 cmake --build --preset release
 ./setup-hub.command</code></pre>
-            <p>Return to <a href="#games">Launch RX-7 Drift</a> and allow the browser to open Drift Garage Launcher.</p>
+            <p>Select <a href="cpp-drift-garage://play/rx7drift">Launch the native macOS app</a> and allow the browser to open Drift Garage Launcher.</p>
           </div>
         </details>
         <details>
@@ -104,11 +105,11 @@ cmake --build --preset portable
         <h2 id="guides">Guides</h2>
       </div>
       <ul class="guide-list">
-        <li><a href="docs/BUILDING.md">Build RX-7 Drift <span aria-hidden="true">↗</span></a>
+        <li><a href="https://nicolas-found42.github.io/cpp-drift/docs/BUILDING.html">Build RX-7 Drift <span aria-hidden="true">↗</span></a>
           <p>Platform prerequisites, install paths and offline builds.</p></li>
-        <li><a href="docs/HANDLING.md">Run the handling benchmark <span aria-hidden="true">↗</span></a>
+        <li><a href="https://nicolas-found42.github.io/cpp-drift/docs/HANDLING.html">Run the handling benchmark <span aria-hidden="true">↗</span></a>
           <p>Run 500 cases headlessly and compare tuning changes against the baseline.</p></li>
-        <li><a href="docs/VALIDATION.md">Verify a game build <span aria-hidden="true">↗</span></a>
+        <li><a href="https://nicolas-found42.github.io/cpp-drift/docs/VALIDATION.html">Verify a game build <span aria-hidden="true">↗</span></a>
           <p>Test the simulation, capture frames and check the renderer.</p></li>
       </ul>
     </section>
@@ -117,8 +118,8 @@ cmake --build --preset portable
       <div class="section-intro">
         <h2 id="reference">Reference</h2>
         <p>Driving controls for a first session.</p>
-        <a class="text-link" href="README.md#controls">All controls and scoring <span aria-hidden="true">↗</span></a>
-        <a class="text-link" href="README.md#courses">Course layouts <span aria-hidden="true">↗</span></a>
+        <a class="text-link" href="https://nicolas-found42.github.io/cpp-drift/README.html#controls">All controls and scoring <span aria-hidden="true">↗</span></a>
+        <a class="text-link" href="https://nicolas-found42.github.io/cpp-drift/README.html#courses">Course layouts <span aria-hidden="true">↗</span></a>
       </div>
       <table class="controls" aria-label="Driving controls">
         <thead><tr><th scope="col">Action</th><th scope="col">Keyboard</th><th scope="col">Gamepad</th></tr></thead>
@@ -136,7 +137,7 @@ cmake --build --preset portable
   </main>
   <footer class="shell site-footer">
     <a href="#top">Back to top <span aria-hidden="true">↑</span></a>
-    <a href="README.md">Repository README <span aria-hidden="true">↗</span></a>
+    <a href="https://nicolas-found42.github.io/cpp-drift/README.html">Full game reference <span aria-hidden="true">↗</span></a>
   </footer>
 </body>
 </html>

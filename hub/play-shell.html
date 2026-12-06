@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Play RX-7 Drift</title>
+  <style>
+    :root{color-scheme:dark;background:#161b1a;color:#f4f0e6;font:100%/1.55 system-ui,sans-serif}
+    *{box-sizing:border-box}body{width:min(82rem,calc(100% - 2rem));margin:1rem auto}
+    header{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.5rem 1rem;margin-bottom:.75rem}
+    h1{font-size:clamp(1.3rem,4vw,2rem);margin:0}a{color:#e1ef9d;text-underline-offset:.22em}
+    .stage{position:relative;display:grid;place-items:center;background:#0d1110;border:1px solid #3c473d}
+    canvas{display:block;width:100%;height:auto;aspect-ratio:16/9;background:#0d1110}
+    canvas:fullscreen{width:100%;height:100%;object-fit:contain}
+    .entry{position:absolute;inset:0;display:grid;place-content:center;justify-items:center;padding:1rem;text-align:center}
+    .entry[hidden]{display:none}
+    button{padding:.65rem 1rem;min-height:44px;border:0;border-radius:.3rem;background:#e1ef9d;color:#171e11;font:inherit;font-weight:700;cursor:pointer}
+    button:disabled{opacity:.6;cursor:wait}
+    :focus-visible{outline:2px solid #e1ef9d;outline-offset:3px}
+    #message{max-width:45ch;margin:.5rem 0;color:#c3c8bb}
+    .controls{margin:.75rem 0;color:#c3c8bb}
+  </style>
+</head>
+<body>
+  <header><h1>Play RX-7 Drift</h1><a href="index.html">Home and docs</a></header>
+  <main>
+    <div class="stage">
+      <canvas id="canvas" width="1280" height="720" tabindex="0" aria-label="RX-7 Drift driving view"></canvas>
+      <div class="entry" id="entry">
+        <button id="start" type="button" disabled>Start driving</button>
+        <p id="message" role="status">Loading the game…</p>
+        <noscript>Enable JavaScript to play, or return to the docs for a native build.</noscript>
+      </div>
+    </div>
+    <p class="controls">W / S throttle and brake · A / D steer · Space handbrake · N next course · R reset · Esc pause</p>
+    <a href="index.html#reference">Driving controls</a>
+  </main>
+  <script>
+  var Module = (() => {
+    const start = document.getElementById('start');
+    const entry = document.getElementById('entry');
+    const message = document.getElementById('message');
+    const canvas = document.getElementById('canvas');
+    function showError(reason) {
+      entry.hidden = false;
+      start.hidden = true;
+      message.textContent = 'RX-7 Drift stopped. ' + reason + ' Reload to try again.';
+    }
+    const runtime = {
+      canvas,
+      noInitialRun: true,
+      onRuntimeInitialized() {
+        start.disabled = false;
+        message.textContent = 'The game uses WebGL 2 and a keyboard or gamepad.';
+      },
+      onAbort() { showError('Check that WebGL 2 is available.'); },
+      onExit(code) {
+        if (code !== 0) showError('Check that WebGL 2 is available.');
+      }
+    };
+    canvas.addEventListener('webglcontextlost', event => {
+      event.preventDefault();
+      showError('The graphics context was lost.');
+    });
+    start.addEventListener('click', () => {
+      start.disabled = true;
+      entry.hidden = true;
+      canvas.focus();
+      try {
+        Promise.resolve(runtime.callMain([])).catch(() => showError('The game could not start.'));
+      } catch {
+        showError('The game could not start.');
+      }
+    });
+    return runtime;
+  })();
+  </script>
+  {{{ SCRIPT }}}
+</body>
+</html>

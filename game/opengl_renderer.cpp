@@ -1,7 +1,16 @@
 #include "opengl_renderer.hpp"
 
+#if defined(__EMSCRIPTEN__)
+#include <GLES3/gl3.h>
+#define DRIFT_CLEAR_DEPTH(X) X(ClearDepthf)
+#define DRIFT_WEB_FUNCTIONS(X) X(ActiveTexture) X(BindTexture) X(DeleteTextures) X(FramebufferTexture2D) \
+    X(GenTextures) X(TexImage2D) X(TexParameteri)
+#else
 #define GL_GLEXT_PROTOTYPES
 #include <SDL_opengl.h>
+#define DRIFT_CLEAR_DEPTH(X) X(ClearDepth)
+#define DRIFT_WEB_FUNCTIONS(X)
+#endif
 
 #include <algorithm>
 #include <array>
@@ -20,7 +29,7 @@ namespace {
 #define DRIFT_GL_FUNCTIONS(X) \
     X(AttachShader) X(BindBuffer) X(BindBufferBase) X(BindFramebuffer) X(BindRenderbuffer) \
     X(BindVertexArray) X(BlendFuncSeparate) X(BlitFramebuffer) X(BufferData) \
-    X(CheckFramebufferStatus) X(Clear) X(ClearColor) X(ClearDepth) X(CompileShader) \
+    X(CheckFramebufferStatus) X(Clear) X(ClearColor) DRIFT_CLEAR_DEPTH(X) X(CompileShader) \
     X(CreateProgram) X(CreateShader) X(DeleteBuffers) X(DeleteProgram) X(DeleteShader) \
     X(DeleteFramebuffers) X(DeleteRenderbuffers) X(DeleteVertexArrays) X(DepthFunc) X(DepthMask) \
     X(Disable) X(DrawArrays) X(Enable) X(EnableVertexAttribArray) X(FramebufferRenderbuffer) \
@@ -28,23 +37,30 @@ namespace {
     X(GetIntegerv) X(GetProgramInfoLog) X(GetProgramiv) X(GetShaderInfoLog) X(GetShaderiv) \
     X(GetUniformBlockIndex) X(GetUniformLocation) X(LinkProgram) X(ReadPixels) \
     X(RenderbufferStorage) X(RenderbufferStorageMultisample) X(ShaderSource) X(Uniform1f) \
-    X(Uniform2f) X(UniformBlockBinding) X(UniformMatrix4fv) X(UseProgram) X(VertexAttribPointer) X(Viewport)
+    X(Uniform2f) X(UniformBlockBinding) X(UniformMatrix4fv) X(UseProgram) X(VertexAttribPointer) X(Viewport) \
+    DRIFT_WEB_FUNCTIONS(X)
 
 struct Gl {
 #define DECLARE(name) decltype(&::gl##name) name{};
     DRIFT_GL_FUNCTIONS(DECLARE)
 #undef DECLARE
 
-    bool load(std::string& error) {
+    bool load([[maybe_unused]] std::string& error) {
+#if defined(__EMSCRIPTEN__)
+#define LOAD(name) name = &::gl##name;
+#else
 #define LOAD(name) \
         name = reinterpret_cast<decltype(name)>(SDL_GL_GetProcAddress("gl" #name)); \
         if (name == nullptr) { error = "missing OpenGL function gl" #name; return false; }
+#endif
         DRIFT_GL_FUNCTIONS(LOAD)
 #undef LOAD
         return true;
     }
 };
 #undef DRIFT_GL_FUNCTIONS
+#undef DRIFT_CLEAR_DEPTH
+#undef DRIFT_WEB_FUNCTIONS
 
 struct Mesh {
     GLuint buffer{};
@@ -101,6 +117,9 @@ struct Renderer::Context {
     GLuint scene{}, hud{}, scene_vao{}, hud_vao{}, frame_buffer{}, scratch{};
     GLint model{}, viewport_height{}, near_plane{}, hud_viewport{};
     GLuint scene_fbo{}, resolve_fbo{}, color{}, depth{}, resolved_color{};
+#if defined(__EMSCRIPTEN__)
+    GLuint presentation{};
+#endif
     GLsizei width{}, height{}, max_size{}, samples{1};
     std::uint64_t errors{};
     Mesh garage{}, body{}, glass{}, shadow{};
@@ -120,9 +139,15 @@ struct Renderer::Context {
                 wheels[3].buffer, calipers[0].buffer, calipers[1].buffer, calipers[2].buffer, calipers[3].buffer};
             gl.DeleteBuffers(static_cast<GLsizei>(std::size(buffers)), buffers);
             const GLuint fbos[]{scene_fbo, resolve_fbo};
-            const GLuint attachments[]{color, depth, resolved_color};
+            const GLuint attachments[]{color, depth};
             gl.DeleteFramebuffers(2, fbos);
-            gl.DeleteRenderbuffers(3, attachments);
+            gl.DeleteRenderbuffers(2, attachments);
+#if defined(__EMSCRIPTEN__)
+            gl.DeleteProgram(presentation);
+            gl.DeleteTextures(1, &resolved_color);
+#else
+            gl.DeleteRenderbuffers(1, &resolved_color);
+#endif
         }
         SDL_GL_DeleteContext(handle);
     }
@@ -149,7 +174,9 @@ struct Renderer::Context {
         }
         if (!gl.load(error)) return false;
         loaded = true;
+#if !defined(__EMSCRIPTEN__)
         SDL_GL_SetSwapInterval(1);
+#endif
         GLint max_samples = 1;
         gl.GetIntegerv(GL_MAX_SAMPLES, &max_samples);
         gl.GetIntegerv(GL_MAX_RENDERBUFFER_SIZE, &max_size);
@@ -174,7 +201,15 @@ struct Renderer::Context {
         gl.GenFramebuffers(1, &resolve_fbo);
         gl.GenRenderbuffers(1, &color);
         gl.GenRenderbuffers(1, &depth);
+#if defined(__EMSCRIPTEN__)
+        // WebGL presents to an RGBA8 canvas. Encode linear lighting to sRGB on output.
+        presentation = link(gl, std::string(kGlVersion) + kWebPresentVertex,
+                           std::string(kGlVersion) + kWebPresentFragment, error);
+        if (presentation == 0) return false;
+        gl.GenTextures(1, &resolved_color);
+#else
         gl.GenRenderbuffers(1, &resolved_color);
+#endif
 
         garage = upload(build_garage(layout));
         body = upload(build_car_body(car));
@@ -218,14 +253,27 @@ struct Renderer::Context {
             gl.RenderbufferStorageMultisample(GL_RENDERBUFFER, samples, format, width, height);
             gl.FramebufferRenderbuffer(GL_FRAMEBUFFER, attachment, GL_RENDERBUFFER, buffer);
         };
+#if defined(__EMSCRIPTEN__)
+        attach(color, GL_RGBA8, GL_COLOR_ATTACHMENT0);
+#else
         attach(color, GL_SRGB8_ALPHA8, GL_COLOR_ATTACHMENT0);
+#endif
         attach(depth, GL_DEPTH_COMPONENT32F, GL_DEPTH_ATTACHMENT);
         const bool scene_ok = gl.CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
 
         gl.BindFramebuffer(GL_FRAMEBUFFER, resolve_fbo);
+#if defined(__EMSCRIPTEN__)
+        gl.ActiveTexture(GL_TEXTURE0);
+        gl.BindTexture(GL_TEXTURE_2D, resolved_color);
+        gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, resolved_color, 0);
+#else
         gl.BindRenderbuffer(GL_RENDERBUFFER, resolved_color);
         gl.RenderbufferStorage(GL_RENDERBUFFER, GL_SRGB8_ALPHA8, width, height);
         gl.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, resolved_color);
+#endif
         const bool resolve_ok = gl.CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
         if (!check_error() || !scene_ok || !resolve_ok) width = height = 0;
     }
@@ -260,13 +308,19 @@ struct Renderer::Context {
         }
         gl.BindFramebuffer(GL_FRAMEBUFFER, scene_fbo);
         gl.Viewport(0, 0, width, height);
+#if !defined(__EMSCRIPTEN__)
         gl.Enable(GL_FRAMEBUFFER_SRGB);
+#endif
         gl.Enable(GL_DEPTH_TEST);
         gl.DepthFunc(GL_GREATER);
         gl.DepthMask(GL_TRUE);
         gl.Disable(GL_BLEND);
         gl.ClearColor(frame.clear_rgb[0], frame.clear_rgb[1], frame.clear_rgb[2], 1.0f);
+#if defined(__EMSCRIPTEN__)
+        gl.ClearDepthf(0.0f);
+#else
         gl.ClearDepth(0.0);
+#endif
         gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         gl.UseProgram(scene);
         gl.BindVertexArray(scene_vao);
@@ -304,14 +358,26 @@ struct Renderer::Context {
             gl.DrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(vertices.size()));
         }
 
+#if !defined(__EMSCRIPTEN__)
         gl.Disable(GL_FRAMEBUFFER_SRGB);
+#endif
         gl.BindFramebuffer(GL_READ_FRAMEBUFFER, scene_fbo);
         gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, resolve_fbo);
         gl.BlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
         gl.BindFramebuffer(GL_READ_FRAMEBUFFER, resolve_fbo);
         if (present) {
             gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+#if defined(__EMSCRIPTEN__)
+            gl.Disable(GL_DEPTH_TEST);
+            gl.Disable(GL_BLEND);
+            gl.UseProgram(presentation);
+            gl.BindVertexArray(0);
+            gl.ActiveTexture(GL_TEXTURE0);
+            gl.BindTexture(GL_TEXTURE_2D, resolved_color);
+            gl.DrawArrays(GL_TRIANGLES, 0, 3);
+#else
             gl.BlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+#endif
             SDL_GL_SwapWindow(window);
         }
         if (!check_error()) {
@@ -324,7 +390,12 @@ struct Renderer::Context {
         const auto h = static_cast<std::uint32_t>(height);
         const auto stride = static_cast<std::size_t>(w) * 4;
         std::vector<std::uint8_t> pixels(stride * h);
+#if defined(__EMSCRIPTEN__)
+        gl.ReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        for (std::size_t i = 0; i < pixels.size(); i += 4) std::swap(pixels[i], pixels[i + 2]);
+#else
         gl.ReadPixels(0, 0, width, height, GL_BGRA, GL_UNSIGNED_BYTE, pixels.data());
+#endif
         if (!check_error()) {
             *error = "OpenGL failed to read the rendered pixels";
             return false;
@@ -337,6 +408,11 @@ Renderer::Renderer() = default;
 Renderer::~Renderer() { shutdown(); }
 
 void Renderer::prepare_window() {
+#if defined(__EMSCRIPTEN__)
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+#else
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
 #if defined(__APPLE__)
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
@@ -345,6 +421,7 @@ void Renderer::prepare_window() {
 #else
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+#endif
 #endif
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
 }

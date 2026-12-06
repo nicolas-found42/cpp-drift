@@ -30,6 +30,15 @@
 #include "renderer.hpp"
 #endif
 #include "window_smoke.hpp"
+#if defined(__EMSCRIPTEN__)
+#include <emscripten.h>
+
+// Asyncify keeps the shared SDL session and frame state alive across browser frames.
+EM_ASYNC_JS(void, wait_for_browser_frame, (), {
+    await new Promise(resolve => requestAnimationFrame(resolve));
+});
+#endif
+
 
 namespace {
 
@@ -779,6 +788,9 @@ int run_game(const app::Options& options) {
     };
 
     while (running) {
+#if defined(__EMSCRIPTEN__)
+        wait_for_browser_frame();
+#endif
         // One autorelease pool per frame: drawables, render pass descriptors and command
         // buffers handed out autoreleased by Metal are drained here every iteration.
         [[maybe_unused]] gfx::FrameScope frame_scope;
@@ -1051,6 +1063,9 @@ int run_game(const app::Options& options) {
             } else if (!renderer.render(rf)) {
                 SDL_Delay(4);  // no drawable: don't spin
             }
+#if defined(__EMSCRIPTEN__)
+            if (renderer.gpu_errors() != 0) throw std::runtime_error("WebGL failed to render the game");
+#endif
         } else {
             SDL_Delay(16);  // the window has no drawable area yet
         }
