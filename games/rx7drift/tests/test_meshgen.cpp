@@ -139,8 +139,19 @@ TEST_CASE(geometry, fd3s_kouki_taillights_exhaust_and_popups_match_spec) {
             if (v.pz < -0.30f) ++left_exhaust_verts;
         }
     }
+    // Kouki layout (Mazda Brand Space Spirit R, straight rear): per side the outer round lamp
+    // is the amber turn signal and the two inboard ones are red tail/brake.
+    float min_rear_amber_abs_z = 10.0f;
+    for (const gfx::Vertex& v : body) {
+        if (static_cast<int>(v.mat + 0.5f) == static_cast<int>(gfx::mat::ReflectorAmber) &&
+            v.px < -1.70f) {
+            min_rear_amber_abs_z = std::min(min_rear_amber_abs_z, std::abs(v.pz));
+        }
+    }
     CHECK(tail_verts > 0);
-    CHECK(max_tail_abs_z < 0.60f);  // red tail rings sit inboard of outermost 0.630 m amber turns
+    CHECK_MSG(max_tail_abs_z < min_rear_amber_abs_z,
+              "red tail lamps reach |z| %.3f, outboard of the amber turn lamps at %.3f",
+              max_tail_abs_z, min_rear_amber_abs_z);
     CHECK(chmsl_verts > 0);
     CHECK(reverse_verts > 0);
     CHECK(right_exhaust_verts > 0);
@@ -170,19 +181,46 @@ TEST_CASE(geometry, fd3s_kouki_taillights_exhaust_and_popups_match_spec) {
         gfx::translate({gfx::kHeadlightHingeX, gfx::kHeadlightHingeY, gfx::kHeadlightHingeZ});
     const gfx::M4 open_xf = closed_xf * gfx::rotate_z(gfx::kHeadlightOpenRad);
     float closed_min_y = 10.0f, closed_max_y = -10.0f;
-    float open_lens_max_y = -10.0f;
+    float lid_min_x = 10.0f, lid_max_x = -10.0f, lid_min_z = 10.0f, lid_max_z = -10.0f;
+    float lens_min_y = 10.0f, lens_max_x = -10.0f, lens_min_z = 10.0f, lens_max_z = -10.0f;
     for (const gfx::Vertex& v : pod) {
         const gfx::V3 pc = closed_xf.transform_point({v.px, v.py, v.pz});
         closed_min_y = std::min(closed_min_y, pc.y);
         closed_max_y = std::max(closed_max_y, pc.y);
+        lid_min_x = std::min(lid_min_x, pc.x);
+        lid_max_x = std::max(lid_max_x, pc.x);
+        lid_min_z = std::min(lid_min_z, pc.z);
+        lid_max_z = std::max(lid_max_z, pc.z);
         if (static_cast<int>(v.mat + 0.5f) == static_cast<int>(gfx::mat::HeadLamp)) {
             const gfx::V3 po = open_xf.transform_point({v.px, v.py, v.pz});
-            open_lens_max_y = std::max(open_lens_max_y, po.y);
+            lens_min_y = std::min(lens_min_y, po.y);
+            lens_max_x = std::max(lens_max_x, po.x);
+            lens_min_z = std::min(lens_min_z, po.z);
+            lens_max_z = std::max(lens_max_z, po.z);
         }
     }
-    CHECK(closed_min_y > 0.45f);     // closed housing stays inside nose above bumper floor
-    CHECK(closed_max_y < 0.79f);     // closed lid sits flush with sloping front fender
-    CHECK(open_lens_max_y > 0.74f);  // raised headlamp lens clears fender crest cleanly
+    // Body paint in a 40 mm ring around the closed lid's planform, and directly ahead of the
+    // raised lens across its width.
+    float ring_max_y = -10.0f, ahead_max_y = -10.0f;
+    for (const gfx::Vertex& v : body) {
+        if (static_cast<int>(v.mat + 0.5f) != static_cast<int>(gfx::mat::Paint)) continue;
+        const bool in_lid = v.px >= lid_min_x && v.px <= lid_max_x && v.pz >= lid_min_z &&
+                            v.pz <= lid_max_z;
+        const bool near_lid = v.px >= lid_min_x - 0.04f && v.px <= lid_max_x + 0.04f &&
+                              v.pz >= lid_min_z - 0.04f && v.pz <= lid_max_z + 0.04f;
+        if (near_lid && !in_lid) ring_max_y = std::max(ring_max_y, v.py);
+        if (v.px >= lens_max_x && v.px < lens_max_x + 0.06f && v.pz >= lens_min_z &&
+            v.pz <= lens_max_z) {
+            ahead_max_y = std::max(ahead_max_y, v.py);
+        }
+    }
+    CHECK(closed_min_y > 0.45f);  // closed housing stays inside nose above bumper floor
+    // Closed lid is flush with the fender crest around it: neither proud of it nor sunk.
+    CHECK_MSG(std::abs(closed_max_y - ring_max_y) < 0.008f,
+              "closed lid top %.4f vs surrounding fender %.4f", closed_max_y, ring_max_y);
+    // Raised lamp clears the nose: the lens's lowest point is above the body just ahead of it.
+    CHECK_MSG(lens_min_y > ahead_max_y + 0.02f, "raised lens min y %.4f vs nose ahead %.4f",
+              lens_min_y, ahead_max_y);
 
     // Full-lock (+/-VehicleParams::max_steer, 0.72 rad) steered front 235 mm tire must clear the
     // recessed inner wheel-well wall.
@@ -214,10 +252,10 @@ TEST_CASE(geometry, fd3s_kouki_taillights_exhaust_and_popups_match_spec) {
               max_front_well_inner_z, min_steered_z);
 
     // Rear license plate "FD3S" text vertices must be symmetrically centered around z = 0.
+    // The plate's green lettering is the only colour of its kind on the rear half of the car.
     float plate_min_z = 10.0f, plate_max_z = -10.0f;
     for (const gfx::Vertex& v : body) {
-        if (v.px < -2.02f && v.py > 0.28f && v.py < 0.46f && std::abs(v.pz) < 0.16f &&
-            v.g > 0.18f && v.r < 0.08f) {
+        if (v.px < 0.0f && v.g > 0.18f && v.r < 0.08f && v.b < 0.12f) {
             plate_min_z = std::min(plate_min_z, v.pz);
             plate_max_z = std::max(plate_max_z, v.pz);
         }
