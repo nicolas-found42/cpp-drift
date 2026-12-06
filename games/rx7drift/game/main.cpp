@@ -432,13 +432,37 @@ int run_headless_capture(const std::string& out_dir) {
     hdt.boost = dc.boost;
     hdt.gear = dc.gear;
     hdt.drift_angle = sim.score().angle_deg;
+    hdt.slip_deg = std::copysign(sim.score().angle_deg, drift::body_slip_angle(dc));
     hdt.drifting = sim.score().drifting;
     hdt.combo = sim.score().combo;
+    hdt.multiplier = sim.score().multiplier;
+    hdt.best = sim.score().combo;
+    hdt.links = 1;  // the scripted run is a single drift: show the chain line as well
+    hdt.accel_long_g = dc.accel_long / 9.81;
+    hdt.accel_lat_g = dc.accel_lat / 9.81;
+    hdt.load_ref_n = sim.params().mass * 9.81 / 4.0;
     hdt.show_telemetry = true;
     fill_telemetry(hdt, dc);
     gfx::build_hud(hud_tele, hdt, 1280, 720);
     ok = ok && capture("15_drift_telemetry.ppm", 1280, 720, dc, deye, dlook, 1.14f, 1.0f, 0, 3.0f,
                        &dskids.vertices(), &dsmoke.vertices(), &hud_tele);
+
+    // Same drift paused, clipping a pillar, with the assist on and no audio device.
+    gfx::HudBatch hud_pause;
+    gfx::HudState hpa = hdt;
+    hpa.show_telemetry = false;
+    hpa.near_pillar = true;
+    gfx::HudBatch hud_clip;
+    gfx::build_hud(hud_clip, hpa, 1280, 720);
+    ok = ok && capture("15b_drift_pillar_clip.ppm", 1280, 720, dc, deye, dlook, 1.14f, 1.0f, 0, 3.0f,
+                       &dskids.vertices(), &dsmoke.vertices(), &hud_clip);
+    hpa.paused = true;
+    hpa.assist = true;
+    hpa.audio_available = false;
+    hpa.handbrake = true;
+    gfx::build_hud(hud_pause, hpa, 1280, 720);
+    ok = ok && capture("15c_paused_assist.ppm", 1280, 720, dc, deye, dlook, 1.14f, 1.0f, 0, 3.0f,
+                       &dskids.vertices(), &dsmoke.vertices(), &hud_pause);
 
     // Full throttle from the spawn, then a lift at high revs: overrun flames at the twin tips.
     sim.reset();
@@ -567,14 +591,28 @@ int main(int argc, char** argv) {
     int pending_shift = 0;
     bool pending_toggle_auto = false;
     float impact_flash = 0.0f;
+    double best_this_session = 0.0;  // survives R; BEST rises live with the running combo
+    double banked_points = 0.0;
+    double banked_at = -1e9;
+    double last_total = 0.0;
+    gfx::HudLayout hud_layout{};
     double fps_avg = 60.0;
     double elapsed = 0.0;
     const Uint64 freq = SDL_GetPerformanceFrequency();
     Uint64 last = SDL_GetPerformanceCounter();
 
     std::printf("RX-7 garage drift — W/S throttle/brake, A/D steer, SPACE handbrake, SHIFT clutch, "
-                "R reset, M mute, C camera, L lights, K paint, V diff, Q/E shift, T auto/manual, "
-                "P pause, F fullscreen, H help\n");
+                "R reset, M mute, C camera, L lights, K paint, V diff, B engine map, X assist, "
+                "Q/E shift, T auto/manual, P/Esc pause, F fullscreen, H help, Cmd+Q quit\n");
+
+    auto reset_run = [&] {
+        sim.reset();
+        skids.clear();
+        smoke.clear();
+        flames.clear();
+        camera.snap();
+    };
+    auto toggle_assist = [&] { sim.set_stability_assist(sim.params().stability_assist > 0.0 ? 0.0 : 1.0); };
 
     while (running) {
         // One autorelease pool per frame: drawables, render pass descriptors and command
@@ -586,8 +624,35 @@ int main(int argc, char** argv) {
             switch (e.type) {
                 case SDL_QUIT: running = false; break;
                 case SDL_WINDOWEVENT:
-                    if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) paused = true;
+                    if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+                        // Keys held while focus leaves never send their key-up: drop them, and
+                        // let the clock forget the time spent away.
+                        paused = true;
+                        SDL_ResetKeyboard();
+                        clock.reset();
+                    }
                     break;
+                case SDL_MOUSEBUTTONDOWN: {
+                    if (e.button.button != SDL_BUTTON_LEFT) break;
+                    int ww = 0;
+                    int wh = 0;
+                    int pw = 0;
+                    int ph = 0;
+                    SDL_GetWindowSize(window, &ww, &wh);
+                    SDL_Metal_GetDrawableSize(window, &pw, &ph);
+                    if (ww <= 0 || wh <= 0) break;
+                    // Clicks arrive in window points; the HUD is laid out in drawable pixels.
+                    const float px = static_cast<float>(e.button.x) * static_cast<float>(pw) / static_cast<float>(ww);
+                    const float py = static_cast<float>(e.button.y) * static_cast<float>(ph) / static_cast<float>(wh);
+                    switch (gfx::hud_hit(hud_layout, px, py)) {
+                        case gfx::HudButton::Mute: audio.toggle_mute(); break;
+                        case gfx::HudButton::Reset: reset_run(); break;
+                        case gfx::HudButton::Pause: paused = !paused; break;
+                        case gfx::HudButton::Camera: camera.cycle(); break;
+                        default: break;
+                    }
+                    break;
+                }
                 case SDL_CONTROLLERDEVICEADDED:
                     if (pad.pad == nullptr) pad.pad = SDL_GameControllerOpen(e.cdevice.which);
                     break;
@@ -601,13 +666,7 @@ int main(int argc, char** argv) {
                 case SDL_CONTROLLERBUTTONDOWN:
                     switch (e.cbutton.button) {
                         case SDL_CONTROLLER_BUTTON_Y: camera.cycle(); break;
-                        case SDL_CONTROLLER_BUTTON_B:
-                            sim.reset();
-                            skids.reset_tracking();
-                            smoke.clear();
-                            flames.clear();
-                            camera.snap();
-                            break;
+                        case SDL_CONTROLLER_BUTTON_B: reset_run(); break;
                         case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: pending_shift = -1; break;
                         case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: pending_shift = 1; break;
                         case SDL_CONTROLLER_BUTTON_BACK: audio.toggle_mute(); break;
@@ -618,17 +677,18 @@ int main(int argc, char** argv) {
                 case SDL_KEYDOWN:
                     if (e.key.repeat != 0) break;
                     switch (e.key.keysym.sym) {
-                        case SDLK_ESCAPE: running = false; break;
-                        case SDLK_r:
-                            sim.reset();
-                            skids.reset_tracking();
-                            smoke.clear();
-                            flames.clear();
-                            camera.snap();
-                            break;
+                        case SDLK_ESCAPE: paused = !paused; break;
+                        case SDLK_r: reset_run(); break;
                         case SDLK_m: audio.toggle_mute(); break;
                         case SDLK_c: camera.cycle(); break;
-                        case SDLK_q: pending_shift = -1; break;
+                        case SDLK_q:
+                            if ((e.key.keysym.mod & (KMOD_GUI | KMOD_CTRL)) != 0) {
+                                running = false;
+                            } else {
+                                pending_shift = -1;
+                            }
+                            break;
+                        case SDLK_x: toggle_assist(); break;
                         case SDLK_e: pending_shift = 1; break;
                         case SDLK_t: pending_toggle_auto = true; break;
                         case SDLK_p: paused = !paused; break;
@@ -744,12 +804,30 @@ int main(int argc, char** argv) {
             hud_state.combo = sc.combo;
             hud_state.multiplier = sc.multiplier;
             hud_state.total = sc.total;
-            hud_state.best = sc.best_combo;
+            best_this_session = gfx::session_best(best_this_session, sc.best_combo, sc.combo);
+            if (sc.total > last_total) {
+                banked_points = sc.total - last_total;
+                banked_at = elapsed;
+            }
+            last_total = sc.total;
+            hud_state.best = best_this_session;
             hud_state.drift_angle = sc.angle_deg;
+            hud_state.slip_deg = std::copysign(sc.angle_deg, drift::body_slip_angle(car));
             hud_state.drifting = sc.drifting;
+            hud_state.near_pillar = sc.near_pillar;
+            hud_state.scraping = sc.scraping;
+            hud_state.links = sc.links;
+            hud_state.banked = banked_points;
+            hud_state.banked_age = elapsed - banked_at;
+            hud_state.assist = vp.stability_assist > 0.0;
+            hud_state.handbrake = car.handbrake > 0.5;
+            hud_state.accel_long_g = car.accel_long / 9.81;
+            hud_state.accel_lat_g = car.accel_lat / 9.81;
+            hud_state.load_ref_n = vp.mass * 9.81 / 4.0;
             hud_state.fps = fps_avg;
             hud_state.physics_hz = static_cast<int>(drift::Simulation::kHz);
-            hud_state.muted = audio.muted() || !audio.is_open();
+            hud_state.muted = audio.muted();
+            hud_state.audio_available = audio.is_open();
             hud_state.paused = paused;
             hud_state.controller = pad.pad != nullptr;
             hud_state.impact_flash = impact_flash;
@@ -759,7 +837,7 @@ int main(int argc, char** argv) {
             hud_state.paint_name = kFactoryPaints[paint_index].name;
             hud_state.diff_name = drift::diff_name(vp.diff.type);
             hud_state.engine_map_name = drift::engine_map_name(vp.engine.map);
-            gfx::build_hud(hud, hud_state, static_cast<std::uint32_t>(dw), static_cast<std::uint32_t>(dh));
+            hud_layout = gfx::build_hud(hud, hud_state, static_cast<std::uint32_t>(dw), static_cast<std::uint32_t>(dh));
 
             const float time_s = static_cast<float>(std::fmod(elapsed, 3600.0));
             const gfx::RenderFrame rf = populate_render_frame(

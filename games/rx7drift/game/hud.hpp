@@ -40,10 +40,19 @@ struct HudState {
     double total{0};
     double best{0};
     double drift_angle{0};
+    double slip_deg{0};      ///< signed body slip, deg (+ = velocity left of the nose, tail out left)
     bool drifting{false};
+    bool near_pillar{false}; ///< "PILLAR CLIP" bonus running
+    bool scraping{false};    ///< touching something: the slide earns nothing
+    int links{0};            ///< drifts chained into the running combo
+    double banked{0};        ///< points of the last combo that banked
+    double banked_age{1e9};  ///< seconds since it banked
     double fps{0};
     int physics_hz{240};
     bool muted{false};
+    bool audio_available{true};  ///< false: no audio device (shown as AUDIO OFF, not MUTED)
+    bool assist{false};          ///< arcade stability assist on
+    bool handbrake{false};
     bool paused{false};
     bool show_help{true};
     bool controller{false};
@@ -55,6 +64,9 @@ struct HudState {
     double steer_angle{0};   ///< road-wheel angle, rad (+ left)
     double yaw_rate{0};      ///< rad/s (+ left)
     double forward_speed{0}; ///< m/s along the heading (negative when reversing)
+    double accel_long_g{0};  ///< body-frame acceleration in g (+ forward)
+    double accel_lat_g{0};   ///< (+ left)
+    double load_ref_n{3500}; ///< static per-wheel load: pads read green here, red at 1.7x
     const char* camera_name{"CHASE"};
     const char* paint_name{"VINTAGE RED"};
     const char* diff_name{"2-WAY LSD"};
@@ -72,10 +84,48 @@ public:
     static float text_width(const std::string& s, float scale);
 };
 
+struct HudRect {
+    float x{0}, y{0}, w{0}, h{0};
+    bool visible() const { return w > 0.0f && h > 0.0f; }
+    bool contains(float px, float py) const {
+        return visible() && px >= x && px < x + w && py >= y && py < y + h;
+    }
+    bool overlaps(const HudRect& o) const {
+        return visible() && o.visible() && x < o.x + o.w && o.x < x + w && y < o.y + o.h &&
+               o.y < y + h;
+    }
+};
+
+enum class HudButton { Mute = 0, Reset, Pause, Camera, Count, None = Count };
+
+/// Where every HUD element sits for a given state and drawable size. build_hud draws into
+/// exactly these rects; tests check them for bounds and overlaps, main hit-tests clicks.
+struct HudLayout {
+    float u{1};  ///< font pixel size
+    float m{6};  ///< margin
+    HudRect score, telemetry, status, chassis, tach, help, banner, pause;
+    std::array<HudRect, static_cast<std::size_t>(HudButton::Count)> buttons{};
+    std::vector<std::string> help_lines;
+    std::string banner_title, banner_line;
+    Rgba banner_colour{1, 1, 1, 1};
+    float banner_scale{1};
+    /// Every element that must not overlap another (the pause panel is a modal overlay).
+    std::vector<HudRect> panels() const;
+};
+
 /// UI scale for a drawable of w x h pixels: integer font-pixel size that keeps the HUD legible
 /// on a 1x display, unchanged in physical size on Retina, and inside narrow windows.
 int hud_scale(std::uint32_t w, std::uint32_t h);
 
-void build_hud(HudBatch& batch, const HudState& s, std::uint32_t w, std::uint32_t h);
+HudLayout hud_layout(const HudState& s, std::uint32_t w, std::uint32_t h);
+
+/// Builds the HUD and returns the layout it used.
+HudLayout build_hud(HudBatch& batch, const HudState& s, std::uint32_t w, std::uint32_t h);
+
+/// The button under a drawable-pixel position, or HudButton::None.
+HudButton hud_hit(const HudLayout& layout, float x, float y);
+
+/// The best combo of the session: survives a reset and counts a running combo live.
+double session_best(double previous, double best_combo, double running_combo);
 
 }  // namespace gfx

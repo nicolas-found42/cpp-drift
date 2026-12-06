@@ -49,22 +49,35 @@ come in as SYSTEM includes.
 | T | toggle auto / manual | |
 | V | cycle rear differential (2-Way LSD / 1.5-Way / OEM Torsen / Spool) | |
 | B | engine map: light street tune (~325 PS, default) / factory Series 8 (280 PS, 314 N·m) | |
-| R | reset to spawn | B |
+| R | reset to spawn and wipe the skid marks (the session's BEST is kept) | B |
 | M | mute (click-free ramp) | Back |
 | C | camera: chase (pulls back with speed) / low / wide / bonnet / TV / orbit | Y |
 | L | headlights (animated pop-up pods) | |
 | K | cycle factory FD3S paint (Vintage Red / Yellow / Blue / White / Black) | |
-| P | pause (also pauses automatically on focus loss) | Start |
+| P / Esc | pause (also pauses automatically on focus loss) | Start |
 | F | fullscreen | |
 | G | telemetry: per-tyre load, grip use and slip angle; LSD torque; steering / countersteer | |
+| X | arcade stability assist: resists slip past 35° and caps yaw rate (off by default) | |
 | H | hide or show help | |
-| Esc | quit | |
+| Cmd+Q / Ctrl+Q | quit | |
+| mouse | the MUTE / RESET / PAUSE / CAMERA buttons under the score | |
 
 **Drifting:** in 1st or 2nd gear, initiate with power-over, a handbrake pull (auto-declutches so
 you can stay on throttle), a `Shift` clutch-kick, trail-braking, or a Scandinavian flick. Hold the
 angle by modulating throttle and counter-steering (41.3° drift lock with SAT/caster-weighted
 self-alignment `VehicleParams::countersteer_assist` and direct analog stick steering). Press `V`
 to compare the default 2-Way LSD against 1.5-Way LSD, OEM Torsen T-1, and welded spool.
+
+**Scoring:** the combo grows with slip angle × speed and a multiplier that rises 0.5× every 2 s of
+unbroken drift (to 5×). Drifting with 1.5 m or less between the car and a pillar is a **pillar
+clip**: the combo and multiplier build 1.65× faster. Touching a wall, pillar or barrier pauses the
+score; a hard hit cancels it. Catching the next drift within 1.2 s links it into the same combo;
+otherwise it banks into TOTAL. BEST keeps the session's best combo across resets.
+
+**HUD:** score panel with a signed slip gauge (fills toward the side the tail hangs out), a centre
+banner (DRIFT / PILLAR CLIP / SCRAPING / LINK IT / banked points), load pads per tyre and a G-ball
+above the tachometer, a HANDBRAKE light, and AUDIO OFF when there is no audio device (MUTED is the
+`M` key).
 
 ## Layout
 
@@ -99,7 +112,8 @@ game/      rx7drift executable
                   Spirit R BBS wheels, 314 mm rotors, Spirit R calipers and the shadow quad
   meshgen         Tokyo B2F garage (troffers, HVAC ducts, grates, convex mirrors, JIS exit
                   signage) and decals
-  hud             5x7 bitmap-font HUD, integer-scaled from the drawable's pixel size
+  hud             5x7 bitmap-font HUD laid out in rects (bounds- and overlap-tested at 17 sizes,
+                  hit-tested for clicks), integer-scaled from the drawable's pixel size
   audio           SDL audio callback: two-rotor pulse synthesis, exhaust resonances, overrun pops,
                   limiter, sequential-turbo whistle and blow-off, tyre screech, impact thuds
   camera          chase, low, wide, bonnet, TV and orbit rig; chase cameras clip their sight
