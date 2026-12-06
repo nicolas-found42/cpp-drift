@@ -1244,7 +1244,7 @@ std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
         add_wheel_arch_and_well(mb, ar, kArchRadiusRear, sz, 0.500f, af, ar, paint, trim);
 
         // ---- 4. Recessed dark extraction mesh tucked inside the stamped fender D-scoop ------
-        // Plus authentic JDM oval amber fender repeater & triangular Spirit R shield badge.
+        // Plus authentic JDM oval amber fender repeater & Spirit R shield badge.
         {
             // Dark air-exit duct mouth laid on the scoop's deep forward wall, 1 mm proud of it.
             constexpr int kDuctSegs = 10;
