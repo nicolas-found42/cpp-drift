@@ -26,6 +26,7 @@ struct FrameUniforms {
     float4 extra;        // x = reverse glow (0..1), y = open air (0/1), z = reserved, w = reserved
     float4 paint_color;  // rgb linear body paint base, w = base metallic (0..1)
     float4 lights[20];   // xyz position, w = intensity
+    float4 light_colors[20];  // rgb tint per light, w unused
 };
 
 struct ObjectUniforms {
@@ -927,12 +928,10 @@ fragment float4 scene_fs(VOut in [[stage_in]],
         float3 diff_acc = (c_diff / kPi) * (hemi * ao * 2.9);
         float3 spec_acc = float3(0.0);
 
-        // 20 nearest 1.2 m fluorescent tube area lights (cooler ~4600K commercial tint).
-        // On the roof deck the post-top LED heads run warmer (~3500K).
-        const float3 tube_color = open_air ? float3(1.00, 0.90, 0.76) : float3(0.92, 0.98, 1.00);
+        // 20 nearest 1.2 m tube area lights, each with its own tint (see light_rgb in main.cpp).
         const int count = clamp(int(fu.params.x + 0.5), 0, 20);
         for (int i = 0; i < count; ++i) {
-            eval_tube_light(P, N, V, R_surf, fu.lights[i].xyz, fu.lights[i].w, tube_color,
+            eval_tube_light(P, N, V, R_surf, fu.lights[i].xyz, fu.lights[i].w, fu.light_colors[i].rgb,
                             c_diff, f0, alpha, clearcoat, cc_alpha, diff_acc, spec_acc);
         }
 

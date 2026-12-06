@@ -3,6 +3,7 @@
 // walls, paint, lights).
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -27,6 +28,9 @@ struct Obstacle {
     ObstacleKind kind{ObstacleKind::Pillar};
 };
 
+/// Colour family of a light fixture; the renderer picks the actual tint.
+enum class LightTone : std::uint8_t { Cool, Warm };
+
 /// The playable levels, in the order the level key cycles through them.
 enum class Level : std::uint8_t { TokyoB2, OpenDeck, Count };
 
@@ -45,6 +49,7 @@ struct Garage {
     std::vector<Wall> walls;
     std::vector<Marking> markings;
     std::vector<Vec2> lights;  ///< light fixture positions (x, y on plan)
+    std::vector<LightTone> light_tones;  ///< one per light; a missing entry reads as Cool
     Vec2 spawn_pos{};
     double spawn_yaw{0.0};
     bool surface_variation{false};  ///< enable B2F epoxy stall & damp sheen grip map
@@ -65,6 +70,9 @@ Level next_level(Level level) noexcept;
 
 /// Short display name for the HUD ("B2 GARAGE", "ROOF DECK").
 const char* level_name(Level level) noexcept;
+
+/// Tone of light `i` (Cool when the layout gives none).
+LightTone light_tone(const Garage& g, std::size_t i) noexcept;
 
 /// Deterministic floor grip multiplier at world plan coordinates (1.0 on uniform test pads;
 /// slightly lower in smooth painted parking bays and damp epoxy sheen patches in Tokyo B2F).

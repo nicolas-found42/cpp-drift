@@ -430,13 +430,18 @@ TEST_CASE(geometry, the_roof_deck_matches_its_collision_world_and_has_no_ceiling
     for (std::size_t i = 0; i < g.lights.size(); ++i) {
         const gfx::V3 c = gfx::from_plan(g.lights[i].x, g.lights[i].y, lamp_h);
         const float want = i == 13 ? gfx::mat::Flicker : gfx::mat::Emissive;
+        const gfx::Color lens = gfx::lamp_rgb(drift::light_tone(g, i));
         int lit = 0;
+        int wrong_tone = 0;
         for (const gfx::Vertex& v : deck) {
             if (v.mat == want && std::abs(v.px - c.x) < 0.7f && std::abs(v.pz - c.z) < 0.2f &&
                 v.py > lamp_h && v.py < lamp_h + 0.12f) {
                 ++lit;
+                if (v.r != lens.r || v.g != lens.g || v.b != lens.b) ++wrong_tone;
             }
         }
         CHECK_MSG(lit > 0, "light %zu has no lamp head", i);
+        // The lens glows in the tone of the light the shader casts from it.
+        CHECK_MSG(wrong_tone == 0, "light %zu: lens colour is not its tone's", i);
     }
 }

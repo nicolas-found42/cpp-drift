@@ -20,7 +20,7 @@ namespace gfx {
 
 inline constexpr int kMaxLights = 20;
 
-/// Matches `struct FrameUniforms` in MSL (496 bytes).
+/// Matches `struct FrameUniforms` in MSL (816 bytes).
 struct alignas(16) FrameUniforms {
     float view_proj[16];
     float camera_pos[4];
@@ -31,8 +31,9 @@ struct alignas(16) FrameUniforms {
     float extra[4];
     float paint_color[4];
     float lights[kMaxLights][4];
+    float light_colors[kMaxLights][4];  ///< linear rgb tint per light, w unused
 };
-static_assert(sizeof(FrameUniforms) == 496, "FrameUniforms must match MSL");
+static_assert(sizeof(FrameUniforms) == 816, "FrameUniforms must match MSL");
 
 /// Matches `struct ObjectUniforms` in MSL (80 bytes).
 struct alignas(16) ObjectUniforms {

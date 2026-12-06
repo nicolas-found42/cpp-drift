@@ -115,14 +115,18 @@ Garage make_open_deck() {
         for (const double y : {-23.0, 23.0}) {
             g.obstacles.push_back({OBB{{x, y}, post_half, 0.0}, ObstacleKind::Pillar});
             g.lights.push_back({x, y});
+            g.light_tones.push_back(LightTone::Warm);
         }
     }
+    // The newer median fittings and the mast run cool white against the warm parapet rows.
     for (const double x : {-26.6, -9.4, 9.4, 26.6}) {
         g.obstacles.push_back({OBB{{x, 0.0}, post_half, 0.0}, ObstacleKind::Pillar});
         g.lights.push_back({x, 0.0});
+        g.light_tones.push_back(LightTone::Cool);
     }
     g.obstacles.push_back({OBB{{0.0, 0.0}, {0.3, 0.3}, 0.0}, ObstacleKind::Pillar});
     g.lights.push_back({0.0, 0.0});
+    g.light_tones.push_back(LightTone::Cool);
 
     // ---- deck paint ------------------------------------------------------------------------
     auto line = [&g](Vec2 a, Vec2 b, PaintColor c, double w = 0.12) {
@@ -180,6 +184,10 @@ Level next_level(Level level) noexcept {
     const auto n = static_cast<std::uint8_t>(Level::Count);
     const auto i = static_cast<std::uint8_t>(level);
     return static_cast<Level>(i + 1u < n ? i + 1u : 0u);
+}
+
+LightTone light_tone(const Garage& g, std::size_t i) noexcept {
+    return i < g.light_tones.size() ? g.light_tones[i] : LightTone::Cool;
 }
 
 const char* level_name(Level level) noexcept {

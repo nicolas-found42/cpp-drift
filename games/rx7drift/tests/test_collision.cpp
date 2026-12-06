@@ -357,6 +357,18 @@ TEST_CASE(collision, the_roof_deck_layout_is_consistent) {
         }
         CHECK_MSG(on_post, "a lamp head floats free of any post");
     }
+    // Warm heads line the parapets; the median posts and the mast run cool.
+    CHECK(g.light_tones.size() == g.lights.size());
+    int warm = 0;
+    for (std::size_t i = 0; i < g.lights.size(); ++i) {
+        const bool parapet_row = std::abs(g.lights[i].y) > 20.0;
+        CHECK(light_tone(g, i) == (parapet_row ? LightTone::Warm : LightTone::Cool));
+        warm += light_tone(g, i) == LightTone::Warm ? 1 : 0;
+    }
+    CHECK(warm == 14);
+    // B2 gives no tones: every tube reads cool, as does any index past the end.
+    const Garage b2 = make_tokyo_garage();
+    for (std::size_t i = 0; i < b2.lights.size() + 2; ++i) CHECK(light_tone(b2, i) == LightTone::Cool);
     // The paint stays on the deck, and the drift ring circles the mast without touching it.
     for (const Marking& m : g.markings) {
         for (const Vec2& p : {m.a, m.b}) {

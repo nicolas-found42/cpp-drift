@@ -524,8 +524,8 @@ std::vector<Vertex> build_garage(const drift::Garage& g) {
 
     // Flared industrial double-tube FL40S fluorescent troffers (below beam level, zero intersect).
     const Color enamel_white{0.58f, 0.60f, 0.62f};
-    const Color tube_cool{0.94f, 0.99f, 1.00f};
     for (std::size_t i = 0; i < g.lights.size(); ++i) {
+        const Color tube = lamp_rgb(drift::light_tone(g, i));
         const V3 c = from_plan(g.lights[i].x, g.lights[i].y, 0.0f);
         // Upper ballast spine + flared angled sheet-metal reflector wings.
         mb.box({c.x, 2.81f, c.z}, {0.63f, 0.022f, 0.075f}, dark_steel, mat::Metal);
@@ -541,8 +541,8 @@ std::vector<Vertex> build_garage(const drift::Garage& g) {
         }
         // Twin cylindrical 1.2 m fluorescent tubes (fixture 13 uses flickering ballast material).
         const float m = (i == 13) ? mat::Flicker : mat::Emissive;
-        mb.tube({c.x, 2.730f, c.z - 0.048f}, {1, 0, 0}, {0, 1, 0}, 0.017f, 0.595f, 8, tube_cool, m);
-        mb.tube({c.x, 2.730f, c.z + 0.048f}, {1, 0, 0}, {0, 1, 0}, 0.017f, 0.595f, 8, tube_cool, m);
+        mb.tube({c.x, 2.730f, c.z - 0.048f}, {1, 0, 0}, {0, 1, 0}, 0.017f, 0.595f, 8, tube, m);
+        mb.tube({c.x, 2.730f, c.z + 0.048f}, {1, 0, 0}, {0, 1, 0}, 0.017f, 0.595f, 8, tube, m);
         for (const float dx : {-0.50f, 0.50f}) {
             mb.box({c.x + dx, 3.01f, c.z}, {0.008f, 0.18f, 0.008f}, galv, mat::Metal);
         }
@@ -675,11 +675,10 @@ std::vector<Vertex> build_open_deck(const drift::Garage& g) {
         mb.tube({c.x, 0.5f * (0.96f + lamp_h + 0.1f), c.z}, {0, 1, 0}, {1, 0, 0}, r,
                 0.5f * (lamp_h + 0.1f - 0.96f), 10, galv, mat::Metal);
     }
-    const Color led{0.95f, 0.86f, 0.70f};
     for (std::size_t i = 0; i < g.lights.size(); ++i) {
         const V3 c = from_plan(g.lights[i].x, g.lights[i].y, 0.0f);
         mb.box({c.x, lamp_h + 0.16f, c.z}, {0.66f, 0.07f, 0.17f}, dark_steel, mat::Metal);
-        mb.box({c.x, lamp_h + 0.08f, c.z}, {0.56f, 0.012f, 0.11f}, led,
+        mb.box({c.x, lamp_h + 0.08f, c.z}, {0.56f, 0.012f, 0.11f}, lamp_rgb(drift::light_tone(g, i)),
                i == 13 ? mat::Flicker : mat::Emissive);
     }
 

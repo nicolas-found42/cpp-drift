@@ -199,6 +199,11 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
             garage.open_air ? 24.0f : (std::abs(lights[i].y) < 12.0 ? 27.0f : 19.0f);
         rf.frame.lights[n][3] = lane_intensity * static_cast<float>(garage.light_power) *
                                 (i == 13 ? flicker : 1.0f);
+        const gfx::Color tint = gfx::light_rgb(drift::light_tone(garage, i));
+        rf.frame.light_colors[n][0] = tint.r;
+        rf.frame.light_colors[n][1] = tint.g;
+        rf.frame.light_colors[n][2] = tint.b;
+        rf.frame.light_colors[n][3] = 1.0f;
     }
     rf.frame.params[0] = static_cast<float>(count);
     rf.frame.params[1] = static_cast<float>(std::clamp(car.brake, 0.0, 1.0));
