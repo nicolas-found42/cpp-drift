@@ -57,7 +57,8 @@ public:
     }
 
     OBB car_box(const CarState& s) const noexcept {
-        return OBB{s.pos, {params_.half_length, params_.half_width}, s.yaw};
+        return OBB{s.pos + rotate(Vec2{params_.box_center_x, 0.0}, s.yaw),
+                   {params_.half_length, params_.half_width}, s.yaw};
     }
 
     const Garage& garage() const noexcept { return garage_; }

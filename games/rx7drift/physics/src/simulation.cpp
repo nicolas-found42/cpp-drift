@@ -124,7 +124,8 @@ void Simulation::step_dt(const ControlInput& raw, double dt) {
         // Anti-tunneling: test intermediate poses no further apart than kMaxSweepStep (pillars
         // are 0.9 m wide), stop at the first pose in contact and let the resolver push out from
         // the correct side.
-        const double radius = std::hypot(params_.half_length, params_.half_width);
+        const double radius =
+            std::hypot(params_.half_length + std::abs(params_.box_center_x), params_.half_width);
         const double dyaw = wrap_angle(next.yaw - current_.yaw);
         const double travel = length(next.pos - current_.pos) + std::abs(dyaw) * radius;
         const int n = std::clamp(static_cast<int>(std::ceil(travel / kMaxSweepStep)), 1, 512);

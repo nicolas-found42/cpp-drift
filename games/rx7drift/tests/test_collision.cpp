@@ -189,7 +189,9 @@ TEST_CASE(collision, full_speed_pillar_strike_at_fixed_rate_does_not_tunnel) {
             s.step({});
             CHECK(max_penetration(s.garage(), s.car_box(s.state())) < 1e-6);
         }
-        CHECK(s.state().pos.x < 0.0);
+        // Either stopped short of the pillar or deflected around it; a tunnel would carry the
+        // car straight through at its starting lateral offset.
+        CHECK(s.state().pos.x < 0.0 || std::abs(s.state().pos.y - y_off) > 2.0);
     }
 }
 
@@ -286,4 +288,22 @@ TEST_CASE(collision, gentle_wall_scrape_resolves_plastically_without_micro_bounc
     REQUIRE(c.hit);
     apply_contact_impulse(body, c, 0.25, 0.30);
     CHECK_NEAR(body.vel.y, 0.0, 1e-9);  // plastic slide: zero rebound bounce
+}
+
+TEST_CASE(collision, car_box_spans_the_fd3s_overhangs_and_spawns_clear) {
+    // FD3S overhangs: 0.815 m ahead of the front axle, 1.045 m behind the rear axle.
+    const Simulation s;
+    const CarState st{.pos = {3.0, -2.0}, .yaw = 0.0};
+    const OBB box = s.car_box(st);
+    const double front = box.center.x + box.half.x - st.pos.x;
+    const double rear = box.center.x - box.half.x - st.pos.x;
+    CHECK_NEAR(front - kP.cg_to_front, 0.815, 0.01);
+    CHECK_NEAR(-rear - kP.cg_to_rear(), 1.045, 0.01);
+    CHECK_NEAR(box.center.y, st.pos.y, 1e-12);
+    // Facing backwards, the box sits ahead of the CG in world x.
+    const OBB flipped = s.car_box(CarState{.pos = {3.0, -2.0}, .yaw = kPi});
+    CHECK_NEAR(flipped.center.x - 3.0, -kP.box_center_x, 1e-9);
+    // The offset box is still clear of every obstacle and wall at spawn.
+    const Garage& g = s.garage();
+    CHECK(!deepest_contact(g, s.car_box(CarState{.pos = g.spawn_pos, .yaw = g.spawn_yaw})).hit);
 }
