@@ -93,7 +93,7 @@ public:
     void update(const WheelSlide& ws) {
         for (std::size_t w = 0; w < 4; ++w) {
             const float k = ws.intensity[w];
-            const V3 p{ws.contact[w].x, 0.013f, ws.contact[w].z};
+            const V3 p{ws.contact[w].x, gfx::layer::kSkid, ws.contact[w].z};
             if (k > 0.10f) {
                 if (!active_[w]) {
                     active_[w] = true;

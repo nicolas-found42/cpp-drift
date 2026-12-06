@@ -67,6 +67,22 @@ struct Color {
     float r, g, b;
 };
 
+/// Heights (m) of everything laid flat on the floor, bottom to top. Each layer sits at least
+/// 0.5 mm above the one below, which reverse-Z float depth resolves out past 200 m.
+namespace layer {
+inline constexpr float kFloor = 0.0f;
+inline constexpr float kTrenchGrate = 0.004f;  ///< flush drainage grates
+inline constexpr float kPaintWhite = 0.006f;
+inline constexpr float kPaintYellow = 0.0075f;
+inline constexpr float kWheelStop = 0.008f;     ///< painted wheel-stop bars in the bays
+inline constexpr float kPaintRed = 0.009f;
+inline constexpr float kLegend = 0.0105f;       ///< arrows and painted words
+inline constexpr float kSkid = 0.013f;          ///< tyre marks, over all the paint
+/// The stack in order, for tests.
+inline constexpr float kStack[] = {kFloor,     kTrenchGrate, kPaintWhite, kPaintYellow,
+                                   kWheelStop, kPaintRed,    kLegend,     kSkid};
+}  // namespace layer
+
 /// Linear tint of the light a fixture casts: cool ~4600K fluorescent, warm ~3500K LED, pink neon.
 inline Color light_rgb(drift::LightTone tone) {
     switch (tone) {

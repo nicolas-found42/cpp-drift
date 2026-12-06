@@ -3,6 +3,7 @@
 // garage MEP clearance.
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <vector>
 
@@ -331,7 +332,7 @@ TEST_CASE(geometry, garage_overhead_signs_and_grates_respect_clearances) {
         const int m = static_cast<int>(v.mat + 0.5f);
         if (m == static_cast<int>(gfx::mat::TrenchGrate)) {
             ++grate_verts;
-            CHECK_NEAR(v.py, 0.004f, 0.002f);  // strictly flush below paint/skid layers
+            CHECK_NEAR(v.py, gfx::layer::kTrenchGrate, 0.002f);  // strictly flush below paint/skid layers
         }
         if (m == static_cast<int>(gfx::mat::Flicker)) ++flicker_verts;
         // Overhead metallic pipes/ducts/trays (excluding wall/pillar hardware below 2.55 m and
@@ -370,6 +371,32 @@ TEST_CASE(geometry, garage_overhead_signs_and_grates_respect_clearances) {
                           "hanging sign x=%.1f too close to cross-sprinkler x=%.1f", sx, spx);
             }
         }
+    }
+}
+
+TEST_CASE(geometry, floor_layers_stack_in_order_and_depth_tells_them_apart) {
+    const auto& stack = gfx::layer::kStack;
+    const std::size_t n = std::size(stack);
+    CHECK(stack[0] == gfx::layer::kFloor);
+    CHECK(stack[n - 1] == gfx::layer::kSkid);
+    // A chase camera 1.6 m up, looking at the floor 200 m out: the ray through one layer meets
+    // the next one up a little nearer, and float reverse-Z depth must still tell them apart.
+    const gfx::M4 proj = gfx::perspective_reverse_z(1.1f, 16.0f / 9.0f, 0.05f);
+    auto depth = [&](float view_dist) {
+        const float z = -view_dist;
+        return (proj.at(2, 2) * z + proj.at(2, 3)) / (proj.at(3, 2) * z + proj.at(3, 3));
+    };
+    const float eye_h = 1.6f;
+    const float ground = 200.0f;
+    for (std::size_t i = 0; i + 1 < n; ++i) {
+        CHECK_MSG(stack[i + 1] - stack[i] >= 0.0005f - 1e-7f, "layers %zu and %zu are under 0.5 mm apart", i,
+                  i + 1);
+        const float s = (eye_h - stack[i + 1]) / (eye_h - stack[i]);
+        const float lower = depth(ground);
+        const float upper = depth(ground * s);
+        // Reverse-Z: nearer is larger. Demand a few ulps of margin, not a bare inequality.
+        CHECK_MSG(upper > std::nextafter(std::nextafter(lower, 1.0f), 1.0f), "layers %zu/%zu z-fight at %g m", i,
+                  i + 1, static_cast<double>(ground));
     }
 }
 

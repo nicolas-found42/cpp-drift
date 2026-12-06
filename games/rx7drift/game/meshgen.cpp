@@ -153,13 +153,13 @@ namespace {
 // Floor paint: each colour on its own layer (1.5 mm apart) so crossings never z-fight.
 void add_floor_paint(MeshBuilder& mb, const drift::Garage& g) {
     auto layer_height = [](drift::PaintColor c, bool arrow) {
-        if (arrow) return 0.0105f;
+        if (arrow) return layer::kLegend;
         switch (c) {
-            case drift::PaintColor::White: return 0.006f;
-            case drift::PaintColor::Yellow: return 0.0075f;
-            case drift::PaintColor::Red: return 0.009f;
+            case drift::PaintColor::White: return layer::kPaintWhite;
+            case drift::PaintColor::Yellow: return layer::kPaintYellow;
+            case drift::PaintColor::Red: return layer::kPaintRed;
         }
-        return 0.006f;
+        return layer::kPaintWhite;
     };
     auto paint_color = [](drift::PaintColor c) {
         switch (c) {
@@ -255,18 +255,20 @@ std::vector<Vertex> build_garage(const drift::Garage& g) {
                     white, mat::Matte);
             // OBB-safe flush painted wheel-stop bars (1.1 m from north/south walls).
             const Color stop_col{0.72f, 0.52f, 0.06f};
-            mb.quad({x - 0.85f, 0.008f, zN + 1.15f}, {x + 0.85f, 0.008f, zN + 1.15f},
-                    {x + 0.85f, 0.008f, zN + 1.00f}, {x - 0.85f, 0.008f, zN + 1.00f}, stop_col,
+            constexpr float ws = layer::kWheelStop;
+            mb.quad({x - 0.85f, ws, zN + 1.15f}, {x + 0.85f, ws, zN + 1.15f},
+                    {x + 0.85f, ws, zN + 1.00f}, {x - 0.85f, ws, zN + 1.00f}, stop_col,
                     mat::FloorPaint);
-            mb.quad({x - 0.85f, 0.008f, zS - 1.00f}, {x + 0.85f, 0.008f, zS - 1.00f},
-                    {x + 0.85f, 0.008f, zS - 1.15f}, {x - 0.85f, 0.008f, zS - 1.15f}, stop_col,
+            mb.quad({x - 0.85f, ws, zS - 1.00f}, {x + 0.85f, ws, zS - 1.00f},
+                    {x + 0.85f, ws, zS - 1.15f}, {x - 0.85f, ws, zS - 1.15f}, stop_col,
                     mat::FloorPaint);
         }
     }
     // Flush galvanized drainage trench grates (JIS A 5372) across turnaround thresholds.
     for (const float gx : {-34.6f, 34.6f}) {
-        mb.quad({gx - 0.16f, 0.004f, 20.6f}, {gx + 0.16f, 0.004f, 20.6f},
-                {gx + 0.16f, 0.004f, -20.6f}, {gx - 0.16f, 0.004f, -20.6f}, {0.46f, 0.49f, 0.52f},
+        constexpr float gy = layer::kTrenchGrate;
+        mb.quad({gx - 0.16f, gy, 20.6f}, {gx + 0.16f, gy, 20.6f},
+                {gx + 0.16f, gy, -20.6f}, {gx - 0.16f, gy, -20.6f}, {0.46f, 0.49f, 0.52f},
                 mat::TrenchGrate);
     }
     // JIS Z 8210 green/white illuminated EXIT sign (避難口誘導灯: running man + 出口 EXIT).
@@ -574,14 +576,14 @@ std::vector<Vertex> build_garage(const drift::Garage& g) {
     // Glyph "up" points along the direction of travel and "right" is the driver's right, so the
     // legend reads upright on approach (cross(right, up) = +Y keeps it un-mirrored from above).
     const float stop_half = 0.5f * 0.12f * static_cast<float>(font::text_width("STOP"));
-    mb.text("STOP", {-37.6f, 0.0105f, 18.0f - stop_half}, {0, 0, 1}, {1, 0, 0}, 0.12f, white,
+    mb.text("STOP", {-37.6f, layer::kLegend, 18.0f - stop_half}, {0, 0, 1}, {1, 0, 0}, 0.12f, white,
             mat::FloorPaint);  // south lane, travelling +x
-    mb.text("STOP", {37.6f, 0.0105f, -18.0f + stop_half}, {0, 0, -1}, {-1, 0, 0}, 0.12f, white,
+    mb.text("STOP", {37.6f, layer::kLegend, -18.0f + stop_half}, {0, 0, -1}, {-1, 0, 0}, 0.12f, white,
             mat::FloorPaint);  // north lane, travelling -x
     // DRIFT ZONE across the east turnaround, read by drivers swinging north out of the south lane.
     const float dz_px = 0.10f;
     const float dz_w = static_cast<float>(font::text_width("DRIFT ZONE")) * dz_px;
-    mb.text("DRIFT ZONE", {38.3f - 0.5f * dz_w, 0.0105f, 10.2f}, {1, 0, 0}, {0, 0, -1}, dz_px, white,
+    mb.text("DRIFT ZONE", {38.3f - 0.5f * dz_w, layer::kLegend, 10.2f}, {1, 0, 0}, {0, 0, -1}, dz_px, white,
             mat::FloorPaint);
     return mb.verts;
 }
@@ -737,11 +739,11 @@ std::vector<Vertex> build_open_deck(const drift::Garage& g) {
     {
         const float px = 0.16f;
         const float w = static_cast<float>(font::text_width("DRIFT ZONE")) * px;
-        mb.text("DRIFT ZONE", {-0.5f * w, 0.0105f, -2.4f}, {1, 0, 0}, {0, 0, -1}, px, white,
+        mb.text("DRIFT ZONE", {-0.5f * w, layer::kLegend, -2.4f}, {1, 0, 0}, {0, 0, -1}, px, white,
                 mat::FloorPaint);
         const float spx = 0.11f;
         const float sw = static_cast<float>(font::text_width("START")) * spx;
-        const V3 sp = from_plan(g.spawn_pos.x - 2.3, g.spawn_pos.y, 0.0105f);
+        const V3 sp = from_plan(g.spawn_pos.x - 2.3, g.spawn_pos.y, layer::kLegend);
         mb.text("START", {sp.x, sp.y, sp.z - 0.5f * sw}, {0, 0, 1}, {1, 0, 0}, spx, white,
                 mat::FloorPaint);
     }
