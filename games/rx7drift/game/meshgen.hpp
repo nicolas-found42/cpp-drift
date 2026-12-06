@@ -134,8 +134,8 @@ std::vector<Vertex> build_car_glass(const drift::VehicleParams& p);
 /// Baked pop-up pod in hinge-local space (hinge at origin, rotates around +Z); left is the
 /// mirror of the right-hand pod.
 std::vector<Vertex> build_headlight_pod(bool right_side);
-/// MSL declarations of the measured lamp circles and lens, prepended to kShaderSource.
-std::string car_shape_msl_constants();
+/// Shader declarations of the measured lamp circles and lens.
+std::string car_shape_shader_constants(bool glsl);
 /// Wheel centred at the origin, axle along Z; the rim face points to +Z if outer_positive_z.
 std::vector<Vertex> build_wheel(float radius, float width, bool outer_positive_z);
 /// Non-spinning Spirit R brake caliper in hub-local space (steers with wheel, does not spin).

@@ -36,13 +36,19 @@ void release(T*& p) {
 
 }  // namespace
 
-bool Renderer::init(CA::MetalLayer* layer, const drift::Garage& garage,
+bool Renderer::init(SDL_Window* window, const drift::Garage& garage,
                     const drift::VehicleParams& car, std::string& error, bool window_readback) {
-    if (layer == nullptr) {
-        error = "SDL_Metal_GetLayer returned no CAMetalLayer";
+    view_ = SDL_Metal_CreateView(window);
+    if (view_ == nullptr) {
+        error = SDL_GetError();
         return false;
     }
-    layer_ = layer;
+    layer_ = static_cast<CA::MetalLayer*>(SDL_Metal_GetLayer(view_));
+    if (layer_ == nullptr) {
+        error = "SDL_Metal_GetLayer returned no CAMetalLayer";
+        shutdown();
+        return false;
+    }
     if (!init_device_and_resources(garage, car, error)) {
         shutdown();
         return false;
@@ -81,7 +87,14 @@ bool Renderer::init_device_and_resources(const drift::Garage& garage,
 
     // ---- shaders: compiled at runtime from the embedded MSL string -------------------------
     NS::Error* err = nullptr;
-    const std::string shader_source = car_shape_msl_constants() + kShaderSource;
+    constexpr const char* metal_dialect =
+        "#define RX7_CONSTANT constant\n"
+        "#define RX7_LOCAL const\n"
+        "#define RX7_REF(type, name) thread type& name\n"
+        "#define RX7_FRAME(name) constant FrameUniforms& name\n"
+        "#define RX7_LESS_EQUAL(a, b) ((a) <= (b))\n";
+    const std::string shader_source = car_shape_shader_constants(false) + kMetalSceneVertex +
+        metal_dialect + kSceneLighting + kMetalFragmentsAndHud;
     MTL::Library* lib = device_->newLibrary(ns_str(shader_source.c_str()), nullptr, &err);
     if (lib == nullptr) {
         error = "MSL compile failed: " + describe(err);
@@ -143,6 +156,11 @@ bool Renderer::init_device_and_resources(const drift::Garage& garage,
     return true;
 }
 
+Renderer::~Renderer() {
+    FrameScope scope;
+    shutdown();
+}
+
 void Renderer::shutdown() {
     for (MTL::CommandBuffer*& cb : in_flight_) {
         if (cb != nullptr) {
@@ -171,6 +189,10 @@ void Renderer::shutdown() {
     release(queue_);
     release(device_);
     layer_ = nullptr;  // owned by SDL's metal view
+    if (view_ != nullptr) {
+        SDL_Metal_DestroyView(view_);
+        view_ = nullptr;
+    }
     width_ = 0;
     height_ = 0;
 }

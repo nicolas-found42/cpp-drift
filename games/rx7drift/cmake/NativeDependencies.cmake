@@ -1,25 +1,27 @@
 include(FetchContent)
 
-if(METAL_CPP_DIR)
-    find_path(METAL_CPP_INCLUDE_DIR Metal/Metal.hpp
-        PATHS "${METAL_CPP_DIR}" "${METAL_CPP_DIR}/metal-cpp" NO_DEFAULT_PATH REQUIRED)
-else()
-    find_path(METAL_CPP_INCLUDE_DIR Metal/Metal.hpp
-        HINTS "$ENV{METAL_CPP_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/third_party/metal-cpp"
-        PATHS /opt/homebrew/include/metal-cpp /usr/local/include/metal-cpp
-        NO_CMAKE_SYSTEM_PATH)
-endif()
-if(NOT METAL_CPP_INCLUDE_DIR)
-    if(NOT DRIFT_FETCH_DEPENDENCIES AND NOT FETCHCONTENT_SOURCE_DIR_METAL_CPP)
-        message(FATAL_ERROR "Provide METAL_CPP_DIR for offline builds or enable DRIFT_FETCH_DEPENDENCIES.")
+if(DRIFT_RENDERER STREQUAL "Metal")
+    if(METAL_CPP_DIR)
+        find_path(METAL_CPP_INCLUDE_DIR Metal/Metal.hpp
+            PATHS "${METAL_CPP_DIR}" "${METAL_CPP_DIR}/metal-cpp" NO_DEFAULT_PATH REQUIRED)
+    else()
+        find_path(METAL_CPP_INCLUDE_DIR Metal/Metal.hpp
+            HINTS "$ENV{METAL_CPP_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/third_party/metal-cpp"
+            PATHS /opt/homebrew/include/metal-cpp /usr/local/include/metal-cpp
+            NO_CMAKE_SYSTEM_PATH)
     endif()
-    FetchContent_Declare(metal_cpp
-        URL https://developer.apple.com/metal/cpp/files/metal-cpp_macOS15.2_iOS18.2.zip
-        URL_HASH SHA256=3437e4abfbd3d45217f34772ef3502f31ba3358e5fb6ac9d0ca952a047bcfe25
-        DOWNLOAD_EXTRACT_TIMESTAMP FALSE SYSTEM)
-    FetchContent_MakeAvailable(metal_cpp)
-    find_path(METAL_CPP_INCLUDE_DIR Metal/Metal.hpp
-        PATHS "${metal_cpp_SOURCE_DIR}" "${metal_cpp_SOURCE_DIR}/metal-cpp" NO_DEFAULT_PATH REQUIRED)
+    if(NOT METAL_CPP_INCLUDE_DIR)
+        if(NOT DRIFT_FETCH_DEPENDENCIES AND NOT FETCHCONTENT_SOURCE_DIR_METAL_CPP)
+            message(FATAL_ERROR "Provide METAL_CPP_DIR for offline builds or enable DRIFT_FETCH_DEPENDENCIES.")
+        endif()
+        FetchContent_Declare(metal_cpp
+            URL https://developer.apple.com/metal/cpp/files/metal-cpp_macOS15.2_iOS18.2.zip
+            URL_HASH SHA256=3437e4abfbd3d45217f34772ef3502f31ba3358e5fb6ac9d0ca952a047bcfe25
+            DOWNLOAD_EXTRACT_TIMESTAMP FALSE SYSTEM)
+        FetchContent_MakeAvailable(metal_cpp)
+        find_path(METAL_CPP_INCLUDE_DIR Metal/Metal.hpp
+            PATHS "${metal_cpp_SOURCE_DIR}" "${metal_cpp_SOURCE_DIR}/metal-cpp" NO_DEFAULT_PATH REQUIRED)
+    endif()
 endif()
 
 if(DRIFT_USE_SYSTEM_SDL2 OR NOT DRIFT_FETCH_SDL2)

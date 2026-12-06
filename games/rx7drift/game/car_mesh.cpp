@@ -262,32 +262,28 @@ std::vector<Vertex> build_headlight_pod(bool right_side) {
     return unpack(baked::kPod, baked::kPodIndices, !right_side);
 }
 
-std::string car_shape_msl_constants() {
+std::string car_shape_shader_constants(bool glsl) {
     char buf[640];
+    const char* qualifier = glsl ? "const" : "constant";
     std::snprintf(buf, sizeof buf,
-                  "constant int kTailLampCount = %d;\n"
-                  "constant float2 kHeadlampLensCenter = {%.9g, %.9g};\n"
-                  "constant float2 kHeadlampLensHalf = {%.9g, %.9g};\n",
-                  baked::kTailLampCount, static_cast<double>(baked::kHeadlampLens[0]),
-                  static_cast<double>(baked::kHeadlampLens[1]), static_cast<double>(baked::kHeadlampLens[2]),
-                  static_cast<double>(baked::kHeadlampLens[3]));
+                  "%s int kTailLampCount = %d;\n"
+                  "%s float2 kHeadlampLensCenter = float2(%.9g, %.9g);\n"
+                  "%s float2 kHeadlampLensHalf = float2(%.9g, %.9g);\n",
+                  qualifier, baked::kTailLampCount, qualifier,
+                  static_cast<double>(baked::kHeadlampLens[0]), static_cast<double>(baked::kHeadlampLens[1]),
+                  qualifier, static_cast<double>(baked::kHeadlampLens[2]), static_cast<double>(baked::kHeadlampLens[3]));
     std::string out = buf;
-    out += "constant float kTailLampY[" + std::to_string(baked::kTailLampCount) + "] = {";
-    for (int i = 0; i < baked::kTailLampCount; ++i) {
-        std::snprintf(buf, sizeof buf, "%s%.9g", i ? ", " : "", static_cast<double>(baked::kTailLamps[i][0]));
-        out += buf;
+    const char* arrays[] = {"kTailLampY", "kTailLampZ", "kTailLampR"};
+    for (std::size_t axis = 0; axis < std::size(arrays); ++axis) {
+        out += std::string(qualifier) + " float " + arrays[axis] + "[kTailLampCount] = ";
+        out += glsl ? "float[kTailLampCount](" : "{";
+        for (int i = 0; i < baked::kTailLampCount; ++i) {
+            std::snprintf(buf, sizeof buf, "%s%.9g", i ? ", " : "",
+                          static_cast<double>(baked::kTailLamps[i][axis]));
+            out += buf;
+        }
+        out += glsl ? ");\n" : "};\n";
     }
-    out += "};\nconstant float kTailLampZ[" + std::to_string(baked::kTailLampCount) + "] = {";
-    for (int i = 0; i < baked::kTailLampCount; ++i) {
-        std::snprintf(buf, sizeof buf, "%s%.9g", i ? ", " : "", static_cast<double>(baked::kTailLamps[i][1]));
-        out += buf;
-    }
-    out += "};\nconstant float kTailLampR[" + std::to_string(baked::kTailLampCount) + "] = {";
-    for (int i = 0; i < baked::kTailLampCount; ++i) {
-        std::snprintf(buf, sizeof buf, "%s%.9g", i ? ", " : "", static_cast<double>(baked::kTailLamps[i][2]));
-        out += buf;
-    }
-    out += "};\n";
     return out;
 }
 

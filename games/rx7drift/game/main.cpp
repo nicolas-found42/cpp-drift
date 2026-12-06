@@ -1,8 +1,7 @@
-// main.cpp — RX-7 Tokyo garage drift: SDL2 window/input/audio + Metal (metal-cpp) rendering,
+// main.cpp — RX-7 Tokyo garage drift: SDL2 window/input/audio and a native renderer,
 // fixed 240 Hz physics with clamped frame deltas and interpolated rendering.
 #define SDL_MAIN_HANDLED
 #include <SDL.h>
-#include <SDL_metal.h>
 
 #include <algorithm>
 #include <array>
@@ -15,9 +14,6 @@
 #include <string>
 #include <vector>
 
-#include <Foundation/Foundation.hpp>
-#include <QuartzCore/QuartzCore.hpp>
-
 #include "audio.hpp"
 #include "camera.hpp"
 #include "cli.hpp"
@@ -27,7 +23,11 @@
 #include "hud.hpp"
 #include "mathx.hpp"
 #include "meshgen.hpp"
+#if defined(DRIFT_RENDER_OPENGL)
+#include "opengl_renderer.hpp"
+#else
 #include "renderer.hpp"
+#endif
 #include "window_smoke.hpp"
 
 namespace {
@@ -56,11 +56,6 @@ struct PadState {
 
 struct SdlSession {
     ~SdlSession() { SDL_Quit(); }
-};
-
-struct AutoreleasePool {
-    NS::AutoreleasePool* pool{NS::AutoreleasePool::alloc()->init()};
-    ~AutoreleasePool() { pool->release(); }
 };
 
 /// The first attached game controller, or nullptr.
@@ -144,7 +139,7 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
     gfx::RenderFrame rf{};
     const float aspect = static_cast<float>(dw) / static_cast<float>(dh);
     const M4 viewm = gfx::look_at(eye, look, {0, 1, 0});
-    const M4 proj = gfx::perspective_reverse_z(fov, aspect, 0.05f);
+    const M4 proj = gfx::perspective_reverse_z(fov, aspect, gfx::kSceneNearPlane);
     copy_matrix(rf.frame.view_proj, proj * viewm);
     rf.frame.camera_pos[0] = eye.x;
     rf.frame.camera_pos[1] = eye.y;
@@ -283,7 +278,7 @@ int run_headless_capture(const std::string& out_dir) {
     gfx::Renderer renderer;
     std::string err;
     {
-        AutoreleasePool pool;
+        [[maybe_unused]] gfx::FrameScope frame_scope;
         const bool ok = renderer.init_offscreen(sim.garage(), sim.params(), err);
         if (!ok) {
             std::fprintf(stderr, "offscreen renderer init failed: %s\n", err.c_str());
@@ -297,7 +292,7 @@ int run_headless_capture(const std::string& out_dir) {
                        std::size_t paint_idx, float time_s, const std::vector<gfx::Vertex>* skids,
                        const std::vector<gfx::Vertex>* smoke, const gfx::HudBatch* hud,
                        float hit_flash = 0.0f) -> bool {
-        AutoreleasePool pool;
+        [[maybe_unused]] gfx::FrameScope frame_scope;
         const gfx::RenderFrame rf = populate_render_frame(sim.garage(), sim.params(), car, eye,
                                                           look, fov, w, h, time_s, headlight_open,
                                                           paint_idx, skids, smoke, hud, hit_flash);
@@ -555,7 +550,7 @@ int run_headless_capture(const std::string& out_dir) {
     // The roof deck: the same car and setup moved upstairs under the night sky.
     sim = drift::Simulation(sim.params(), drift::make_open_deck());
     {
-        AutoreleasePool pool;
+        [[maybe_unused]] gfx::FrameScope frame_scope;
         const bool swapped = renderer.set_garage(sim.garage());
         if (!swapped) {
             std::fprintf(stderr, "capture: could not build the roof deck mesh\n");
@@ -625,13 +620,14 @@ int run_headless_capture(const std::string& out_dir) {
     ok = ok && capture("17d_deck_drift_hud.ppm", 1280, 720, rc, reye, rlook, 1.14f, 1.0f, 0, 3.0f,
                        &rskids.vertices(), &rsmoke.vertices(), &hud_deck);
 
+    const auto samples = renderer.sample_count();
     {
-        AutoreleasePool pool;
+        [[maybe_unused]] gfx::FrameScope frame_scope;
         renderer.shutdown();
     }
     if (ok) {
-        std::printf("Captured %d headless Metal frames (%ux MSAA) to %s\n", captured,
-                    renderer.sample_count(), out_dir.c_str());
+        std::printf("Captured %d reference frames (%ux MSAA) to %s\n", captured,
+                    samples, out_dir.c_str());
     }
     return ok ? 0 : 1;
 }
@@ -674,30 +670,23 @@ int run_game(const app::Options& options) {
     app::WindowSmoke window_smoke(options.smoke_dir);
     const bool audio_ok = SDL_InitSubSystem(SDL_INIT_AUDIO) == 0;
 
+    gfx::Renderer::prepare_window();
     const std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> owned_window(SDL_CreateWindow(
         "RX-7 FD3S  -  Tokyo Garage Drift (B2F)", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-        1280, 720, SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_METAL), SDL_DestroyWindow);
+        1280, 720, SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | gfx::Renderer::window_flags), SDL_DestroyWindow);
     SDL_Window* window = owned_window.get();
     if (window == nullptr) {
         std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
         return 1;
     }
     SDL_SetWindowMinimumSize(window, 320, 200);
-    const std::unique_ptr<void, decltype(&SDL_Metal_DestroyView)> view(SDL_Metal_CreateView(window),
-                                                                      SDL_Metal_DestroyView);
-    if (!view) {
-        std::fprintf(stderr, "SDL_Metal_CreateView failed: %s\n", SDL_GetError());
-        return 1;
-    }
-    auto* layer = static_cast<CA::MetalLayer*>(SDL_Metal_GetLayer(view.get()));
-
     drift::Simulation sim;
     drift::FixedStepClock clock(drift::Simulation::kHz, 100'000'000ULL, 24);
     gfx::Renderer renderer;
     {
-        AutoreleasePool pool;
+        [[maybe_unused]] gfx::FrameScope frame_scope;
         std::string err;
-        const bool ok = renderer.init(layer, sim.garage(), sim.params(), err, window_smoke.enabled());
+        const bool ok = renderer.init(window, sim.garage(), sim.params(), err, window_smoke.enabled());
         if (!ok) {
             std::fprintf(stderr, "renderer init failed: %s\n", err.c_str());
             return 1;
@@ -769,7 +758,7 @@ int run_game(const app::Options& options) {
     while (running) {
         // One autorelease pool per frame: drawables, render pass descriptors and command
         // buffers handed out autoreleased by Metal are drained here every iteration.
-        AutoreleasePool pool;
+        [[maybe_unused]] gfx::FrameScope frame_scope;
 
         SDL_Event e;
         while (SDL_PollEvent(&e) != 0) {
@@ -798,7 +787,7 @@ int run_game(const app::Options& options) {
                     int pw = 0;
                     int ph = 0;
                     SDL_GetWindowSize(window, &ww, &wh);
-                    SDL_Metal_GetDrawableSize(window, &pw, &ph);
+                    gfx::Renderer::drawable_size(window, &pw, &ph);
                     if (ww <= 0 || wh <= 0) break;
                     // Clicks arrive in window points; the HUD is laid out in drawable pixels.
                     const float px = static_cast<float>(e.button.x) * static_cast<float>(pw) / static_cast<float>(ww);
@@ -961,7 +950,7 @@ int run_game(const app::Options& options) {
         // ---- camera & frame uniforms ------------------------------------------------------
         int dw = 0;
         int dh = 0;
-        SDL_Metal_GetDrawableSize(window, &dw, &dh);  // pixels (Retina-aware)
+        gfx::Renderer::drawable_size(window, &dw, &dh);  // pixels (Retina-aware)
         renderer.set_drawable_size(static_cast<std::uint32_t>(std::max(dw, 0)),
                                    static_cast<std::uint32_t>(std::max(dh, 0)));
         camera.update(std::max(fx_dt, 1e-4f), car, sim.garage());
@@ -1045,7 +1034,7 @@ int run_game(const app::Options& options) {
 
     audio.close();
     {
-        AutoreleasePool pool;
+        [[maybe_unused]] gfx::FrameScope frame_scope;
         renderer.shutdown();
     }
     if (window_smoke.enabled() && !window_smoke.complete()) {

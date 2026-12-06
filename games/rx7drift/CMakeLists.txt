@@ -18,12 +18,14 @@ set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+option(DRIFT_BUILD_GAME "Build the SDL2 game executable" ON)
 if(APPLE)
-    set(_drift_default_game ON)
+    set(_drift_default_renderer Metal)
 else()
-    set(_drift_default_game OFF)
+    set(_drift_default_renderer OpenGL)
 endif()
-option(DRIFT_BUILD_GAME  "Build the SDL2 + Metal game executable (macOS only)" ${_drift_default_game})
+set(DRIFT_RENDERER "${_drift_default_renderer}" CACHE STRING "Game renderer: Metal or OpenGL")
+set_property(CACHE DRIFT_RENDERER PROPERTY STRINGS Metal OpenGL)
 option(DRIFT_BUILD_TESTS "Build the headless CTest suite" ON)
 option(DRIFT_FETCH_DEPENDENCIES "Allow downloads of pinned dependencies" ON)
 option(DRIFT_FETCH_SDL2 "Allow downloading SDL2 when a local static copy is unavailable" ON)
@@ -131,59 +133,58 @@ if(DRIFT_BUILD_TESTS)
 endif()
 
 # ---------------------------------------------------------------------------------------------
-# Game (macOS / Apple Silicon): SDL2 window + audio, Metal via metal-cpp.
+# Game (SDL2 and the selected renderer)
 # ---------------------------------------------------------------------------------------------
 if(DRIFT_BUILD_GAME)
-    if(NOT APPLE)
-        message(FATAL_ERROR "DRIFT_BUILD_GAME requires macOS (Metal). Configure with -DDRIFT_BUILD_GAME=OFF.")
+    if(DRIFT_RENDERER STREQUAL "Metal")
+        if(NOT APPLE OR NOT CMAKE_OSX_ARCHITECTURES STREQUAL "arm64" OR
+           CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS 13.0)
+            message(FATAL_ERROR "The Metal renderer requires arm64 macOS 13.0 or newer.")
+        endif()
+        set(render_sources game/renderer.cpp game/metal_impl.cpp)
+    elseif(DRIFT_RENDERER STREQUAL "OpenGL")
+        set(render_sources game/opengl_renderer.cpp)
+    else()
+        message(FATAL_ERROR "DRIFT_RENDERER must be Metal or OpenGL.")
     endif()
-
-    if(NOT CMAKE_OSX_ARCHITECTURES STREQUAL "arm64" OR
-       CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS 13.0)
-        message(FATAL_ERROR "The Metal game targets arm64 and macOS 13.0 or newer.")
-    endif()
-
     include(cmake/NativeDependencies.cmake)
-
-    find_library(METAL_FRAMEWORK Metal REQUIRED)
-    find_library(QUARTZCORE_FRAMEWORK QuartzCore REQUIRED)
-    find_library(FOUNDATION_FRAMEWORK Foundation REQUIRED)
-
-    add_library(metal_cpp INTERFACE)
-    target_include_directories(metal_cpp SYSTEM INTERFACE ${METAL_CPP_INCLUDE_DIR})
-    target_link_libraries(metal_cpp INTERFACE
-        ${METAL_FRAMEWORK} ${QUARTZCORE_FRAMEWORK} ${FOUNDATION_FRAMEWORK})
-
-    add_executable(rx7drift MACOSX_BUNDLE
+    add_executable(rx7drift
         game/main.cpp
-        game/metal_impl.cpp
-        game/renderer.cpp
+        ${render_sources}
         game/meshgen.cpp
         game/car_mesh.cpp
         game/hud.cpp
         game/synth.cpp
         game/audio.cpp
         game/cli.cpp)
-    target_include_directories(rx7drift PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/game)
-    # Re-state SDL's include directories as SYSTEM so its headers never trip -Werror.
-    get_target_property(_drift_sdl_real ${DRIFT_SDL_TARGET} ALIASED_TARGET)
-    if(NOT _drift_sdl_real)
-        set(_drift_sdl_real ${DRIFT_SDL_TARGET})
-    endif()
+    target_include_directories(rx7drift PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/game")
     target_include_directories(rx7drift SYSTEM PRIVATE
-        $<TARGET_PROPERTY:${_drift_sdl_real},INTERFACE_INCLUDE_DIRECTORIES>)
-    target_link_libraries(rx7drift PRIVATE drift_physics metal_cpp ${DRIFT_SDL_TARGET})
+        "$<TARGET_PROPERTY:${DRIFT_SDL_TARGET},INTERFACE_INCLUDE_DIRECTORIES>")
+    target_link_libraries(rx7drift PRIVATE drift_physics ${DRIFT_SDL_TARGET})
+    if(DRIFT_RENDERER STREQUAL "Metal")
+        find_library(METAL_FRAMEWORK Metal REQUIRED)
+        find_library(QUARTZCORE_FRAMEWORK QuartzCore REQUIRED)
+        find_library(FOUNDATION_FRAMEWORK Foundation REQUIRED)
+        target_include_directories(rx7drift SYSTEM PRIVATE "${METAL_CPP_INCLUDE_DIR}")
+        target_link_libraries(rx7drift PRIVATE
+            ${METAL_FRAMEWORK} ${QUARTZCORE_FRAMEWORK} ${FOUNDATION_FRAMEWORK})
+    else()
+        target_compile_definitions(rx7drift PRIVATE DRIFT_RENDER_OPENGL)
+    endif()
     drift_strict(rx7drift)
-    set_target_properties(rx7drift PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
-        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/cmake/Info.plist.in"
-        MACOSX_BUNDLE_BUNDLE_NAME "RX-7 Drift"
-        MACOSX_BUNDLE_GUI_IDENTIFIER io.github.nicolas-found42.rx7drift
-        MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
-        MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}")
-    add_custom_command(TARGET rx7drift POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E create_symlink
-            "rx7drift.app/Contents/MacOS/rx7drift" "$<TARGET_FILE_DIR:rx7drift>/../../../rx7drift"
-        VERBATIM)
+    set_target_properties(rx7drift PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+    if(APPLE)
+        set_target_properties(rx7drift PROPERTIES
+            MACOSX_BUNDLE ON
+            MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/cmake/Info.plist.in"
+            MACOSX_BUNDLE_BUNDLE_NAME "RX-7 Drift"
+            MACOSX_BUNDLE_GUI_IDENTIFIER io.github.nicolas-found42.rx7drift
+            MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
+            MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}")
+        add_custom_command(TARGET rx7drift POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E create_symlink
+                "rx7drift.app/Contents/MacOS/rx7drift" "$<TARGET_FILE_DIR:rx7drift>/../../../rx7drift"
+            VERBATIM)
+    endif()
     install(TARGETS rx7drift BUNDLE DESTINATION . RUNTIME DESTINATION bin)
 endif()

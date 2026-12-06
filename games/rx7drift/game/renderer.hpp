@@ -6,34 +6,23 @@
 #include <string>
 #include <vector>
 
+#include <SDL.h>
+#include <SDL_metal.h>
+
 #include <Foundation/Foundation.hpp>
 #include <Metal/Metal.hpp>
 #include <QuartzCore/QuartzCore.hpp>
 
 #include "drift/garage.hpp"
 #include "drift/vehicle.hpp"
-#include "hud.hpp"
-#include "mathx.hpp"
-#include "meshgen.hpp"
+#include "render_frame.hpp"
 
 namespace gfx {
 
-inline constexpr int kMaxLights = 20;
-
-/// Matches `struct FrameUniforms` in MSL (816 bytes).
-struct alignas(16) FrameUniforms {
-    float view_proj[16];
-    float camera_pos[4];
-    float fog[4];
-    float head_pos[4];
-    float head_dir[4];
-    float params[4];
-    float extra[4];
-    float paint_color[4];
-    float lights[kMaxLights][4];
-    float light_colors[kMaxLights][4];  ///< linear rgb tint per light, w unused
+struct FrameScope {
+    NS::AutoreleasePool* pool{NS::AutoreleasePool::alloc()->init()};
+    ~FrameScope() { pool->release(); }
 };
-static_assert(sizeof(FrameUniforms) == 816, "FrameUniforms must match MSL");
 
 /// Matches `struct ObjectUniforms` in MSL (80 bytes).
 struct alignas(16) ObjectUniforms {
@@ -47,30 +36,21 @@ struct HudUniforms {
     float pad[2];
 };
 
-/// Everything the renderer needs for one frame. Pointers are borrowed for the call only.
-struct RenderFrame {
-    FrameUniforms frame{};
-    M4 car_body{};                        ///< body transform (includes pitch/roll)
-    M4 car_ground{};                      ///< ground-plane transform (shadow)
-    std::array<M4, 4> wheels{};           ///< per-wheel transforms (steer + spin)
-    std::array<M4, 4> calipers{};         ///< non-spinning brake caliper transforms (steer only)
-    std::array<M4, 2> headlight_pods{};   ///< articulated left/right pop-up headlight pods
-    const std::vector<Vertex>* skids{nullptr};
-    const std::vector<Vertex>* smoke{nullptr};
-    const HudBatch* hud{nullptr};
-    float clear_rgb[3]{0.014f, 0.018f, 0.024f};
-};
-
 class Renderer {
 public:
     Renderer() = default;
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;
-    ~Renderer() { shutdown(); }
+    ~Renderer();
 
     /// Binds the device to SDL's CAMetalLayer, compiles the embedded MSL and uploads the
     /// mesh buffers. On failure returns false and fills `error`.
-    bool init(CA::MetalLayer* layer, const drift::Garage& garage, const drift::VehicleParams& car,
+    static constexpr Uint32 window_flags = SDL_WINDOW_METAL;
+    static void prepare_window() {}
+    static void drawable_size(SDL_Window* window, int* w, int* h) {
+        SDL_Metal_GetDrawableSize(window, w, h);
+    }
+    bool init(SDL_Window* window, const drift::Garage& garage, const drift::VehicleParams& car,
               std::string& error, bool window_readback = false);
     /// Initializes Metal without a window/CAMetalLayer for headless offscreen captures.
     bool init_offscreen(const drift::Garage& garage, const drift::VehicleParams& car,
@@ -119,6 +99,7 @@ private:
 
     MTL::Device* device_{nullptr};
     MTL::CommandQueue* queue_{nullptr};
+    SDL_MetalView view_{nullptr};
     CA::MetalLayer* layer_{nullptr};
     MTL::RenderPipelineState* scene_opaque_{nullptr};
     MTL::RenderPipelineState* scene_blend_{nullptr};
