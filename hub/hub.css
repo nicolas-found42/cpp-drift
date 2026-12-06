@@ -66,6 +66,11 @@ h1 {
 
 .games:empty { display: none; }
 
+.games > :only-child {
+  grid-column: 1 / -1;
+  inline-size: min(100%, 22rem);
+}
+
 .game {
   display: grid;
   width: 100%;
