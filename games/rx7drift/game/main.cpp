@@ -195,11 +195,12 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
         rf.frame.lights[n][2] = lp.z;
         // JIS Z 9110 contrast: brighter over main drive lanes (+/-9.25) than outer stalls (+/-19.0).
         // Up on the deck every post-top head is the same fitting.
-        const float lane_intensity =
-            garage.open_air ? 24.0f : (std::abs(lights[i].y) < 12.0 ? 27.0f : 19.0f);
+        const drift::LightTone tone = drift::light_tone(garage, i);
+        float lane_intensity = garage.open_air ? 24.0f : (std::abs(lights[i].y) < 12.0 ? 27.0f : 19.0f);
+        if (tone == drift::LightTone::Neon) lane_intensity = 9.0f;  // a sign's glow, not a fixture
         rf.frame.lights[n][3] = lane_intensity * static_cast<float>(garage.light_power) *
                                 (i == 13 ? flicker : 1.0f);
-        const gfx::Color tint = gfx::light_rgb(drift::light_tone(garage, i));
+        const gfx::Color tint = gfx::light_rgb(tone);
         rf.frame.light_colors[n][0] = tint.r;
         rf.frame.light_colors[n][1] = tint.g;
         rf.frame.light_colors[n][2] = tint.b;
@@ -383,7 +384,11 @@ int run_headless_capture(const std::string& out_dir) {
                        {-42.0f, 1.25f, 2.0f}, 1.12f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
     ok = ok && capture("06_garage_wide_east.ppm", 1280, 720, hero, {-26.0f, 1.95f, 18.0f},
                        {10.0f, 1.15f, 6.0f}, 1.12f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
-    // B2 floor paint: DRIFT ZONE across the east turnaround.
+    // B2 signage: the ROTARY CLUB neon and its pink spill, the RX-7 ONLY stencil, DRIFT ZONE.
+    ok = ok && capture("06b_garage_neon_north.ppm", 1280, 720, hero, {-9.0f, 1.6f, -15.0f},
+                       {0.0f, 1.9f, -26.0f}, 1.0f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
+    ok = ok && capture("06c_garage_rx7_only.ppm", 1280, 720, hero, {-31.0f, 1.6f, -16.0f},
+                       {-42.0f, 1.6f, -19.0f}, 1.0f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
     ok = ok && capture("06d_garage_drift_zone.ppm", 1280, 720, hero, {38.3f, 2.6f, 17.5f},
                        {38.3f, 0.0f, 9.8f}, 1.0f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
     ok = ok && capture("07_wheel_arch_closeup.ppm", 1280, 720, hero, hp + V3{1.55f, 0.52f, 2.05f},

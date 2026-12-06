@@ -296,6 +296,26 @@ std::vector<Vertex> build_garage(const drift::Garage& g) {
                 white, mat::Matte);
     }
 
+    // RX-7 ONLY stencilled on the west wall, facing the westbound north lane.
+    {
+        const float px = 0.085f;
+        const float w = static_cast<float>(font::text_width("RX-7 ONLY")) * px;
+        const float zc = -19.0f;  // plan y = +19
+        mb.text("RX-7 ONLY", {x0 + 0.03f, 1.42f, zc + 0.5f * w}, {0, 0, -1}, {0, 1, 0}, px, yellow,
+                mat::Matte);
+    }
+    // ROTARY CLUB neon over the north bays, on a dark backing board, at each neon light.
+    for (std::size_t i = 0; i < g.lights.size(); ++i) {
+        if (drift::light_tone(g, i) != drift::LightTone::Neon) continue;
+        const V3 c = from_plan(g.lights[i].x, g.lights[i].y, 0.0f);
+        const float px = 0.055f;
+        const float w = static_cast<float>(font::text_width("ROTARY CLUB")) * px;
+        const float yc = 2.47f;
+        mb.box({c.x, yc, zN + 0.03f}, {0.5f * w + 0.18f, 0.26f, 0.03f}, dark_plate, mat::Trim);
+        mb.text("ROTARY CLUB", {c.x - 0.5f * w, yc - 3.5f * px, zN + 0.065f}, {1, 0, 0}, {0, 1, 0}, px,
+                lamp_rgb(drift::LightTone::Neon), mat::Emissive);
+    }
+
     // Ceiling beams: longitudinal over the pillar rows (soffit 2.75 m), shallower cross beams (2.81 m).
     const Color beam{0.24f, 0.25f, 0.265f};
     for (const float py : {-13.5f, 0.0f, 13.5f}) {
@@ -525,6 +545,7 @@ std::vector<Vertex> build_garage(const drift::Garage& g) {
     // Flared industrial double-tube FL40S fluorescent troffers (below beam level, zero intersect).
     const Color enamel_white{0.58f, 0.60f, 0.62f};
     for (std::size_t i = 0; i < g.lights.size(); ++i) {
+        if (drift::light_tone(g, i) == drift::LightTone::Neon) continue;  // a wall sign, drawn below
         const Color tube = lamp_rgb(drift::light_tone(g, i));
         const V3 c = from_plan(g.lights[i].x, g.lights[i].y, 0.0f);
         // Upper ballast spine + flared angled sheet-metal reflector wings.

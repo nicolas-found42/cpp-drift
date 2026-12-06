@@ -67,13 +67,21 @@ struct Color {
     float r, g, b;
 };
 
-/// Linear tint of the light a fixture casts: cool ~4600K fluorescent, warm ~3500K LED.
+/// Linear tint of the light a fixture casts: cool ~4600K fluorescent, warm ~3500K LED, pink neon.
 inline Color light_rgb(drift::LightTone tone) {
-    return tone == drift::LightTone::Warm ? Color{1.00f, 0.90f, 0.76f} : Color{0.92f, 0.98f, 1.00f};
+    switch (tone) {
+        case drift::LightTone::Warm: return {1.00f, 0.90f, 0.76f};
+        case drift::LightTone::Neon: return {1.00f, 0.30f, 0.58f};
+        default: return {0.92f, 0.98f, 1.00f};
+    }
 }
-/// Vertex colour of the glowing tube or lens of a fixture of that tone.
+/// Vertex colour of the glowing tube, lens or neon of a fixture of that tone.
 inline Color lamp_rgb(drift::LightTone tone) {
-    return tone == drift::LightTone::Warm ? Color{0.95f, 0.86f, 0.70f} : Color{0.94f, 0.99f, 1.00f};
+    switch (tone) {
+        case drift::LightTone::Warm: return {0.95f, 0.86f, 0.70f};
+        case drift::LightTone::Neon: return {1.00f, 0.32f, 0.62f};
+        default: return {0.94f, 0.99f, 1.00f};
+    }
 }
 
 class MeshBuilder {

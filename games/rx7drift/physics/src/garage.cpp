@@ -83,8 +83,12 @@ Garage make_tokyo_garage() {
     for (int ix = 0; ix < 10; ++ix) {
         for (const double y : {-19.0, -9.25, 9.25, 19.0}) {
             g.lights.push_back({-36.0 + 8.0 * static_cast<double>(ix), y});
+            g.light_tones.push_back(LightTone::Cool);
         }
     }
+    // The ROTARY CLUB neon on the north wall throws pink light over the bays below it.
+    g.lights.push_back({0.0, g.max_y - 0.4});
+    g.light_tones.push_back(LightTone::Neon);
 
     g.spawn_pos = {-33.0, -19.0};
     g.spawn_yaw = 0.0;

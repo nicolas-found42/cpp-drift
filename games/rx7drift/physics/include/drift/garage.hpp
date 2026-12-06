@@ -28,8 +28,9 @@ struct Obstacle {
     ObstacleKind kind{ObstacleKind::Pillar};
 };
 
-/// Colour family of a light fixture; the renderer picks the actual tint.
-enum class LightTone : std::uint8_t { Cool, Warm };
+/// Colour family of a light fixture; the renderer picks the actual tint. A Neon light is a
+/// wall sign's glow (no ceiling fixture of its own).
+enum class LightTone : std::uint8_t { Cool, Warm, Neon };
 
 /// The playable levels, in the order the level key cycles through them.
 enum class Level : std::uint8_t { TokyoB2, OpenDeck, Count };

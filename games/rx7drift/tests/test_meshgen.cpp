@@ -373,6 +373,41 @@ TEST_CASE(geometry, garage_overhead_signs_and_grates_respect_clearances) {
     }
 }
 
+TEST_CASE(geometry, b2_draws_a_neon_sign_not_a_tube_at_its_neon_light) {
+    const drift::Garage g = drift::make_tokyo_garage();
+    const std::vector<gfx::Vertex> garage = gfx::build_garage(g);
+    const gfx::Color neon = gfx::lamp_rgb(drift::LightTone::Neon);
+    const gfx::Color cool = gfx::lamp_rgb(drift::LightTone::Cool);
+    for (std::size_t i = 0; i < g.lights.size(); ++i) {
+        const gfx::V3 c = gfx::from_plan(g.lights[i].x, g.lights[i].y, 0.0f);
+        int tube = 0;
+        int tube_off_tone = 0;
+        int sign = 0;
+        for (const gfx::Vertex& v : garage) {
+            const bool lit = v.mat == gfx::mat::Emissive || v.mat == gfx::mat::Flicker;
+            if (!lit) continue;
+            // Troffer tubes hang at 2.73 m within 0.65 m of the fixture centre.
+            if (std::abs(v.px - c.x) < 0.65f && std::abs(v.pz - c.z) < 0.1f && std::abs(v.py - 2.73f) < 0.03f) {
+                ++tube;
+                if (v.r != cool.r || v.g != cool.g || v.b != cool.b) ++tube_off_tone;
+            }
+            // Neon lettering on the north wall face, around the light.
+            if (std::abs(v.px - c.x) < 2.5f && v.pz > c.z - 0.5f && v.pz < c.z && v.py > 2.2f && v.py < 2.75f &&
+                v.r == neon.r && v.g == neon.g && v.b == neon.b) {
+                ++sign;
+            }
+        }
+        if (drift::light_tone(g, i) == drift::LightTone::Neon) {
+            CHECK_MSG(tube == 0, "neon light %zu got a ceiling tube", i);
+            CHECK_MSG(sign > 100, "neon light %zu has no sign (%d vertices)", i, sign);
+        } else {
+            CHECK_MSG(tube > 0, "light %zu has no tube", i);
+            CHECK_MSG(tube_off_tone == 0, "light %zu: tube is not cool white", i);
+            CHECK_MSG(sign == 0, "light %zu has neon lettering", i);
+        }
+    }
+}
+
 TEST_CASE(geometry, the_roof_deck_matches_its_collision_world_and_has_no_ceiling) {
     const drift::Garage g = drift::make_open_deck();
     const std::vector<gfx::Vertex> deck = gfx::build_garage(g);

@@ -366,9 +366,7 @@ TEST_CASE(collision, the_roof_deck_layout_is_consistent) {
         warm += light_tone(g, i) == LightTone::Warm ? 1 : 0;
     }
     CHECK(warm == 14);
-    // B2 gives no tones: every tube reads cool, as does any index past the end.
-    const Garage b2 = make_tokyo_garage();
-    for (std::size_t i = 0; i < b2.lights.size() + 2; ++i) CHECK(light_tone(b2, i) == LightTone::Cool);
+    CHECK(light_tone(g, g.lights.size() + 3) == LightTone::Cool);  // past the end reads cool
     // The paint stays on the deck, and the drift ring circles the mast without touching it.
     for (const Marking& m : g.markings) {
         for (const Vec2& p : {m.a, m.b}) {
@@ -382,6 +380,25 @@ TEST_CASE(collision, the_roof_deck_layout_is_consistent) {
         CHECK_MSG(is_clear(g, box), "the drift ring runs into something");
         CHECK(pillar_clearance(g, box) < 8.0);
     }
+}
+
+TEST_CASE(collision, b2_tubes_run_cool_and_a_neon_sign_glows_on_the_north_wall) {
+    const Garage g = make_tokyo_garage();
+    REQUIRE(g.light_tones.size() == g.lights.size());
+    int neon = 0;
+    for (std::size_t i = 0; i < g.lights.size(); ++i) {
+        const Vec2 l = g.lights[i];
+        if (light_tone(g, i) == LightTone::Neon) {
+            ++neon;
+            // Against the north wall, inside it, over the bays and clear of every pillar.
+            CHECK(l.y < g.max_y && g.max_y - l.y < 0.6);
+            CHECK(l.x > -35.0 && l.x < 35.0);
+        } else {
+            CHECK(light_tone(g, i) == LightTone::Cool);
+        }
+    }
+    CHECK(neon == 1);
+    CHECK(light_tone(g, 13) == LightTone::Cool);  // the flickering tube is still a tube
 }
 
 TEST_CASE(collision, the_b2_spawn_sits_in_its_painted_box) {
