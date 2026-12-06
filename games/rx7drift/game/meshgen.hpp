@@ -1,4 +1,4 @@
-// meshgen.hpp — geometry: the baked Midnight Club: Los Angeles RX-7 wireframe, procedural wheels, the garage, decals.
+// meshgen.hpp — geometry: the baked RX-7 wireframe, procedural wheels, the garage, decals.
 #pragma once
 
 #include <string>
@@ -90,7 +90,7 @@ public:
 };
 
 std::vector<Vertex> build_garage(const drift::Garage& g);
-/// The baked Midnight Club: Los Angeles wireframe (car_mesh_data.hpp): shell, lamps, bumpers,
+/// The baked RX-7 wireframe (car_mesh_data.hpp): shell, lamps, bumpers,
 /// interior, suspension, everything but glass, the pop-up pods, rims and tyres.
 std::vector<Vertex> build_car_body(const drift::VehicleParams& p);
 /// The baked window panes; colour channels carry frit distance, hatch and windshield flags.

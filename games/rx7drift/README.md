@@ -91,7 +91,7 @@ game/      rx7drift executable
   metal_impl.cpp  the only TU defining NS_/CA_/MTL_PRIVATE_IMPLEMENTATION
   renderer        CAMetalLayer from SDL_Metal_GetLayer, 4x memoryless MSAA, reverse-Z Depth32Float,
                   3 frames in flight, offscreen PPM capture, runtime-compiled MSL (shaders.hpp)
-  car_mesh_data   the Midnight Club: Los Angeles FD3S wireframe, baked: 78k triangles of shell,
+  car_mesh_data   the FD3S wireframe, baked: 78k triangles of shell,
                   glass, '95 round tail lamps, bumpers, interior and suspension in the car frame,
                   plus the measured lamp circles, headlamp lens, hinge and exhaust mouths
   car_mesh        unpacks that wireframe with vertex colours for the game's materials (RHD-mirrored

@@ -1,4 +1,4 @@
-// car_mesh.cpp — the Mazda RX-7 FD3S as the game draws it: the Midnight Club: Los Angeles '95
+// car_mesh.cpp — the Mazda RX-7 FD3S as the game draws it: the owner's '95
 // wireframe (car_mesh_data.hpp, baked by tools/glb_bake.py: shell, glass, lamps, bumpers,
 // RHD-mirrored interior, suspension) with the photo-calibrated Spirit R fender badges, nose
 // emblem and JDM front plate, procedural 17" Spirit R BBS 8-Y-spoke wheels, 314 mm

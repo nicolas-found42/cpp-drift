@@ -1,5 +1,5 @@
-// car_mesh_data.hpp — the wireframe of the Midnight Club: Los Angeles Mazda RX-7 '95,
-// baked by tools/glb_bake.py from the owner's carmodels export vp_mzd_rx7_95.glb
+// car_mesh_data.hpp — the wireframe of the owner's Mazda RX-7 '95,
+// baked by tools/glb_bake.py from the carmodels export vp_mzd_rx7_95.glb
 // (sha256 76e5586bcb7e860e) onto the physics wheelbase. Generated: do not edit by hand.
 // Positions are millimetres in the car frame (X forward, Y up, Z right; origin at the
 // mid-wheelbase on the ground), normals unit floats, colours linear 0..255, mat a

@@ -71,7 +71,7 @@ TEST_CASE(geometry, all_procedural_meshes_are_valid_and_non_degenerate) {
     CHECK(gb.max_x <= static_cast<float>(g.max_x) + 1.5f);
     CHECK(gb.min_y >= -0.01f && gb.max_y <= static_cast<float>(g.ceiling_height) + 0.05f);
 
-    // The baked Midnight Club: Los Angeles wireframe on the 2425 mm wheelbase: 4.244 m long,
+    // The baked RX-7 wireframe on the 2425 mm wheelbase: 4.244 m long,
     // 1.894 m over the door mirrors, 1.191 m tall, 0.112 m underbody clearance, the figures
     // tools/glb_scan.py measures on the donor GLB. The fitted Spirit R badge and front plate
     // add 9 mm at the nose, so the built body measures 4.253 m over them.
