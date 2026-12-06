@@ -290,6 +290,23 @@ TEST_CASE(geometry, fd3s_kouki_taillights_exhaust_and_popups_match_spec) {
     CHECK_NEAR(front_plate_min_z + front_plate_max_z, 0.0f, 0.002f);
 }
 
+// The shader undoes gfx::body_fit with the same Newton step to keep shut lines on the panels;
+// the C++ inverse must round-trip across the whole body envelope.
+TEST_CASE(geometry, body_fit_inverse_round_trips_over_the_body) {
+    float worst = 0.0f;
+    for (float x = -2.3f; x <= 2.1f; x += 0.05f) {
+        for (float y = 0.1f; y <= 1.3f; y += 0.05f) {
+            for (float z = -0.95f; z <= 0.95f; z += 0.05f) {
+                const gfx::V3 p{x, y, z};
+                const gfx::V3 r = gfx::body_fit_inverse(gfx::body_fit(p));
+                worst = std::max({worst, std::abs(r.x - p.x), std::abs(r.y - p.y),
+                                  std::abs(r.z - p.z)});
+            }
+        }
+    }
+    CHECK_MSG(worst < 1e-4f, "body_fit round trip error %.6f m", worst);
+}
+
 TEST_CASE(geometry, garage_overhead_signs_and_grates_respect_clearances) {
     const drift::Garage g = drift::make_tokyo_garage();
     const std::vector<gfx::Vertex> garage = gfx::build_garage(g);

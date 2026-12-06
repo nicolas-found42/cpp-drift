@@ -8,9 +8,11 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <string>
 #include <utility>
 #include <vector>
 
+#include "car_fit_field.hpp"
 #include "font5x7.hpp"
 
 namespace gfx {
@@ -1131,18 +1133,176 @@ float overhang_design_x(float x) {
     return x;
 }
 
-std::string overhang_msl_constants() {
-    char buf[512];
+namespace {
+
+float fit_smooth01(float a, float b, float x) {
+    const float t = std::clamp((x - a) / (b - a), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+float fit_smooth01_slope(float a, float b, float x) {
+    const float t = (x - a) / (b - a);
+    if (t <= 0.0f || t >= 1.0f) return 0.0f;
+    return 6.0f * t * (1.0f - t) / (b - a);
+}
+
+/// Uniform cubic B-spline over a control grid, so the field and its curvature are continuous
+/// (a smoothstepped bilinear lookup ripples reflections at every 0.2 m cell). Control indices
+/// clamp at the edges, so the field flattens out smoothly beyond the grid.
+template <std::size_t NX, std::size_t NY>
+float fit_lookup(const std::array<std::array<float, NY>, NX>& g, const std::array<float, NX>& gx,
+                 const std::array<float, NY>& gy, float x, float y) {
+    auto weights = [](float t) {
+        const float t2 = t * t, t3 = t2 * t;
+        return std::array<float, 4>{(1.0f - t) * (1.0f - t) * (1.0f - t) / 6.0f,
+                                    (3.0f * t3 - 6.0f * t2 + 4.0f) / 6.0f,
+                                    (-3.0f * t3 + 3.0f * t2 + 3.0f * t + 1.0f) / 6.0f, t3 / 6.0f};
+    };
+    constexpr int nx = static_cast<int>(NX);
+    constexpr int ny = static_cast<int>(NY);
+    const float fx =
+        std::clamp((x - gx.front()) / (gx[1] - gx[0]), -2.0f, static_cast<float>(nx + 1));
+    const float fy =
+        std::clamp((y - gy.front()) / (gy[1] - gy[0]), -2.0f, static_cast<float>(ny + 1));
+    const int ix = static_cast<int>(std::floor(fx));
+    const int iy = static_cast<int>(std::floor(fy));
+    const std::array<float, 4> wx = weights(fx - static_cast<float>(ix));
+    const std::array<float, 4> wy = weights(fy - static_cast<float>(iy));
+    float sum = 0.0f;
+    for (int a = 0; a < 4; ++a) {
+        const auto i = static_cast<std::size_t>(std::clamp(ix + a - 1, 0, nx - 1));
+        for (int b = 0; b < 4; ++b) {
+            const auto j = static_cast<std::size_t>(std::clamp(iy + b - 1, 0, ny - 1));
+            sum += g[i][j] * wx[static_cast<std::size_t>(a)] * wy[static_cast<std::size_t>(b)];
+        }
+    }
+    return sum;
+}
+
+constexpr float kFitLiftFrom = 0.58f;  ///< height lift fades in from here...
+constexpr float kFitLiftFull = 0.80f;  ///< ...to full strength here
+
+/// A bolt-on part (vertex range) that keeps its shape and follows the panel it is mounted on:
+/// it moves by the fit's displacement at `anchor`.
+struct RigidPart {
+    std::size_t begin, end;
+    V3 anchor;
+};
+
+/// Moves body vertices onto the fitted shape. `origin` is the frame origin in car-local
+/// coordinates (the pop-up hinge for pods). Normals use the inverse transpose of the map's
+/// Jacobian, taken by central differences.
+void apply_body_fit(std::vector<Vertex>& verts, V3 origin = {0.0f, 0.0f, 0.0f},
+                    const std::vector<RigidPart>& rigid = {}) {
+    constexpr float h = 1e-3f;
+    for (const RigidPart& part : rigid) {
+        const V3 shift = body_fit(part.anchor) - part.anchor;
+        for (std::size_t i = part.begin; i < part.end; ++i) {
+            verts[i].px += shift.x;
+            verts[i].py += shift.y;
+            verts[i].pz += shift.z;
+        }
+    }
+    for (std::size_t i = 0; i < verts.size(); ++i) {
+        if (std::any_of(rigid.begin(), rigid.end(), [i](const RigidPart& part) {
+                return i >= part.begin && i < part.end;
+            })) {
+            continue;
+        }
+        Vertex& v = verts[i];
+        const V3 p = origin + V3{v.px, v.py, v.pz};
+        const V3 q = body_fit(p);
+        auto column = [&](V3 e) { return (body_fit(p + e) - body_fit(p - e)) * (0.5f / h); };
+        const V3 a = column({h, 0.0f, 0.0f});
+        const V3 b = column({0.0f, h, 0.0f});
+        const V3 c = column({0.0f, 0.0f, h});
+        // det(J) * J^-T has columns b x c, c x a, a x b; det > 0, so normalising removes it.
+        const V3 n = normalize(cross(b, c) * v.nx + cross(c, a) * v.ny + cross(a, b) * v.nz);
+        v.px = q.x - origin.x;
+        v.py = q.y - origin.y;
+        v.pz = q.z - origin.z;
+        v.nx = n.x;
+        v.ny = n.y;
+        v.nz = n.z;
+    }
+}
+
+}  // namespace
+
+V3 body_fit(V3 p) {
+    const float s = fit_lookup(fit::kWidthScale, fit::kX, fit::kY, p.x, p.y);
+    const float z = p.z * s;
+    const float lift = fit_lookup(fit::kHeightOffset, fit::kX, fit::kZ, p.x, std::abs(z));
+    return {p.x, p.y + lift * fit_smooth01(kFitLiftFrom, kFitLiftFull, p.y), z};
+}
+
+V3 body_fit_inverse(V3 q) {
+    const float lift = fit_lookup(fit::kHeightOffset, fit::kX, fit::kZ, q.x, std::abs(q.z));
+    // Solve y + lift * smooth01(y) = q.y; |lift| < 0.1 keeps the left side monotone in y.
+    float y = q.y;
+    for (int i = 0; i < 6; ++i) {
+        y -= (y + lift * fit_smooth01(kFitLiftFrom, kFitLiftFull, y) - q.y) /
+             (1.0f + lift * fit_smooth01_slope(kFitLiftFrom, kFitLiftFull, y));
+    }
+    return {q.x, y, q.z / fit_lookup(fit::kWidthScale, fit::kX, fit::kY, q.x, y)};
+}
+
+namespace {
+
+template <std::size_t N>
+void append_msl_array(std::string& out, const char* name, const std::array<float, N>& a) {
+    char buf[64];
+    out += "constant float ";
+    out += name;
+    out += "[" + std::to_string(N) + "] = {";
+    for (std::size_t i = 0; i < N; ++i) {
+        std::snprintf(buf, sizeof buf, "%s%.9g", i ? ", " : "", static_cast<double>(a[i]));
+        out += buf;
+    }
+    out += "};\n";
+}
+
+template <std::size_t NX, std::size_t NY>
+void append_msl_table(std::string& out, const char* name,
+                      const std::array<std::array<float, NY>, NX>& g) {
+    char buf[64];
+    out += "constant float ";
+    out += name;
+    out += "[" + std::to_string(NX) + "][" + std::to_string(NY) + "] = {";
+    for (std::size_t i = 0; i < NX; ++i) {
+        out += i ? ", {" : "{";
+        for (std::size_t j = 0; j < NY; ++j) {
+            std::snprintf(buf, sizeof buf, "%s%.9g", j ? ", " : "", static_cast<double>(g[i][j]));
+            out += buf;
+        }
+        out += "}";
+    }
+    out += "};\n";
+}
+
+}  // namespace
+
+std::string car_shape_msl_constants() {
+    char buf[640];
     std::snprintf(buf, sizeof buf,
                   "constant float kOverhangFrontStart = %.9g;\n"
                   "constant float kOverhangRearStart = %.9g;\n"
                   "constant float kOverhangBlend = %.9g;\n"
                   "constant float kOverhangFrontScale = %.9g;\n"
-                  "constant float kOverhangRearScale = %.9g;\n",
+                  "constant float kOverhangRearScale = %.9g;\n"
+                  "constant float kFitLiftFrom = %.9g;\n"
+                  "constant float kFitLiftFull = %.9g;\n",
                   static_cast<double>(kOverhangFrontStart), static_cast<double>(kOverhangRearStart),
                   static_cast<double>(kOverhangBlend), static_cast<double>(kOverhangFrontScale),
-                  static_cast<double>(kOverhangRearScale));
-    return buf;
+                  static_cast<double>(kOverhangRearScale), static_cast<double>(kFitLiftFrom),
+                  static_cast<double>(kFitLiftFull));
+    std::string out = buf;
+    append_msl_array(out, "kFitX", fit::kX);
+    append_msl_array(out, "kFitY", fit::kY);
+    append_msl_array(out, "kFitZ", fit::kZ);
+    append_msl_table(out, "kFitWidthScale", fit::kWidthScale);
+    append_msl_table(out, "kFitHeightOffset", fit::kHeightOffset);
+    return out;
 }
 
 std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
@@ -2043,14 +2203,20 @@ std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
 
     // ---- 8. Sculpted aerodynamic teardrop door mirrors (anchored cleanly on door shoulder,
     //         just aft/below the black A-pillar sail gusset — matches Mazda Museum spirit_r_6.jpg!)
+    std::vector<RigidPart> mirrors;
     for (const float zs : {1.0f, -1.0f}) {
+        const std::size_t mirror_begin = mb.verts.size();
         const float x_m = 0.31f;
         const float y_belt = body_yh(x_m);
         const float z_belt = sample_fender_outer_z(x_m, y_belt, af, ar);
         // Sculpted curved pedestal stalk + circular fold-pivot seam collar on upper door skin.
         const V3 base_c{x_m + 0.035f, y_belt - 0.026f, zs * (z_belt - 0.020f)};
         const V3 neck_c{x_m + 0.012f, y_belt + 0.025f, zs * (z_belt + 0.052f)};
-        const V3 head_c{x_m - 0.018f, y_belt + 0.054f, zs * 0.892f};
+        // The body fit pushes the door skin out under the mirror foot; the whole mirror follows
+        // it (RigidPart below), so pull the head in by the same amount to keep it at |z| 0.892
+        // and let the arm shorten instead.
+        const float foot_out = std::abs(body_fit({x_m, y_belt, z_belt}).z) - z_belt;
+        const V3 head_c{x_m - 0.018f, y_belt + 0.054f, zs * (0.892f - foot_out)};
         add_tube_segment(mb, base_c, base_c + V3{-0.008f, 0.018f, zs * 0.018f}, 0.034f, 0.028f, 14,
                          paint, mat::Paint);
         add_tube_segment(mb, base_c + V3{-0.008f, 0.018f, zs * 0.018f},
@@ -2066,6 +2232,8 @@ std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
                 mat::Trim);
         mb.disc(head_c + V3{-0.062f, -0.002f, 0.0f}, {-1, 0, 0}, {0, 1, 0}, 0.036f, 18,
                 {0.58f, 0.66f, 0.74f}, mat::Chrome);
+        // Follows the door skin under its foot (x_m is inside the overhang identity span).
+        mirrors.push_back({mirror_begin, mb.verts.size(), {x_m, y_belt, zs * z_belt}});
     }
 
     // ---- 9. Authentic Kouki (KOITO 220-61859) curved smoked "sunglasses" taillight assembly,
@@ -2504,6 +2672,7 @@ std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
     }
 
     apply_overhangs(mb.verts);
+    apply_body_fit(mb.verts, {0.0f, 0.0f, 0.0f}, mirrors);
     return mb.verts;
 }
 
@@ -2675,6 +2844,7 @@ std::vector<Vertex> build_car_glass(const drift::VehicleParams& /*p*/) {
         }
     }
     apply_overhangs(mb.verts);
+    apply_body_fit(mb.verts);
     return mb.verts;
 }
 
@@ -2880,6 +3050,9 @@ std::vector<Vertex> build_headlight_pod(bool right_side) {
     }
 
     apply_overhangs(mb.verts, kHeadlightHingeX);
+    // Fitted in the closed pose, which is a pure translation to the hinge.
+    apply_body_fit(mb.verts, {kHeadlightHingeX, kHeadlightHingeY,
+                              right_side ? kHeadlightHingeZ : -kHeadlightHingeZ});
     return mb.verts;
 }
 
