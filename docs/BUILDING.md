@@ -51,3 +51,26 @@ archive hashes. [Dependency pins](../cmake/NativeDependencies.cmake)
 Use `-DDRIFT_BUILD_GAME=OFF` to build only the headless simulation, tests, and tools without
 graphics and audio dependencies. Use `-DDRIFT_BUILD_TESTS=OFF` when you want only the game and
 its simulation library.
+
+## Browser and offline site
+
+The browser build uses the same C++ simulation, SDL input and OpenGL scene code through
+WebGL 2. The [docs site](https://nicolas-found42.github.io/cpp-drift/) links to the game.
+Select **Start driving** in the game page to start graphics, input and audio. To play offline,
+extract the site's download and open its `index.html` in the browser. The game bundles its
+WebAssembly in `play.html`, so the extracted site opens without a web server.
+
+With Emscripten 4.0.20 active and Ninja installed, run from the repository root. Choose a
+fresh output directory for the site.
+
+```bash
+emcmake cmake -S . -B build/web -G Ninja -DCMAKE_BUILD_TYPE=Release -DDRIFT_BUILD_TESTS=OFF
+cmake --build build/web
+python3 -m venv build/docs-env
+build/docs-env/bin/python -m pip install markdown-it-py==4.3.0
+build/docs-env/bin/python scripts/build-site.py --game build/web/bin/play.html --out build/site
+```
+
+The `build/site/index.html` page, rendered guides, browser game and offline ZIP come from the
+same build. GitHub Actions builds these files for pull requests and deploys on pushes to
+`main`. [Pages workflow](../.github/workflows/pages.yml)

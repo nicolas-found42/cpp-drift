@@ -2,7 +2,11 @@
 
 namespace gfx {
 
+#if defined(__EMSCRIPTEN__)
+inline constexpr const char* kGlVersion = "#version 300 es\nprecision highp float;\nprecision highp int;\n";
+#else
 inline constexpr const char* kGlVersion = "#version 330 core\n";
+#endif
 
 inline constexpr const char* kGlFrameBlock = R"GLSL(
 struct FrameUniforms {
@@ -109,5 +113,27 @@ in vec4 v_color;
 out vec4 frag_color;
 void main() { frag_color = v_color; }
 )GLSL";
+
+#if defined(__EMSCRIPTEN__)
+inline constexpr const char* kWebPresentVertex = R"GLSL(
+out vec2 uv;
+void main() {
+    uv = vec2(gl_VertexID == 1 ? 2.0 : 0.0, gl_VertexID == 2 ? 2.0 : 0.0);
+    gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);
+}
+)GLSL";
+
+inline constexpr const char* kWebPresentFragment = R"GLSL(
+in vec2 uv;
+uniform sampler2D resolved_frame;
+out vec4 frag_color;
+void main() {
+    vec3 linear = texture(resolved_frame, uv).rgb;
+    vec3 srgb = mix(12.92 * linear, 1.055 * pow(linear, vec3(1.0 / 2.4)) - 0.055,
+                    greaterThan(linear, vec3(0.0031308)));
+    frag_color = vec4(srgb, 1.0);
+}
+)GLSL";
+#endif
 
 }  // namespace gfx

@@ -157,7 +157,9 @@ if(DRIFT_BUILD_GAME)
     else()
         message(FATAL_ERROR "DRIFT_RENDERER must be Metal or OpenGL.")
     endif()
-    include(cmake/NativeDependencies.cmake)
+    if(NOT EMSCRIPTEN)
+        include(cmake/NativeDependencies.cmake)
+    endif()
     add_executable(rx7drift
         game/main.cpp
         ${render_sources}
@@ -168,9 +170,21 @@ if(DRIFT_BUILD_GAME)
         game/audio.cpp
         game/cli.cpp)
     target_include_directories(rx7drift PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/game")
-    target_include_directories(rx7drift SYSTEM PRIVATE
-        "$<TARGET_PROPERTY:${DRIFT_SDL_TARGET},INTERFACE_INCLUDE_DIRECTORIES>")
-    target_link_libraries(rx7drift PRIVATE drift_physics ${DRIFT_SDL_TARGET})
+    target_link_libraries(rx7drift PRIVATE drift_physics)
+    if(EMSCRIPTEN)
+        target_compile_options(rx7drift PRIVATE -sUSE_SDL=2 -fexceptions)
+        target_link_options(rx7drift PRIVATE -sUSE_SDL=2 -fexceptions
+            -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sASYNCIFY=1
+            -sALLOW_MEMORY_GROWTH=1 -sSINGLE_FILE=1
+            "-sEXPORTED_RUNTIME_METHODS=['callMain']"
+            --shell-file "${CMAKE_CURRENT_SOURCE_DIR}/hub/play-shell.html")
+        set_target_properties(rx7drift PROPERTIES OUTPUT_NAME play SUFFIX .html
+            LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/hub/play-shell.html")
+    else()
+        target_include_directories(rx7drift SYSTEM PRIVATE
+            "$<TARGET_PROPERTY:${DRIFT_SDL_TARGET},INTERFACE_INCLUDE_DIRECTORIES>")
+        target_link_libraries(rx7drift PRIVATE ${DRIFT_SDL_TARGET})
+    endif()
     if(DRIFT_RENDERER STREQUAL "Metal")
         find_library(METAL_FRAMEWORK Metal REQUIRED)
         find_library(QUARTZCORE_FRAMEWORK QuartzCore REQUIRED)
@@ -200,7 +214,7 @@ if(DRIFT_BUILD_GAME)
                 "rx7drift.app/Contents/MacOS/rx7drift" "$<TARGET_FILE_DIR:rx7drift>/../../../rx7drift"
             VERBATIM)
     endif()
-    if(DRIFT_BUILD_TESTS)
+    if(DRIFT_BUILD_TESTS AND NOT EMSCRIPTEN)
         add_executable(drift_controller_check tests/test_controller.cpp)
         target_include_directories(drift_controller_check PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/game")
         target_include_directories(drift_controller_check SYSTEM PRIVATE

@@ -1,0 +1,60 @@
+name: RX-7 Drift docs and browser game
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rx7drift-pages-${{ github.ref }}
+  queue: max
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build the WebGL game
+        run: |
+          git clone --depth 1 --branch 4.0.20 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
+          "$RUNNER_TEMP/emsdk/emsdk" install 4.0.20
+          "$RUNNER_TEMP/emsdk/emsdk" activate 4.0.20
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          emcmake cmake -S . -B build/web -G Ninja -DCMAKE_BUILD_TYPE=Release -DDRIFT_BUILD_TESTS=OFF
+          cmake --build build/web --parallel 4
+      - name: Render and validate the documentation
+        run: |
+          python3 scripts/check-docs.py
+          python3 -m venv build/docs-env
+          build/docs-env/bin/python -m pip install markdown-it-py==4.3.0
+          build/docs-env/bin/python scripts/build-site.py --game build/web/bin/play.html --out build/site
+      - name: Open the downloaded site and drive without a server
+        run: |
+          unzip -q build/site/rx7-drift-offline.zip -d build/site-offline
+          node scripts/check-browser.mjs build/site-offline/index.html
+      - uses: actions/upload-pages-artifact@v4
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        with:
+          path: build/site
+
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: build
+    permissions:
+      pages: write
+      id-token: write
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy the docs and browser game
+        id: deployment
+        uses: actions/deploy-pages@v4

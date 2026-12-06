@@ -6,6 +6,10 @@ controls and audio on Linux and Windows.
 
 ## Build and play
 
+Play in a WebGL 2 browser from the [RX-7 Drift docs site](https://nicolas-found42.github.io/cpp-drift/).
+Keep the [offline site](https://nicolas-found42.github.io/cpp-drift/rx7-drift-offline.zip) by extracting
+the archive and opening its `index.html`. The archive contains the game and the rendered guides.
+
 Run from the repository root on Apple Silicon macOS.
 
 ```bash
@@ -18,9 +22,8 @@ Open the same executable from a terminal with `./build/release/bin/rx7drift`. Fo
 Windows, use the `portable` preset and run the binary under `build/portable/bin`.
 [Build instructions for each platform](docs/BUILDING.md)
 
-Open `index.html` from the checkout for the offline home page, quick start and driving guide.
-On macOS, run `./setup-hub.command` once to enable **Launch RX-7 Drift** on that page.
-[Home page source](index.html)
+To launch the Mac app from the checkout's [home page](index.html), run `./setup-hub.command`
+once and use **Launch the native macOS app** in the macOS quick start.
 
 ## Courses
 

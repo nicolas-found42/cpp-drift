@@ -209,3 +209,15 @@ kbd {
   h1 span { display: inline; }
   .hero-copy > p { max-width: 38ch; }
 }
+
+.docs-page { max-width: 76ch; padding-block: 2.5rem 4rem; }
+.docs-page h1 { font-size: clamp(2.6rem, 6vw, 4.5rem); }
+.docs-page h2 { margin-top: 2.25rem; font-size: clamp(1.7rem, 4vw, 2.6rem); }
+.docs-page h3 { margin-top: 1.5rem; }
+.docs-page :is(p, ul, ol, pre, table, blockquote) { margin-block: .9rem; }
+.docs-page img { max-width: 100%; height: auto; }
+.docs-page table { display: block; max-width: 100%; overflow: auto; border-collapse: collapse; }
+.docs-page :is(th, td) { min-width: 5rem; padding: .5rem .65rem; border-bottom: 1px solid var(--line); text-align: left; }
+.docs-page code { overflow-wrap: anywhere; }
+.docs-page pre code { overflow-wrap: normal; }
+.docs-page blockquote { padding-inline-start: 1rem; color: var(--secondary); }
