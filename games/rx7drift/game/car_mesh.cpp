@@ -1,17 +1,21 @@
 // car_mesh.cpp — the Mazda RX-7 FD3S as the game draws it: the Midnight Club: Los Angeles '95
 // wireframe (car_mesh_data.hpp, baked by tools/glb_bake.py: shell, glass, lamps, bumpers,
-// RHD-mirrored interior, suspension) with procedural 17" Spirit R BBS 8-Y-spoke wheels, 314 mm
+// RHD-mirrored interior, suspension) with the photo-calibrated Spirit R fender badges, nose
+// emblem and JDM front plate, procedural 17" Spirit R BBS 8-Y-spoke wheels, 314 mm
 // cross-drilled rotors, 4-piston calipers, and the underbody shadow quad.
 #include "meshgen.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "car_mesh_data.hpp"
+#include "font5x7.hpp"
 
 namespace gfx {
 
@@ -63,10 +67,171 @@ std::vector<Vertex> unpack(const baked::Vertex (&verts)[N], const std::uint32_t 
     return out;
 }
 
+/// Largest |z| among the baked paint vertices within 50 mm of (x, y) on the given side
+/// (side = +1 right, -1 left). The donor's fender there is coarser than the badge, so this
+/// returns the surface the badge is meant to sit on, not a neighbour panel.
+float baked_fender_z(float x, float y, float side) {
+    float best = 0.0f;
+    for (const baked::Vertex& v : baked::kBody) {
+        if (v.mat != baked::kMatPaint) continue;
+        const float px = 0.001f * static_cast<float>(v.x);
+        const float py = 0.001f * static_cast<float>(v.y);
+        const float pz = side * 0.001f * static_cast<float>(v.z);
+        if (pz <= 0.0f) continue;
+        if (std::abs(px - x) > 0.05f || std::abs(py - y) > 0.05f) continue;
+        best = std::max(best, pz);
+    }
+    return best;
+}
+
+/// Largest baked paint x inside the plate's footprint: the bumper's most forward panel.
+float baked_nose_x(float half_height, float half_width) {
+    constexpr float kPlateY = 0.362f;
+    float best = 0.0f;
+    for (const baked::Vertex& v : baked::kBody) {
+        if (v.mat != baked::kMatPaint) continue;
+        const float px = 0.001f * static_cast<float>(v.x);
+        const float py = 0.001f * static_cast<float>(v.y);
+        const float pz = 0.001f * static_cast<float>(v.z);
+        if (py < kPlateY - half_height || py > kPlateY + half_height) continue;
+        if (std::abs(pz) > half_width + 0.02f) continue;
+        best = std::max(best, px);
+    }
+    return best;
+}
+
+/// Spirit R rotor-shaped fender badge, 68 x 64 mm, 4 mm proud of the paint at the photo's
+/// centre (585-627 mm aft of the front axle, 565-572 mm up: reference catalogue Q1). The
+/// right-hand badge is built unmirrored and the left one mirrored across the centre plane.
+void add_spirit_r_badge(MeshBuilder& mb, float side) {
+    constexpr float kBadgeX = 0.595f, kBadgeY = 0.572f;
+    const float surface = baked_fender_z(kBadgeX, kBadgeY, side);
+    if (surface <= 0.0f) return;
+    const float z = side * (surface + 0.004f);
+    const V3 normal = normalize(V3{0.0f, 0.08f, side});
+    const V3 outward{0.0f, 0.0f, side};
+    const V3 right{side, 0.0f, 0.0f};
+    const auto outline = [](float t) -> std::pair<float, float> {
+        // t in [0, 1) walks the rotor outline: right flank down to the tip, up the left flank,
+        // across the convex top.
+        constexpr float hw = 0.034f, top = 0.0277f, tip = -0.0363f, shoulder = 0.0083f;
+        const float u = t * 3.0f;
+        if (u < 1.0f) {
+            const float a = u;
+            return {hw * (1.0f - a * a * a), mixf(top - shoulder, tip, a)};
+        }
+        if (u < 2.0f) {
+            const float a = 2.0f - u;
+            return {-hw * (1.0f - a * a * a), mixf(top - shoulder, tip, a)};
+        }
+        const float a = (u - 2.0f) * kPiF;
+        const float c = -std::cos(a);
+        return {hw * c, top - shoulder * (1.0f - std::sqrt(std::max(1.0f - c * c, 0.0f)))};
+    };
+    const V3 centre{kBadgeX, kBadgeY, z};
+    const auto lifted = [&](float lift) { return centre + outward * lift; };
+    constexpr int kSegments = 36;
+    for (int pass = 0; pass < 2; ++pass) {
+        const float scale = (pass == 0) ? 1.0f : 0.88f;
+        const V3 c = lifted((pass == 0) ? 0.0f : 0.0010f);
+        const Color col = (pass == 0) ? Color{0.78f, 0.79f, 0.82f} : Color{0.014f, 0.012f, 0.014f};
+        const float m = (pass == 0) ? mat::Chrome : mat::Trim;
+        for (int k = 0; k < kSegments; ++k) {
+            const auto [ax, ay] = outline(static_cast<float>(k) / kSegments);
+            const auto [bx, by] = outline(static_cast<float>(k + 1) / kSegments);
+            const V3 a{c.x + ax * scale, c.y + ay * scale, c.z};
+            const V3 b{c.x + bx * scale, c.y + by * scale, c.z};
+            if (length(cross(a - c, b - c)) < 1e-9f) continue;
+            mb.tri(c, a, b, normal, col, m);
+        }
+    }
+    const Color red{0.72f, 0.035f, 0.035f};
+    const Color white{0.90f, 0.90f, 0.88f};
+    const Color silver{0.78f, 0.79f, 0.82f};
+    mb.annulus(lifted(0.0016f) + V3{0.0f, -0.0035f, 0.0f}, outward, right, 0.0210f, 0.0227f,
+               40, red, mat::Matte);
+    const auto centred_text = [&](const char* str, float px, V3 up, float dy, Color col) {
+        const float w = static_cast<float>(font::text_width(str)) * px;
+        const float lean = up.x * side * 3.5f * px;
+        const V3 origin = lifted(0.0018f) + right * (-0.5f * w - lean) + V3{0.0f, dy, 0.0f};
+        mb.text(str, origin, right, up, px, col, mat::Matte);
+    };
+    centred_text("SPIRIT", 0.00092f, {0.0f, 1.0f, 0.0f}, 0.0080f, white);
+    centred_text("R", 0.0059f, {side * 0.14f, 0.47f, 0.0f}, -0.0120f, silver);
+    centred_text("RX-7", 0.00089f, {0.0f, 1.0f, 0.0f}, -0.0205f, white);
+}
+
+/// Chrome Mazda badge over the donor's flat emblem plate. The '95 mesh carries a 72 x 38 mm
+/// rectangle there; the Spirit R photos show a chrome oval, so a rounded chrome face with a
+/// dark centre sits 1.5 mm proud and covers the rectangle's corners.
+void add_mazda_emblem(MeshBuilder& mb) {
+    const V3 up = normalize(V3{-0.044f, 0.038f, 0.0f});
+    const V3 normal = normalize(V3{0.038f, 0.044f, 0.0f});
+    const V3 across{0.0f, 0.0f, 1.0f};
+    const V3 centre{1.922f, 0.518f, 0.0f};
+    const auto face = [&](float half_w, float half_h, float lift, Color col, float m) {
+        const V3 c = centre + normal * lift;
+        constexpr int kSegments = 48;
+        constexpr int kPower = 8;  // superellipse: a rounded rectangle, not an ellipse
+        for (int k = 0; k < kSegments; ++k) {
+            const float a0 = 2.0f * kPiF * static_cast<float>(k) / kSegments;
+            const float a1 = 2.0f * kPiF * static_cast<float>(k + 1) / kSegments;
+            const auto corner = [&](float a) {
+                const float cz = std::cos(a), sy = std::sin(a);
+                const float ez = std::pow(std::abs(cz), 2.0f / kPower);
+                const float ey = std::pow(std::abs(sy), 2.0f / kPower);
+                return c + across * (half_w * (cz < 0.0f ? -ez : ez)) +
+                       up * (half_h * (sy < 0.0f ? -ey : ey));
+            };
+            const V3 p0 = corner(a0), p1 = corner(a1);
+            if (length(cross(p0 - c, p1 - c)) < 1e-9f) continue;
+            mb.tri(c, p0, p1, normal, col, m);
+        }
+    };
+    face(0.038f, 0.021f, 0.0015f, Color{0.78f, 0.79f, 0.82f}, mat::Chrome);
+    face(0.028f, 0.011f, 0.0022f, Color{0.05f, 0.05f, 0.06f}, mat::Trim);
+    // A small chrome "M" in the dark centre: the Mazda emblem reads as a badge, not a blank mount.
+    constexpr float kPx = 0.0030f;
+    const float w = static_cast<float>(font::text_width("M")) * kPx;
+    const float h = 7.0f * kPx;
+    const V3 right = -across;
+    mb.text("M", centre + normal * 0.0032f - right * (0.5f * w) - up * (0.5f * h), right, up, kPx,
+            Color{0.82f, 0.84f, 0.88f}, mat::Chrome);
+}
+
+/// JDM 330 x 165 mm front plate on the raised body-coloured plinth the Spirit R photos show
+/// (reference catalogue Q2): centred under the emblem, 8 mm proud of the nose, its lower part
+/// over the mouth's top. "FD3S" runs left to right for a viewer facing the car.
+void add_front_plate(MeshBuilder& mb) {
+    constexpr float kPlateY = 0.362f, kPlateHalfH = 0.0825f, kPlateHalfW = 0.165f;
+    const float nose = baked_nose_x(kPlateHalfH, kPlateHalfW);
+    if (nose <= 0.0f) return;
+    const float x_pl = nose + 0.008f;
+    mb.box({x_pl - 0.062f, kPlateY, 0.0f}, {0.060f, 0.090f, 0.172f}, Color{1.0f, 1.0f, 1.0f},
+           mat::Paint);
+    mb.box({x_pl - 0.002f, kPlateY, 0.0f}, {0.002f, kPlateHalfH, kPlateHalfW},
+           Color{0.85f, 0.86f, 0.82f}, mat::Matte);
+    constexpr float kPlatePx = 0.0092f;
+    const float w = static_cast<float>(font::text_width("FD3S")) * kPlatePx;
+    mb.text("FD3S", {x_pl + 0.001f, kPlateY - 0.047f, 0.5f * w}, {0.0f, 0.0f, -1.0f},
+            {0.0f, 1.0f, 0.0f}, kPlatePx, Color{0.03f, 0.22f, 0.08f}, mat::Matte);
+    for (const float bz : {-0.105f, 0.105f}) {
+        mb.disc({x_pl + 0.001f, kPlateY + 0.063f, bz}, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f},
+                0.008f, 10, Color{0.82f, 0.84f, 0.88f}, mat::Chrome);
+    }
+}
+
 }  // namespace
 
 std::vector<Vertex> build_car_body(const drift::VehicleParams& /*p*/) {
-    return unpack(baked::kBody, baked::kBodyIndices, false);
+    std::vector<Vertex> out = unpack(baked::kBody, baked::kBodyIndices, false);
+    MeshBuilder details;
+    add_spirit_r_badge(details, -1.0f);
+    add_spirit_r_badge(details, 1.0f);
+    add_mazda_emblem(details);
+    add_front_plate(details);
+    out.insert(out.end(), details.verts.begin(), details.verts.end());
+    return out;
 }
 
 std::vector<Vertex> build_car_glass(const drift::VehicleParams& /*p*/) {
