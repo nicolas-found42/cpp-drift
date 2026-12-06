@@ -523,7 +523,7 @@ def write_header(path, model, body, glass, pod, hinge, tail_lamps, lens, tips, w
 
     lo, hi = bounds([body, glass])
     out = ["// car_mesh_data.hpp — the wireframe of the owner's Mazda RX-7 '95,",
-           "// baked by tools/glb_bake.py from the carmodels export vp_mzd_rx7_95.glb",
+           "// baked by tools/glb_bake.py from the carmodels RX-7 export",
            "// (sha256 %s) onto the physics wheelbase. Generated: do not edit by hand." % sha,
            "// Positions are millimetres in the car frame (X forward, Y up, Z right; origin at the",
            "// mid-wheelbase on the ground), normals unit floats, colours linear 0..255, mat a",

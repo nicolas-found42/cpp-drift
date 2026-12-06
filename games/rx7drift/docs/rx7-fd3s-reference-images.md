@@ -609,8 +609,8 @@ From [c063], [b1_06] (with an enlarged crop of the mirror area), [b1_04], [c132]
 - **Model cross-check.** Three RX-7 meshes from the repository owner's
   [carmodels](https://github.com/nicolas-found42/carmodels) collection were read as geometry only
   (no textures) and kept outside this repository:
-  - `vp_mzd_rx7_95.glb`: wheelbase 2443 mm. Scaled to 2425 mm, its overhangs are about 795 mm
-    front and 1025 mm rear.
+  - the '95 export: wheelbase 2443 mm. Scaled to 2425 mm, its overhangs are about 795 mm front
+    and 1025 mm rear.
   - `rx7-fd-type-rb-enhanced-8x.glb`: wheelbase 2440 mm, overhangs about 795 mm front and
     1060 mm rear.
   - `rx7-type-r-91-counterpart.glb` (*Gran Turismo 4*): front overhang about 840 mm, rear about
