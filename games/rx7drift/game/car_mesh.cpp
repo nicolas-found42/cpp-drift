@@ -24,13 +24,38 @@ float smooth01(float e0, float e1, float x) {
 
 float mixf(float a, float b, float t) { return a + (b - a) * t; }
 
+/// Monotone cubic (PCHIP) through the knots: C1 with no overshoot. Easing each segment instead
+/// would flatten the slope at every knot and leave visible terraces in the paint reflections.
 template <std::size_t N>
 float curve(const std::array<float, N>& xs, const std::array<float, N>& ys, float x) {
+    static_assert(N >= 3);
     if (x <= xs[0]) return ys[0];
-    for (std::size_t i = 1; i < N; ++i) {
-        if (x <= xs[i]) return mixf(ys[i - 1], ys[i], smooth01(xs[i - 1], xs[i], x));
-    }
-    return ys[N - 1];
+    if (x >= xs[N - 1]) return ys[N - 1];
+    std::size_t i = 1;
+    while (x > xs[i]) ++i;
+
+    const auto h = [&](std::size_t k) { return xs[k + 1] - xs[k]; };
+    const auto d = [&](std::size_t k) { return (ys[k + 1] - ys[k]) / h(k); };
+    const auto tangent = [&](std::size_t k) -> float {
+        if (k == 0 || k == N - 1) {
+            const std::size_t a = (k == 0) ? 0 : N - 2;
+            const std::size_t b = (k == 0) ? 1 : N - 3;
+            const float m = ((2.0f * h(a) + h(b)) * d(a) - h(a) * d(b)) / (h(a) + h(b));
+            if (m * d(a) <= 0.0f) return 0.0f;
+            if (d(a) * d(b) <= 0.0f && std::abs(m) > 3.0f * std::abs(d(a))) return 3.0f * d(a);
+            return m;
+        }
+        const float d0 = d(k - 1), d1 = d(k);
+        if (d0 * d1 <= 0.0f) return 0.0f;
+        const float w0 = 2.0f * h(k) + h(k - 1), w1 = h(k) + 2.0f * h(k - 1);
+        return (w0 + w1) / (w0 / d0 + w1 / d1);
+    };
+
+    const float hk = h(i - 1);
+    const float t = (x - xs[i - 1]) / hk;
+    const float t2 = t * t, t3 = t2 * t;
+    return (2.0f * t3 - 3.0f * t2 + 1.0f) * ys[i - 1] + (t3 - 2.0f * t2 + t) * hk * tangent(i - 1) +
+           (3.0f * t2 - 2.0f * t3) * ys[i] + (t3 - t2) * hk * tangent(i);
 }
 
 void add_tube_segment(MeshBuilder& mb, V3 a, V3 b, float r0, float r1, int segs, Color col,
