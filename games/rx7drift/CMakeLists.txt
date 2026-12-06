@@ -106,6 +106,12 @@ if(DRIFT_BUILD_TESTS)
     target_link_libraries(drift_bench PRIVATE drift_physics)
     drift_strict(drift_bench)
 
+    # Car exporter (not a test): the procedural RX-7 as a GLB, for tools/glb_scan.py --compare.
+    add_executable(car_glb tools/car_glb.cpp game/meshgen.cpp game/car_mesh.cpp)
+    target_include_directories(car_glb PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/game)
+    target_link_libraries(car_glb PRIVATE drift_physics)
+    drift_strict(car_glb)
+
     foreach(suite IN ITEMS weight_transfer tire_slip drift collision timestep determinism geometry hud)
         add_test(NAME ${suite} COMMAND drift_tests ${suite})
         set_tests_properties(${suite} PROPERTIES
