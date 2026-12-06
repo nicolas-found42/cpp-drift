@@ -73,14 +73,15 @@ TEST_CASE(geometry, all_procedural_meshes_are_valid_and_non_degenerate) {
 
     // The baked Midnight Club: Los Angeles wireframe on the 2425 mm wheelbase: 4.244 m long,
     // 1.894 m over the door mirrors, 1.191 m tall, 0.112 m underbody clearance, the figures
-    // tools/glb_scan.py measures on the donor GLB.
+    // tools/glb_scan.py measures on the donor GLB. The fitted Spirit R badge and front plate
+    // add 9 mm at the nose, so the built body measures 4.253 m over them.
     const std::vector<gfx::Vertex> body = gfx::build_car_body(vp);
     const Bounds cb = check_mesh_validity(body, "car_body");
-    CHECK_NEAR(cb.max_x - cb.min_x, 4.244f, 0.003f);
+    CHECK_NEAR(cb.max_x - cb.min_x, 4.253f, 0.003f);
     CHECK_NEAR(cb.max_y, 1.191f, 0.003f);
     CHECK_NEAR(cb.min_y, 0.112f, 0.003f);
     CHECK(cb.max_z <= 0.950f && cb.max_z >= 0.940f && cb.min_z >= -0.950f && cb.min_z <= -0.940f);
-    CHECK_NEAR(cb.max_x, gfx::kCarNoseX, 0.001f);
+    CHECK_NEAR(cb.max_x, gfx::kCarNoseX + 0.009f, 0.002f);
     CHECK_NEAR(cb.min_x, gfx::kCarTailX, 0.001f);
     // The physics collision box (4.285 m x 1.760 m, centred 0.115 m behind the mid-wheelbase)
     // covers the whole body with a little to spare at each end.
@@ -232,6 +233,90 @@ TEST_CASE(geometry, baked_lamps_exhaust_and_popups_match_the_donor) {
     }
     CHECK(front_intruders == 0);
     CHECK(rear_outside_barrel == 0);
+}
+
+TEST_CASE(geometry, spirit_r_badge_and_front_plate_follow_the_reference_photos) {
+    const drift::VehicleParams vp{};
+    const std::vector<gfx::Vertex> body = gfx::build_car_body(vp);
+    const auto mat_of = [](const gfx::Vertex& v) { return static_cast<int>(v.mat + 0.5f); };
+
+    // Rotor badge on both fenders: 68 x 64 mm, its centre 0.595 m ahead of the mid-wheelbase
+    // (617 mm aft of the front axle) and 0.572 m up, 4 mm proud of the paint (catalogue Q1).
+    Bounds right{}, left{};
+    int right_n = 0, left_n = 0;
+    for (const gfx::Vertex& v : body) {
+        const int m = mat_of(v);
+        if (m != static_cast<int>(gfx::mat::Chrome) && m != static_cast<int>(gfx::mat::Trim) &&
+            m != static_cast<int>(gfx::mat::Matte)) {
+            continue;
+        }
+        if (v.px < 0.55f || v.px > 0.64f || v.py < 0.52f || v.py > 0.62f) continue;
+        if (std::abs(v.pz) < 0.860f || std::abs(v.pz) > 0.875f) continue;
+        Bounds& b = v.pz > 0.0f ? right : left;
+        b.min_x = std::min(b.min_x, v.px);
+        b.max_x = std::max(b.max_x, v.px);
+        b.min_y = std::min(b.min_y, v.py);
+        b.max_y = std::max(b.max_y, v.py);
+        b.min_z = std::min(b.min_z, v.pz);
+        b.max_z = std::max(b.max_z, v.pz);
+        (v.pz > 0.0f ? right_n : left_n)++;
+    }
+    CHECK_MSG(right_n > 0 && left_n > 0, "badge verts right=%d left=%d", right_n, left_n);
+    for (const Bounds& b : {right, left}) {
+        CHECK_NEAR(b.max_x - b.min_x, 0.068f, 0.003f);
+        CHECK_NEAR(b.max_y - b.min_y, 0.064f, 0.003f);
+        CHECK_NEAR(0.5f * (b.min_x + b.max_x), 0.595f, 0.002f);
+        CHECK_NEAR(0.5f * (b.min_y + b.max_y), 0.5677f, 0.004f);
+    }
+    CHECK(right.max_z > 0.860f && right.max_z < 0.875f);
+    CHECK(left.min_z < -0.860f && left.min_z > -0.875f);
+
+    // JDM 330 x 165 mm front plate on its body-coloured plinth, centred under the emblem and
+    // 9 mm proud of the painted nose, with a bolt either side (catalogue Q2).
+    Bounds plate{};
+    int plate_n = 0, plinth_paint = 0, left_bolts = 0, right_bolts = 0;
+    for (const gfx::Vertex& v : body) {
+        const int m = mat_of(v);
+        if (m == static_cast<int>(gfx::mat::Matte) && v.px > 2.0f) {
+            plate.min_x = std::min(plate.min_x, v.px);
+            plate.max_x = std::max(plate.max_x, v.px);
+            plate.min_y = std::min(plate.min_y, v.py);
+            plate.max_y = std::max(plate.max_y, v.py);
+            plate.min_z = std::min(plate.min_z, v.pz);
+            plate.max_z = std::max(plate.max_z, v.pz);
+            ++plate_n;
+        }
+        if (m == static_cast<int>(gfx::mat::Paint) && v.px > 2.009f && v.py > 0.26f &&
+            v.py < 0.46f && std::abs(v.pz) < 0.18f) {
+            ++plinth_paint;
+        }
+        if (m == static_cast<int>(gfx::mat::Chrome) && v.px > 2.010f && v.py > 0.41f &&
+            v.py < 0.44f && std::abs(v.pz) > 0.09f && std::abs(v.pz) < 0.12f) {
+            (v.pz > 0.0f ? right_bolts : left_bolts)++;
+        }
+    }
+    CHECK(plate_n > 0);
+    CHECK(plinth_paint > 0);
+    CHECK_NEAR(plate.max_x - plate.min_x, 0.005f, 0.003f);
+    CHECK_NEAR(plate.max_z - plate.min_z, 0.330f, 0.002f);
+    CHECK_NEAR(plate.max_y - plate.min_y, 0.165f, 0.002f);
+    CHECK_NEAR(0.5f * (plate.min_y + plate.max_y), 0.362f, 0.002f);
+    CHECK_NEAR(0.5f * (plate.min_z + plate.max_z), 0.0f, 0.002f);
+    CHECK(plate.min_x > gfx::kCarNoseX && plate.max_x < gfx::kCarNoseX + 0.012f);
+    CHECK(left_bolts > 0 && right_bolts > 0);
+
+    // The donor's flat 6-vertex chrome rectangle above the plate is covered by a rounded chrome
+    // face with a dark centre, so the nose badge reads as fitted trim rather than a blank patch.
+    int emblem_chrome = 0, emblem_dark = 0;
+    for (const gfx::Vertex& v : body) {
+        const int m = mat_of(v);
+        if (v.px < 1.88f || v.px > 1.95f || v.py < 0.49f || v.py > 0.54f) continue;
+        if (std::abs(v.pz) > 0.04f) continue;
+        if (m == static_cast<int>(gfx::mat::Chrome)) ++emblem_chrome;
+        if (m == static_cast<int>(gfx::mat::Trim)) ++emblem_dark;
+    }
+    CHECK(emblem_chrome > 6);  // the donor rectangle alone has six
+    CHECK(emblem_dark > 0);
 }
 
 TEST_CASE(geometry, garage_overhead_signs_and_grates_respect_clearances) {
