@@ -61,6 +61,12 @@ TEST_CASE(effects, skid_marks_stay_inside_their_ring_buffer) {
     }
     CHECK_MSG(skids.vertices().size() == fx::SkidMarks::kMaxSegments * 6,
               "%zu skid vertices", skids.vertices().size());
+    // A reset wipes the floor and starts a fresh ring that does not join the old marks.
+    skids.clear();
+    CHECK(skids.vertices().empty());
+    ws.contact = {};
+    skids.update(ws);
+    CHECK(skids.vertices().empty());  // the first contact after a clear only arms tracking
 }
 
 TEST_CASE(effects, a_high_rpm_lift_pops_flames_at_the_exhaust) {

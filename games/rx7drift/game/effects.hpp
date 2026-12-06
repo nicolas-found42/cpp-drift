@@ -74,7 +74,7 @@ inline WheelSlide analyse_slide(const drift::CarState& c, const drift::VehiclePa
 // --------------------------------------------------------------------------------------------
 class SkidMarks {
 public:
-    static constexpr std::size_t kMaxSegments = 3000;
+    static constexpr std::size_t kMaxSegments = 8192;  // rx7-garage's ring depth
     void update(const WheelSlide& ws) {
         for (std::size_t w = 0; w < 4; ++w) {
             const float k = ws.intensity[w];
@@ -93,6 +93,12 @@ public:
         }
     }
     void reset_tracking() { active_.fill(false); }
+    /// Wipes every mark (a reset puts the car back on a clean floor).
+    void clear() {
+        verts_.clear();
+        head_ = 0;
+        active_.fill(false);
+    }
     const std::vector<gfx::Vertex>& vertices() const { return verts_; }
 
 private:
