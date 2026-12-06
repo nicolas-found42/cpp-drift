@@ -81,8 +81,14 @@ float overhang_x(float x_design);
 float overhang_slope(float x_design);
 /// Car-local x -> design-grid x: the inverse of overhang_x.
 float overhang_design_x(float x_local);
-/// MSL declarations of the overhang constants, prepended to kShaderSource.
-std::string overhang_msl_constants();
+/// Shape correction measured from a scan-based FD3S model (gfx::fit in car_fit_field.hpp):
+/// car-local position after the overhang remap -> final body position. Scales z by a table
+/// over (x, y), then lifts y by a table over (x, |z|) that fades in between y 0.58 and 0.80.
+V3 body_fit(V3 p);
+/// Inverse of body_fit.
+V3 body_fit_inverse(V3 p);
+/// MSL declarations of the overhang constants and body-fit tables, prepended to kShaderSource.
+std::string car_shape_msl_constants();
 
 struct Color {
     float r, g, b;

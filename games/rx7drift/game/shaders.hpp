@@ -150,8 +150,9 @@ float3 environment(float3 R, float3 P, float perceptual_roughness) {
     return col;
 }
 
-// Car-local x -> the body's design grid (inverse of gfx::overhang_x; constants are prepended
-// by gfx::overhang_msl_constants), so shut lines and AO below stay in design coordinates.
+// Car-local position -> the body's design grid: undoes gfx::body_fit, then gfx::overhang_x
+// (constants and tables are prepended by gfx::car_shape_msl_constants), so shut lines and AO
+// below stay in design coordinates.
 float overhang_offset_m(float d, float k) {
     const float w = kOverhangBlend;
     if (d >= w) return w * (1.0 + 0.5 * (k - 1.0)) + (d - w) * k;
@@ -170,7 +171,48 @@ float overhang_offset_inverse_m(float e, float k) {
     }
     return d;
 }
-float3 overhang_design_pos(float3 p) {
+// Uniform cubic B-spline over the fit's control grids (mirrors gfx::fit_lookup in car_mesh.cpp).
+float4 fit_bspline_w(float t) {
+    const float t2 = t * t, t3 = t2 * t;
+    return float4((1.0 - t) * (1.0 - t) * (1.0 - t), 3.0 * t3 - 6.0 * t2 + 4.0,
+                  -3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0, t3) / 6.0;
+}
+float fit_lookup_w(float x, float y) {
+    const float fx = clamp((x - kFitX[0]) / (kFitX[1] - kFitX[0]), -2.0, 23.0);
+    const float fy = clamp((y - kFitY[0]) / (kFitY[1] - kFitY[0]), -2.0, 12.0);
+    const int ix = int(floor(fx)), iy = int(floor(fy));
+    const float4 wx = fit_bspline_w(fx - float(ix)), wy = fit_bspline_w(fy - float(iy));
+    float sum = 0.0;
+    for (int a = 0; a < 4; ++a) {
+        const int i = clamp(ix + a - 1, 0, 21);
+        for (int b = 0; b < 4; ++b)
+            sum += kFitWidthScale[i][clamp(iy + b - 1, 0, 10)] * wx[a] * wy[b];
+    }
+    return sum;
+}
+float fit_lookup_h(float x, float az) {
+    const float fx = clamp((x - kFitX[0]) / (kFitX[1] - kFitX[0]), -2.0, 23.0);
+    const float fz = clamp((az - kFitZ[0]) / (kFitZ[1] - kFitZ[0]), -2.0, 10.0);
+    const int ix = int(floor(fx)), iz = int(floor(fz));
+    const float4 wx = fit_bspline_w(fx - float(ix)), wz = fit_bspline_w(fz - float(iz));
+    float sum = 0.0;
+    for (int a = 0; a < 4; ++a) {
+        const int i = clamp(ix + a - 1, 0, 21);
+        for (int b = 0; b < 4; ++b)
+            sum += kFitHeightOffset[i][clamp(iz + b - 1, 0, 8)] * wx[a] * wz[b];
+    }
+    return sum;
+}
+float3 body_design_pos(float3 p) {
+    const float lift = fit_lookup_h(p.x, abs(p.z));
+    const float span = kFitLiftFull - kFitLiftFrom;
+    float y = p.y;
+    for (int i = 0; i < 6; ++i) {
+        const float t = clamp((y - kFitLiftFrom) / span, 0.0, 1.0);
+        y -= (y + lift * t * t * (3.0 - 2.0 * t) - p.y) / (1.0 + lift * 6.0 * t * (1.0 - t) / span);
+    }
+    p.z /= fit_lookup_w(p.x, y);
+    p.y = y;
     if (p.x > kOverhangFrontStart)
         p.x = kOverhangFrontStart +
               overhang_offset_inverse_m(p.x - kOverhangFrontStart, kOverhangFrontScale);
@@ -598,10 +640,11 @@ fragment float4 scene_fs(VOut in [[stage_in]],
         pure_emissive = true;
     } else if (m == 8) {  // Kouki KOITO 220-61859 circular red pillow-grid Fresnel tail/brake optics
         const float brk = fu.params.y;
-        const float az = abs(in.local_pos.z);
+        const float3 tp = body_design_pos(in.local_pos);
+        const float az = abs(tp.z);
         // Nearest circular crimson Kouki reflector center (|z| in {0.445, 0.540}, y = 0.764).
         const float cz = (az < 0.492) ? 0.445 : 0.540;
-        const float2 d = float2(az - cz, in.local_pos.y - 0.764);
+        const float2 d = float2(az - cz, tp.y - 0.764);
         const float r_norm = saturate(length(d) / 0.039);
         // Fine 4.2 mm rectangular pillow-grid micro-lens optics + concentric Fresnel rings (spirit_r_8).
         const float fp_p = max(length(fwidth(d * 235.0)), 1e-3);
@@ -728,9 +771,9 @@ fragment float4 scene_fs(VOut in [[stage_in]],
         }
 
         if (is_main_body) {
-            car_ao_mul = fd3s_car_ao(overhang_design_pos(in.local_pos), N);
+            car_ao_mul = fd3s_car_ao(body_design_pos(in.local_pos), N);
             // Shut lines filtered by their analytic screen footprint, with a world-space micro-bevel.
-            const float4 seam = eval_fd3s_panel_seam(overhang_design_pos(in.local_pos));
+            const float4 seam = eval_fd3s_panel_seam(body_design_pos(in.local_pos));
             const float sd = seam.x;
             const float ad = abs(sd);
             if (ad < 0.018) {
@@ -762,6 +805,7 @@ fragment float4 scene_fs(VOut in [[stage_in]],
         const float edge_d = in.color.r;       // 0 at black weatherstrip -> 1 at 48 mm inward
         const float is_hatch = in.color.g;     // 1 on compound-curved bubble rear hatch
         const float is_windshield = in.color.b;
+        const float3 gp = body_design_pos(in.local_pos);  // visor/defroster on the design grid
         // Solid black ceramic frit border (0..18 mm) fading via fine dot-matrix (18..32 mm).
         const float frit_solid = 1.0 - smoothstep(0.32, 0.42, edge_d);
         const float dot_grid =
@@ -771,15 +815,15 @@ fragment float4 scene_fs(VOut in [[stage_in]],
         const float frit = saturate(max(frit_solid, frit_dots * 0.75));
 
         // Subtle upper windshield sun-visor shade band behind rearview mirror.
-        const float visor = is_windshield * smoothstep(1.09, 1.155, in.local_pos.y) * 0.38;
+        const float visor = is_windshield * smoothstep(1.09, 1.155, gp.y) * 0.38;
 
         // 12 fine horizontal copper-brown rear-hatch defroster filaments + twin vertical busbars.
         const float def_line =
-            is_hatch * step(0.45, edge_d) * step(abs(in.local_pos.z), 0.46) *
-            filtered_pulse(in.local_pos.x * 16.5, 0.036);
+            is_hatch * step(0.45, edge_d) * step(abs(gp.z), 0.46) *
+            filtered_pulse(gp.x * 16.5, 0.036);
         const float def_bus =
             is_hatch * step(0.40, edge_d) *
-            (1.0 - smoothstep(0.002, 0.006, abs(abs(in.local_pos.z) - 0.455)));
+            (1.0 - smoothstep(0.002, 0.006, abs(abs(gp.z) - 0.455)));
         const float defroster = max(def_line, def_bus);
 
         base = mix(float3(0.014, 0.030, 0.028), float3(0.006, 0.007, 0.008), max(frit, visor));
@@ -869,7 +913,7 @@ fragment float4 scene_fs(VOut in [[stage_in]],
     } else if (m == 14) {  // satin black automotive trim (lip, skirts, grilles, arch liners)
         roughness = 0.46;
         env_scale = 0.30;
-        const float3 design_pos = overhang_design_pos(in.local_pos);
+        const float3 design_pos = body_design_pos(in.local_pos);
         if (in.local_pos.y > 0.11 && abs(design_pos.x) < 2.20) {
             car_ao_mul = fd3s_car_ao(design_pos, N);
         }
