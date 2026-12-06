@@ -485,6 +485,13 @@ class Model:
         return ((x - self.origin[0]) * self.scale, (y - self.origin[1]) * self.scale,
                 (z - self.origin[2]) * self.scale)
 
+    def to_car_direction(self, n):
+        """A normal or other direction into the car frame: the same rotation as to_car, no
+        origin, back to unit length."""
+        x, y, z = FRAMES[self.frame](*n)
+        length = math.sqrt(x * x + y * y + z * z) or 1.0
+        return (x / length, y / length, z / length)
+
     def set_scale(self, scale):
         if scale != self.scale:
             self.scale = scale

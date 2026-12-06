@@ -266,7 +266,7 @@ def bake(glb_path, wheelbase, mirror_interior=True):
             continue
         slot = prim.slot.lower()
         pts = [model.to_car(q) for q in prim.positions]
-        nrm = prim.normals
+        nrm = [model.to_car_direction(q) for q in prim.normals]
         mirror = mirror_interior and slot.startswith(INTERIOR_SLOTS)
         if mirror:
             pts = [(x, y, -z) for x, y, z in pts]
