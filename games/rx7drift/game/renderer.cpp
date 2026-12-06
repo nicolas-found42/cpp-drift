@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <string>
 #include <vector>
 
 #include "shaders.hpp"
@@ -80,7 +81,8 @@ bool Renderer::init_device_and_resources(const drift::Garage& garage,
 
     // ---- shaders: compiled at runtime from the embedded MSL string -------------------------
     NS::Error* err = nullptr;
-    MTL::Library* lib = device_->newLibrary(ns_str(kShaderSource), nullptr, &err);
+    const std::string shader_source = overhang_msl_constants() + kShaderSource;
+    MTL::Library* lib = device_->newLibrary(ns_str(shader_source.c_str()), nullptr, &err);
     if (lib == nullptr) {
         error = "MSL compile failed: " + describe(err);
         return false;

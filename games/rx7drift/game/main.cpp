@@ -255,7 +255,7 @@ public:
         for (const Flame& f : flames_) {
             const float t = f.age / f.life;
             for (const float s : {0.15f, 0.5f, 0.85f}) {
-                const float tip_x = (f.z < 0.48f) ? -2.082f : -2.068f;
+                const float tip_x = gfx::overhang_x((f.z < 0.48f) ? -2.082f : -2.068f);
                 const V3 p = body.transform_point({tip_x - s * f.len, 0.228f, f.z});
                 const float size = (0.035f + 0.075f * s) * (1.0f - 0.4f * t);
                 const float heat = f.heat * (1.0f - t) * (1.0f - 0.5f * s);
@@ -516,7 +516,7 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
     const V3 car_pos = gfx::from_plan(car.pos.x, car.pos.y, 0.0f);
     const float yaw = static_cast<float>(car.yaw);
     const V3 fwd{std::cos(yaw), 0.0f, -std::sin(yaw)};
-    const V3 nose = car_pos + fwd * 2.1f + V3{0, 0.62f, 0};
+    const V3 nose = car_pos + fwd * gfx::overhang_x(2.1f) + V3{0, 0.62f, 0};
     rf.frame.head_pos[0] = nose.x;
     rf.frame.head_pos[1] = nose.y;
     rf.frame.head_pos[2] = nose.z;
@@ -525,7 +525,8 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
     rf.frame.head_dir[0] = hd.x;
     rf.frame.head_dir[1] = hd.y;
     rf.frame.head_dir[2] = hd.z;
-    rf.frame.head_dir[3] = 4.25f;  // nose-to-tail distance for the brake-light glow
+    // Nose-to-tail distance for the brake-light glow.
+    rf.frame.head_dir[3] = gfx::overhang_x(2.1f) - gfx::overhang_x(-2.15f);
 
     // Flickering tube (fixture 13): mostly on, with nervous dropouts.
     float flicker = 1.0f;

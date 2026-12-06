@@ -150,6 +150,36 @@ float3 environment(float3 R, float3 P, float perceptual_roughness) {
     return col;
 }
 
+// Car-local x -> the body's design grid (inverse of gfx::overhang_x; constants are prepended
+// by gfx::overhang_msl_constants), so shut lines and AO below stay in design coordinates.
+float overhang_offset_m(float d, float k) {
+    const float w = kOverhangBlend;
+    if (d >= w) return w * (1.0 + 0.5 * (k - 1.0)) + (d - w) * k;
+    const float u = d / w;
+    return w * (u + (k - 1.0) * (u * u * u - 0.5 * u * u * u * u));
+}
+float overhang_offset_inverse_m(float e, float k) {
+    if (e <= 0.0) return e;
+    const float w = kOverhangBlend;
+    const float e_w = w * (1.0 + 0.5 * (k - 1.0));
+    if (e >= e_w) return w + (e - e_w) / k;
+    float d = e;
+    for (int i = 0; i < 8; ++i) {
+        const float u = d / w;
+        d -= (overhang_offset_m(d, k) - e) / (1.0 + (k - 1.0) * u * u * (3.0 - 2.0 * u));
+    }
+    return d;
+}
+float3 overhang_design_pos(float3 p) {
+    if (p.x > kOverhangFrontStart)
+        p.x = kOverhangFrontStart +
+              overhang_offset_inverse_m(p.x - kOverhangFrontStart, kOverhangFrontScale);
+    else if (p.x < -kOverhangRearStart)
+        p.x = -kOverhangRearStart -
+              overhang_offset_inverse_m(-kOverhangRearStart - p.x, kOverhangRearScale);
+    return p;
+}
+
 // FD3S body shut lines and the left-only round fuel door in car-local space.
 // Returns float4(signed distance in m, local gradient) so gaps can be filtered and edges bevelled.
 float4 eval_fd3s_panel_seam(float3 p) {
@@ -698,9 +728,9 @@ fragment float4 scene_fs(VOut in [[stage_in]],
         }
 
         if (is_main_body) {
-            car_ao_mul = fd3s_car_ao(in.local_pos, N);
+            car_ao_mul = fd3s_car_ao(overhang_design_pos(in.local_pos), N);
             // Shut lines filtered by their analytic screen footprint, with a world-space micro-bevel.
-            const float4 seam = eval_fd3s_panel_seam(in.local_pos);
+            const float4 seam = eval_fd3s_panel_seam(overhang_design_pos(in.local_pos));
             const float sd = seam.x;
             const float ad = abs(sd);
             if (ad < 0.018) {
@@ -839,8 +869,9 @@ fragment float4 scene_fs(VOut in [[stage_in]],
     } else if (m == 14) {  // satin black automotive trim (lip, skirts, grilles, arch liners)
         roughness = 0.46;
         env_scale = 0.30;
-        if (in.local_pos.y > 0.11 && abs(in.local_pos.x) < 2.20) {
-            car_ao_mul = fd3s_car_ao(in.local_pos, N);
+        const float3 design_pos = overhang_design_pos(in.local_pos);
+        if (in.local_pos.y > 0.11 && abs(design_pos.x) < 2.20) {
+            car_ao_mul = fd3s_car_ao(design_pos, N);
         }
     } else if (m == 15) {  // glossy smoked acrylic (tail fascia garnish, mirror lens)
         roughness = 0.12;

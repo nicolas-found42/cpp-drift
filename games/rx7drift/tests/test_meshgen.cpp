@@ -70,10 +70,25 @@ TEST_CASE(geometry, all_procedural_meshes_are_valid_and_non_degenerate) {
     CHECK(gb.max_x <= static_cast<float>(g.max_x) + 1.5f);
     CHECK(gb.min_y >= -0.01f && gb.max_y <= static_cast<float>(g.ceiling_height) + 0.05f);
 
-    const Bounds cb = check_mesh_validity(gfx::build_car_body(vp), "car_body");
-    // FD3S dimensions: length 4.285 m (+/-2.1425 + 1.8 cm exhaust tip/plate), width 1.76 m
-    // (+ door mirrors to ~0.99 m), height ~1.23 m, underbody clearance ~0.135 m.
-    CHECK(cb.min_x >= -2.18f && cb.max_x <= 2.18f);
+    const std::vector<gfx::Vertex> body = gfx::build_car_body(vp);
+    const Bounds cb = check_mesh_validity(body, "car_body");
+    // FD3S dimensions: length 4.285 m with overhangs of 0.815 m front and 1.045 m rear, width
+    // 1.76 m (+ door mirrors to ~0.99 m), height ~1.23 m, underbody clearance ~0.135 m.
+    float paint_min_x = 10.0f, paint_max_x = -10.0f;
+    for (const gfx::Vertex& v : body) {
+        if (static_cast<int>(v.mat + 0.5f) != static_cast<int>(gfx::mat::Paint)) continue;
+        paint_min_x = std::min(paint_min_x, v.px);
+        paint_max_x = std::max(paint_max_x, v.px);
+    }
+    CHECK_NEAR(gfx::kAxleX, static_cast<float>(vp.cg_to_front), 1e-6f);
+    CHECK_NEAR(gfx::kAxleX, static_cast<float>(vp.cg_to_rear()), 1e-6f);
+    CHECK_NEAR(paint_max_x - static_cast<float>(vp.cg_to_front), 0.815f, 0.005f);
+    CHECK_NEAR(-paint_min_x - static_cast<float>(vp.cg_to_rear()), 1.045f, 0.005f);
+    // The physics collision box covers the same span as the painted body.
+    CHECK_NEAR(static_cast<float>(vp.box_center_x + vp.half_length), paint_max_x, 0.01f);
+    CHECK_NEAR(static_cast<float>(vp.box_center_x - vp.half_length), paint_min_x, 0.01f);
+    // Only the front plate (~6 mm) and nothing else sits proud of the paint lengthwise.
+    CHECK(cb.min_x >= paint_min_x - 0.01f && cb.max_x <= paint_max_x + 0.01f);
     CHECK(cb.min_y >= 0.12f && cb.min_y <= 0.16f);
     CHECK(cb.max_y >= 1.20f && cb.max_y <= 1.25f);
     CHECK(cb.max_z <= 1.02f && cb.min_z >= -1.02f);
