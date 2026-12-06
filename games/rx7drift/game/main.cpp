@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -18,6 +19,7 @@
 
 #include "audio.hpp"
 #include "camera.hpp"
+#include "cli.hpp"
 #include "drift/simulation.hpp"
 #include "effects.hpp"
 #include "drift/timestep.hpp"
@@ -501,30 +503,31 @@ int run_headless_capture(const std::string& out_dir) {
 
 }  // namespace
 
+int run_game(const app::Options& options);
+
 int main(int argc, char** argv) {
-    if (argc > 1) {
-        if (std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0) {
-            if (argc != 2) {
-                std::fprintf(stderr,
-                             "unexpected argument '%s' after %s\n"
-                             "usage: %s [--capture <output-dir>] [--help]\n",
-                             argv[2], argv[1], argv[0]);
-                return 2;
-            }
-            std::printf("usage: %s [--capture <output-dir>] [--help]\n", argv[0]);
-            return 0;
-        }
-        if (std::strcmp(argv[1], "--capture") == 0) {
-            if (argc != 3 || argv[2][0] == '\0' || argv[2][0] == '-') {
-                std::fprintf(stderr, "usage: %s --capture <output-dir>\n", argv[0]);
-                return 2;
-            }
-            return run_headless_capture(argv[2]);
-        }
-        std::fprintf(stderr, "unknown option '%s'\nusage: %s [--capture <output-dir>] [--help]\n",
-                     argv[1], argv[0]);
+    const app::Options options = app::parse_options(argc, argv);
+    if (!options.error.empty()) {
+        std::fprintf(stderr, "%s\n%s(--help lists the controls)\n", options.error.c_str(),
+                     app::usage_line(argv[0]).c_str());
         return 2;
     }
+    if (options.help) {
+        std::fputs(app::usage(argv[0]).c_str(), stdout);
+        return 0;
+    }
+    try {
+        if (!options.capture_dir.empty()) return run_headless_capture(options.capture_dir);
+        return run_game(options);
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "rx7drift: fatal: %s\n", ex.what());
+    } catch (...) {
+        std::fprintf(stderr, "rx7drift: fatal: unknown exception\n");
+    }
+    return 1;
+}
+
+int run_game(const app::Options& options) {
     SDL_SetMainReady();
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMECONTROLLER) != 0) {
         std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
@@ -569,6 +572,7 @@ int main(int argc, char** argv) {
     }
 
     sfx::EngineAudio audio;
+    audio.set_muted(options.mute);
     if (audio_ok) audio.open();
 
     PadState pad{};
