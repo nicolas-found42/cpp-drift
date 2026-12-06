@@ -424,7 +424,8 @@ TEST_CASE(collision, the_b2_spawn_sits_in_its_painted_box) {
 
 TEST_CASE(collision, levels_cycle_and_build_their_own_layout) {
     CHECK(next_level(Level::TokyoB2) == Level::OpenDeck);
-    CHECK(next_level(Level::OpenDeck) == Level::TokyoB2);
+    CHECK(next_level(Level::OpenDeck) == Level::Practice);
+    CHECK(next_level(Level::Slalom) == Level::TokyoB2);
     CHECK(next_level(Level::Count) == Level::TokyoB2);
     CHECK(make_garage(Level::TokyoB2).level == Level::TokyoB2);
     CHECK(!make_garage(Level::TokyoB2).open_air);
@@ -444,6 +445,47 @@ TEST_CASE(collision, levels_cycle_and_build_their_own_layout) {
     CHECK(!plain.open_air);
     CHECK(plain.light_height == 2.70);
     CHECK(plain.light_power == 1.0);
+}
+
+TEST_CASE(collision, every_source_course_has_a_clear_spawn_and_its_own_layout) {
+    struct Expected { Level level; double width; double length; std::size_t obstacles; bool outside; };
+    constexpr Expected source_courses[]{
+        {Level::Practice, 42.0, 26.0, 10, false},
+        {Level::Plaza, 84.0, 112.0, 16, false},
+        {Level::FigureEight, 92.0, 64.0, 10, true},
+        {Level::NightShift, 84.0, 112.0, 12, true},
+        {Level::Slalom, 88.0, 60.0, 10, true},
+    };
+    Level level = next_level(Level::OpenDeck);
+    for (const auto& expected : source_courses) {
+        CHECK(level == expected.level);
+        const Garage g = make_garage(level);
+        CHECK(g.level == expected.level);
+        CHECK(!g.open_air);
+        CHECK((g.parapet_height > 0) == expected.outside);
+        CHECK(g.ceiling_height > g.light_height);
+        CHECK(g.max_x - g.min_x == expected.width);
+        CHECK(g.max_y - g.min_y == expected.length);
+        CHECK(g.obstacles.size() == expected.obstacles);
+        CHECK(g.walls.size() == 4);
+        CHECK(g.light_tones.size() == g.lights.size());
+        const Simulation s(VehicleParams{}, g);
+        CHECK(is_clear(g, s.car_box(s.state())));
+        for (const Obstacle& o : g.obstacles) {
+            CHECK(!is_clear(g, OBB{o.box.center, {0.1, 0.1}, 0.0}));
+            for (Vec2 c : o.box.corners()) {
+                CHECK(c.x > g.min_x && c.x < g.max_x && c.y > g.min_y && c.y < g.max_y);
+            }
+        }
+        for (const Marking& m : g.markings) {
+            CHECK(length(m.b - m.a) > 0.0);
+            for (Vec2 p : {m.a, m.b}) {
+                CHECK(p.x > g.min_x && p.x < g.max_x && p.y > g.min_y && p.y < g.max_y);
+            }
+        }
+        level = next_level(level);
+    }
+    CHECK(level == Level::TokyoB2);
 }
 
 TEST_CASE(collision, random_driving_on_the_roof_deck_never_escapes) {

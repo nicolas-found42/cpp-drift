@@ -507,3 +507,22 @@ TEST_CASE(geometry, the_roof_deck_matches_its_collision_world_and_has_no_ceiling
         CHECK_MSG(wrong_tone == 0, "light %zu: lens colour is not its tone's", i);
     }
 }
+
+
+TEST_CASE(geometry, every_covered_course_has_a_ceiling_and_only_parapets_on_open_sides) {
+    for (drift::Level level = drift::Level::Practice; level != drift::Level::TokyoB2;
+         level = drift::next_level(level)) {
+        const drift::Garage g = drift::make_garage(level);
+        const auto mesh = gfx::build_garage(g);
+        check_mesh_validity(mesh, drift::level_name(level));
+        bool ceiling = false;
+        bool skyline = false;
+        for (const auto& v : mesh) {
+            if (std::abs(v.py - static_cast<float>(g.ceiling_height)) < 0.001f && v.ny < -0.9f) ceiling = true;
+            if (std::abs(v.px) > static_cast<float>(g.max_x + 8.0) ||
+                std::abs(v.pz) > static_cast<float>(g.max_y + 8.0)) skyline = true;
+        }
+        CHECK(ceiling);
+        CHECK(skyline == (g.parapet_height > 0.0));
+    }
+}

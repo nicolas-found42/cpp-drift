@@ -184,22 +184,8 @@ Garage make_open_deck() {
     return g;
 }
 
-Garage make_garage(Level level) {
-    return level == Level::OpenDeck ? make_open_deck() : make_tokyo_garage();
-}
-
-Level next_level(Level level) noexcept {
-    const auto n = static_cast<std::uint8_t>(Level::Count);
-    const auto i = static_cast<std::uint8_t>(level);
-    return static_cast<Level>(i + 1u < n ? i + 1u : 0u);
-}
-
 LightTone light_tone(const Garage& g, std::size_t i) noexcept {
     return i < g.light_tones.size() ? g.light_tones[i] : LightTone::Cool;
-}
-
-const char* level_name(Level level) noexcept {
-    return level == Level::OpenDeck ? "ROOF DECK" : "B2 GARAGE";
 }
 
 namespace {

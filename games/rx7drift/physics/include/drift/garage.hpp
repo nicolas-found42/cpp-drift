@@ -1,6 +1,4 @@
-// drift/garage.hpp — the levels of a Tokyo parking garage (the covered B2 floor and the open roof
-// deck): collision world + layout data shared by physics and the renderer (pillars, barriers,
-// walls, paint, lights).
+// drift/garage.hpp — level layouts shared by physics and the renderer.
 #pragma once
 
 #include <cstddef>
@@ -33,12 +31,13 @@ struct Obstacle {
 enum class LightTone : std::uint8_t { Cool, Warm, Neon };
 
 /// The playable levels, in the order the level key cycles through them.
-enum class Level : std::uint8_t { TokyoB2, OpenDeck, Count };
+enum class Level : std::uint8_t { TokyoB2, OpenDeck, Practice, Plaza, FigureEight, NightShift, Slalom, Count };
 
 struct Garage {
     Level level{Level::TokyoB2};
     /// No ceiling slab: the renderer draws night sky and skyline above low parapets instead.
     bool open_air{false};
+    double parapet_height{0.0};  ///< low perimeter on a covered, open-sided course; zero is enclosed
     double light_height{2.70};  ///< m, centre of the light fixtures above the floor
     double light_power{1.0};    ///< multiplier on the B2 tube intensity (higher fixtures need more)
     double min_x{-42.0};
@@ -69,7 +68,7 @@ Garage make_garage(Level level);
 /// The level after `level`, wrapping round.
 Level next_level(Level level) noexcept;
 
-/// Short display name for the HUD ("B2 GARAGE", "ROOF DECK").
+/// Short display name for the HUD and level signage.
 const char* level_name(Level level) noexcept;
 
 /// Tone of light `i` (Cool when the layout gives none).

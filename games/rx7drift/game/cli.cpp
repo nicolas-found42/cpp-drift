@@ -54,7 +54,7 @@ std::string usage(const char* program) {
            "      shift clutch kick  Q/E shift down/up  T auto/manual  V differential\n"
            "      B engine map  R reset  M mute  C camera  L headlights  K paint\n"
            "      P/esc pause  F fullscreen  G telemetry  X stability assist  H help\n"
-           "      N level (B2 garage / roof deck)  cmd+Q/ctrl+Q quit\n"
+           "      N cycle courses  cmd+Q/ctrl+Q quit\n"
            "pad:  RT throttle  LT brake  left stick steer  A handbrake  X clutch\n"
            "      LB/RB shift  B reset  Y camera  back mute  start pause  d-pad up level\n";
 }

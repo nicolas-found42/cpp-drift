@@ -58,6 +58,7 @@ add_library(drift_physics STATIC
     physics/src/vehicle.cpp
     physics/src/collision.cpp
     physics/src/garage.cpp
+    physics/src/garage_courses.cpp
     physics/src/simulation.cpp
     physics/src/timestep.cpp)
 target_include_directories(drift_physics PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/physics/include)

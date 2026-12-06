@@ -145,7 +145,7 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
     rf.frame.camera_pos[1] = eye.y;
     rf.frame.camera_pos[2] = eye.z;
     rf.frame.camera_pos[3] = time_s;
-    if (garage.open_air) {
+    if (garage.open_air || garage.parapet_height > 0.0) {
         // Night haze over the city: thinner than the garage's, tinted by the street glow, and the
         // same colour as the sky behind it so the skyline fades into the horizon.
         rf.frame.fog[0] = 0.030f;
@@ -620,6 +620,29 @@ int run_headless_capture(const std::string& out_dir) {
     ok = ok && capture("17d_deck_drift_hud.ppm", 1280, 720, rc, reye, rlook, 1.14f, 1.0f, 0, 3.0f,
                        &rskids.vertices(), &rsmoke.vertices(), &hud_deck);
 
+    constexpr const char* course_files[]{
+        "18_practice.ppm", "19_gymkhana.ppm", "20_figure_eight.ppm", "21_night_shift.ppm", "22_slalom.ppm"};
+    for (std::size_t i = 0; ok && i < std::size(course_files); ++i) {
+        const auto level = static_cast<drift::Level>(i + static_cast<unsigned>(drift::Level::Practice));
+        sim = drift::Simulation(sim.params(), drift::make_garage(level));
+        {
+            [[maybe_unused]] gfx::FrameScope frame_scope;
+            ok = renderer.set_garage(sim.garage());
+        }
+        if (!ok) {
+            std::fprintf(stderr, "capture: could not build the %s mesh\n", drift::level_name(level));
+            break;
+        }
+        CameraRig course_camera;
+        course_camera.update(0.01f, sim.state(), sim.garage());
+        gfx::HudState state;
+        state.level_name = drift::level_name(level);
+        state.camera_name = course_camera.name();
+        gfx::HudBatch overlay;
+        gfx::build_hud(overlay, state, 1280, 720);
+        ok = capture(course_files[i], 1280, 720, sim.state(), course_camera.eye(), course_camera.look(),
+                     course_camera.fov(), 1.0f, 0, 3.0f, nullptr, nullptr, &overlay);
+    }
     const auto samples = renderer.sample_count();
     {
         [[maybe_unused]] gfx::FrameScope frame_scope;

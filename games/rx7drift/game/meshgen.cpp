@@ -189,10 +189,13 @@ void add_floor_paint(MeshBuilder& mb, const drift::Garage& g) {
     }
 }
 
+std::vector<Vertex> build_covered_course(const drift::Garage& g);
+
 }  // namespace
 
 std::vector<Vertex> build_garage(const drift::Garage& g) {
     if (g.open_air) return build_open_deck(g);
+    if (g.level != drift::Level::TokyoB2) return build_covered_course(g);
     MeshBuilder mb;
     const float x0 = static_cast<float>(g.min_x), x1 = static_cast<float>(g.max_x);
     const float zN = static_cast<float>(-g.max_y), zS = static_cast<float>(-g.min_y);
@@ -635,6 +638,179 @@ void tower_windows(MeshBuilder& mb, V3 o, V3 r, V3 n, float width, float y0, flo
     }
 }
 
+void add_night_skyline(MeshBuilder& mb, float base_radius) {
+    const V3 up{0, 1, 0};
+    const Color dark_plate{0.045f, 0.052f, 0.060f};
+    // ---- the city: a ring of towers past the parapets, lit windows, neon crowns, billboards ----
+    std::uint32_t lcg = 0x2f6b1d3u;
+    auto rnd = [&lcg]() {
+        lcg = lcg * 1664525u + 1013904223u;
+        return static_cast<float>(lcg >> 8) / 16777216.0f;
+    };
+    const Color facade{0.020f, 0.022f, 0.028f};
+    const Color neon[3] = {{0.46f, 0.11f, 0.19f}, {0.05f, 0.34f, 0.42f}, {0.44f, 0.30f, 0.06f}};
+    constexpr int kTowers = 30;
+    constexpr float kBase = -40.0f;  // street level, well below the deck
+    for (int t = 0; t < kTowers; ++t) {
+        const float ang = 2.0f * kPiF * (static_cast<float>(t) + 0.35f * rnd()) / kTowers;
+        const float radius = base_radius + 38.0f * rnd();
+        const float w = 12.0f + 12.0f * rnd();
+        const float d = 12.0f + 10.0f * rnd();
+        const float h = 18.0f + 62.0f * rnd() * rnd() + 8.0f * rnd();
+        const V3 c{radius * std::cos(ang), 0.5f * (kBase + h), radius * std::sin(ang)};
+        mb.box(c, {0.5f * w, 0.5f * (h - kBase), 0.5f * d}, facade, mat::Matte);
+        // Windows on the faces turned towards the deck.
+        const V3 faces[4][2] = {{{1, 0, 0}, {0, 0, -1}}, {{-1, 0, 0}, {0, 0, 1}},
+                                {{0, 0, 1}, {1, 0, 0}}, {{0, 0, -1}, {-1, 0, 0}}};
+        const V3 to_deck = normalize(V3{-c.x, 0.0f, -c.z});
+        for (int f = 0; f < 4; ++f) {
+            const V3 n = faces[f][0], r = faces[f][1];
+            if (dot(n, to_deck) < 0.15f) continue;
+            const float face_w = std::abs(n.x) > 0.5f ? d : w;
+            const float off = std::abs(n.x) > 0.5f ? 0.5f * w : 0.5f * d;
+            const V3 o = V3{c.x, 0.0f, c.z} + n * off - r * (0.5f * face_w);
+            tower_windows(mb, o, r, n, face_w, -12.0f, h - 2.0f,
+                          static_cast<std::uint32_t>(t * 4 + f));
+        }
+        // Neon crown band.
+        mb.box({c.x, h - 0.6f, c.z}, {0.5f * w + 0.08f, 0.32f, 0.5f * d + 0.08f}, neon[t % 3],
+               mat::Emissive);
+        if (h > 55.0f) {  // aircraft warning lamp on the tallest
+            mb.box({c.x, h + 0.6f, c.z}, {0.35f, 0.35f, 0.35f}, {0.60f, 0.03f, 0.02f}, mat::Emissive);
+        }
+    }
+    // Rooftop billboards on their own frames, facing the deck from three sides.
+    struct Board { const char* text; float x, z, h; V3 right; Color col; };
+    const Board boards[] = {
+        {"TOKYO", 10.0f, -88.0f, 18.0f, {1, 0, 0}, {0.55f, 0.10f, 0.20f}},
+        {"NIGHT SHIFT", 92.0f, 6.0f, 14.0f, {0, 0, 1}, {0.06f, 0.36f, 0.44f}},
+        {"ROTARY CLUB", -92.0f, -4.0f, 16.0f, {0, 0, -1}, {0.46f, 0.32f, 0.05f}},
+    };
+    for (const Board& b : boards) {
+        const float px = 0.42f;
+        const float tw = static_cast<float>(font::text_width(b.text)) * px;
+        const V3 n = cross(b.right, up);  // faces the deck
+        const V3 centre{b.x, b.h, b.z};
+        const V3 half = std::abs(b.right.x) > 0.5f ? V3{0.5f * tw + 1.2f, 2.2f, 0.25f}
+                                                   : V3{0.25f, 2.2f, 0.5f * tw + 1.2f};
+        mb.box(centre, half, dark_plate, mat::Matte);
+        for (const float s : {-0.35f, 0.35f}) {
+            const V3 leg = centre + b.right * (s * tw);
+            const float top = b.h - 2.2f;
+            mb.box({leg.x, 0.5f * (kBase + top), leg.z}, {0.4f, 0.5f * (top - kBase), 0.4f}, facade,
+                   mat::Matte);
+        }
+        mb.text(b.text, centre + n * 0.3f - b.right * (0.5f * tw) - up * (3.5f * px), b.right, up,
+                px, b.col, mat::Emissive);
+    }
+
+    // ---- night sky: a dome graded from city glow at the horizon to near black overhead ----
+    {
+        constexpr int kSeg = 48;
+        constexpr int kRings = 8;
+        constexpr float kR = 260.0f;
+        const Color horizon{0.040f, 0.030f, 0.042f};
+        const Color zenith{0.003f, 0.004f, 0.010f};
+        for (int ring = 0; ring < kRings; ++ring) {
+            const float e0 = (0.5f * kPiF) * static_cast<float>(ring) / kRings - 0.08f;
+            const float e1 = (0.5f * kPiF) * static_cast<float>(ring + 1) / kRings - 0.08f;
+            const float t0 = std::clamp(e0 / (0.5f * kPiF), 0.0f, 1.0f);
+            const float t1 = std::clamp(e1 / (0.5f * kPiF), 0.0f, 1.0f);
+            auto mix_c = [&](float t) {
+                const float k = std::sqrt(t);
+                return Color{horizon.r + (zenith.r - horizon.r) * k,
+                             horizon.g + (zenith.g - horizon.g) * k,
+                             horizon.b + (zenith.b - horizon.b) * k};
+            };
+            const Color c0 = mix_c(t0), c1 = mix_c(t1);
+            for (int sgi = 0; sgi < kSeg; ++sgi) {
+                const float a0 = 2.0f * kPiF * static_cast<float>(sgi) / kSeg;
+                const float a1 = 2.0f * kPiF * static_cast<float>(sgi + 1) / kSeg;
+                auto P = [&](float a, float e) {
+                    return V3{kR * std::cos(e) * std::cos(a), kR * std::sin(e), kR * std::cos(e) * std::sin(a)};
+                };
+                const V3 p00 = P(a0, e0), p10 = P(a1, e0), p11 = P(a1, e1), p01 = P(a0, e1);
+                const V3 n0 = normalize(p00) * -1.0f;
+                mb.vertex(p00, n0, c0, mat::Emissive);
+                mb.vertex(p10, n0, c0, mat::Emissive);
+                mb.vertex(p11, n0, c1, mat::Emissive);
+                mb.vertex(p00, n0, c0, mat::Emissive);
+                mb.vertex(p11, n0, c1, mat::Emissive);
+                mb.vertex(p01, n0, c1, mat::Emissive);
+            }
+        }
+    }
+}
+
+std::vector<Vertex> build_covered_course(const drift::Garage& g) {
+    MeshBuilder mb;
+    const float hx = static_cast<float>(g.max_x);
+    const float hz = static_cast<float>(g.max_y);
+    const float roof = static_cast<float>(g.ceiling_height);
+    const float wall = g.parapet_height > 0.0 ? static_cast<float>(g.parapet_height) : roof;
+    const Color concrete{0.145f, 0.152f, 0.162f};
+    const Color wall_concrete{0.28f, 0.30f, 0.32f};
+    const Color ceiling{0.19f, 0.20f, 0.215f};
+    const Color coping{0.32f, 0.35f, 0.38f};
+    const Color steel{0.10f, 0.12f, 0.14f};
+    const Color amber{0.84f, 0.58f, 0.045f};
+    const Color white{0.84f, 0.85f, 0.82f};
+    const Color teal{0.10f, 0.32f, 0.35f};
+    mb.box({0, -0.14f, 0}, {hx + 0.36f, 0.14f, hz + 0.36f}, concrete, mat::Concrete);
+    mb.box({0, roof + 0.12f, 0}, {hx + 0.36f, 0.12f, hz + 0.36f}, ceiling, mat::Matte);
+    for (float side : {-1.0f, 1.0f}) {
+        mb.box({0, wall * 0.5f, side * (hz + 0.15f)}, {hx + 0.3f, wall * 0.5f, 0.15f}, wall_concrete, mat::Matte);
+        mb.box({side * (hx + 0.15f), wall * 0.5f, 0}, {0.15f, wall * 0.5f, hz}, wall_concrete, mat::Matte);
+        const float trim_y = g.parapet_height > 0.0 ? wall - 0.1f : 1.0f;
+        mb.box({0, trim_y, side * (hz + 0.02f)}, {hx, 0.045f, 0.035f}, coping, mat::Metal);
+        mb.box({side * (hx + 0.02f), trim_y, 0}, {0.035f, 0.045f, hz}, coping, mat::Metal);
+    }
+    for (const auto& o : g.obstacles) {
+        const V3 c = from_plan(o.box.center.x, o.box.center.y, 0.0f);
+        const M4 xf = translate(c) * rotate_y(static_cast<float>(o.box.angle));
+        const float x = static_cast<float>(o.box.half.x);
+        const float z = static_cast<float>(o.box.half.y);
+        if (o.kind == drift::ObstacleKind::Pillar) {
+            mb.box({0, 0.45f, 0}, {x, 0.45f, z}, amber, mat::Hazard, xf);
+            mb.box({0, (roof + 0.9f) * 0.5f, 0}, {x, (roof - 0.9f) * 0.5f, z}, wall_concrete, mat::Matte, xf);
+            mb.box({0, 1.75f, 0}, {x + 0.01f, 0.12f, z + 0.01f}, teal, mat::Matte, xf);
+        } else {
+            mb.box({0, 0.25f, 0}, {x, 0.25f, z}, coping, mat::Matte, xf);
+            mb.box({0, 0.525f, 0}, {x, 0.025f, z}, amber, mat::Matte, xf);
+        }
+    }
+    const float lamp_y = static_cast<float>(g.light_height);
+    for (std::size_t i = 0; i < g.lights.size(); ++i) {
+        const V3 p = from_plan(g.lights[i].x, g.lights[i].y, lamp_y);
+        mb.box(p + V3{0, 0.10f, 0}, {0.76f, 0.07f, 0.17f}, steel, mat::Metal);
+        mb.box(p + V3{0, 0.025f, 0}, {0.65f, 0.02f, 0.11f}, lamp_rgb(drift::light_tone(g, i)),
+               mat::Emissive);
+    }
+    for (float x = -hx + 4.0f; x < hx; x += 8.0f) {
+        mb.box({x, roof - 0.14f, 0}, {0.14f, 0.14f, hz}, ceiling, mat::Matte);
+    }
+
+    add_floor_paint(mb, g);
+    if (g.level == drift::Level::Practice || g.level == drift::Level::Plaza) {
+        const float px = g.level == drift::Level::Practice ? 0.13f : 0.22f;
+        const float width = static_cast<float>(font::text_width("DRIFT ZONE")) * px;
+        mb.text("DRIFT ZONE", {-width * 0.5f, layer::kLegend, 1.5f}, {1, 0, 0}, {0, 0, -1}, px,
+                white, mat::FloorPaint);
+    }
+    const char* name = drift::level_name(g.level);
+    const float sign_px = 0.12f;
+    const float sign_w = static_cast<float>(font::text_width(name)) * sign_px;
+    const float sign_y = std::min(roof - 0.75f, 3.3f);
+    for (float side : {-1.0f, 1.0f}) {
+        const float z = side * (hz - 0.28f);
+        mb.box({0, sign_y, z}, {0.5f * sign_w + 0.3f, 0.58f, 0.12f}, steel, mat::Metal);
+        mb.text(name, {-side * 0.5f * sign_w, sign_y - 0.4f, z - side * 0.125f},
+                {side, 0, 0}, {0, 1, 0}, sign_px, white, mat::Emissive);
+    }
+    if (g.parapet_height > 0.0) add_night_skyline(mb, std::max(96.0f, 1.6f * std::hypot(hx, hz)));
+    return mb.verts;
+}
+
 }  // namespace
 
 std::vector<Vertex> build_open_deck(const drift::Garage& g) {
@@ -770,105 +946,7 @@ std::vector<Vertex> build_open_deck(const drift::Garage& g) {
                 0.032f, white, mat::Matte);
     }
 
-    // ---- the city: a ring of towers past the parapets, lit windows, neon crowns, billboards ----
-    std::uint32_t lcg = 0x2f6b1d3u;
-    auto rnd = [&lcg]() {
-        lcg = lcg * 1664525u + 1013904223u;
-        return static_cast<float>(lcg >> 8) / 16777216.0f;
-    };
-    const Color facade{0.020f, 0.022f, 0.028f};
-    const Color neon[3] = {{0.46f, 0.11f, 0.19f}, {0.05f, 0.34f, 0.42f}, {0.44f, 0.30f, 0.06f}};
-    constexpr int kTowers = 30;
-    constexpr float kBase = -40.0f;  // street level, well below the deck
-    for (int t = 0; t < kTowers; ++t) {
-        const float ang = 2.0f * kPiF * (static_cast<float>(t) + 0.35f * rnd()) / kTowers;
-        const float radius = 96.0f + 38.0f * rnd();
-        const float w = 12.0f + 12.0f * rnd();
-        const float d = 12.0f + 10.0f * rnd();
-        const float h = 18.0f + 62.0f * rnd() * rnd() + 8.0f * rnd();
-        const V3 c{radius * std::cos(ang), 0.5f * (kBase + h), radius * std::sin(ang)};
-        mb.box(c, {0.5f * w, 0.5f * (h - kBase), 0.5f * d}, facade, mat::Matte);
-        // Windows on the faces turned towards the deck.
-        const V3 faces[4][2] = {{{1, 0, 0}, {0, 0, -1}}, {{-1, 0, 0}, {0, 0, 1}},
-                                {{0, 0, 1}, {1, 0, 0}}, {{0, 0, -1}, {-1, 0, 0}}};
-        const V3 to_deck = normalize(V3{-c.x, 0.0f, -c.z});
-        for (int f = 0; f < 4; ++f) {
-            const V3 n = faces[f][0], r = faces[f][1];
-            if (dot(n, to_deck) < 0.15f) continue;
-            const float face_w = std::abs(n.x) > 0.5f ? d : w;
-            const float off = std::abs(n.x) > 0.5f ? 0.5f * w : 0.5f * d;
-            const V3 o = V3{c.x, 0.0f, c.z} + n * off - r * (0.5f * face_w);
-            tower_windows(mb, o, r, n, face_w, -12.0f, h - 2.0f,
-                          static_cast<std::uint32_t>(t * 4 + f));
-        }
-        // Neon crown band.
-        mb.box({c.x, h - 0.6f, c.z}, {0.5f * w + 0.08f, 0.32f, 0.5f * d + 0.08f}, neon[t % 3],
-               mat::Emissive);
-        if (h > 55.0f) {  // aircraft warning lamp on the tallest
-            mb.box({c.x, h + 0.6f, c.z}, {0.35f, 0.35f, 0.35f}, {0.60f, 0.03f, 0.02f}, mat::Emissive);
-        }
-    }
-    // Rooftop billboards on their own frames, facing the deck from three sides.
-    struct Board { const char* text; float x, z, h; V3 right; Color col; };
-    const Board boards[] = {
-        {"TOKYO", 10.0f, -88.0f, 18.0f, {1, 0, 0}, {0.55f, 0.10f, 0.20f}},
-        {"NIGHT SHIFT", 92.0f, 6.0f, 14.0f, {0, 0, 1}, {0.06f, 0.36f, 0.44f}},
-        {"ROTARY CLUB", -92.0f, -4.0f, 16.0f, {0, 0, -1}, {0.46f, 0.32f, 0.05f}},
-    };
-    for (const Board& b : boards) {
-        const float px = 0.42f;
-        const float tw = static_cast<float>(font::text_width(b.text)) * px;
-        const V3 n = cross(b.right, up);  // faces the deck
-        const V3 centre{b.x, b.h, b.z};
-        const V3 half = std::abs(b.right.x) > 0.5f ? V3{0.5f * tw + 1.2f, 2.2f, 0.25f}
-                                                   : V3{0.25f, 2.2f, 0.5f * tw + 1.2f};
-        mb.box(centre, half, dark_plate, mat::Matte);
-        for (const float s : {-0.35f, 0.35f}) {
-            const V3 leg = centre + b.right * (s * tw);
-            const float top = b.h - 2.2f;
-            mb.box({leg.x, 0.5f * (kBase + top), leg.z}, {0.4f, 0.5f * (top - kBase), 0.4f}, facade,
-                   mat::Matte);
-        }
-        mb.text(b.text, centre + n * 0.3f - b.right * (0.5f * tw) - up * (3.5f * px), b.right, up,
-                px, b.col, mat::Emissive);
-    }
-
-    // ---- night sky: a dome graded from city glow at the horizon to near black overhead ----
-    {
-        constexpr int kSeg = 48;
-        constexpr int kRings = 8;
-        constexpr float kR = 260.0f;
-        const Color horizon{0.040f, 0.030f, 0.042f};
-        const Color zenith{0.003f, 0.004f, 0.010f};
-        for (int ring = 0; ring < kRings; ++ring) {
-            const float e0 = (0.5f * kPiF) * static_cast<float>(ring) / kRings - 0.08f;
-            const float e1 = (0.5f * kPiF) * static_cast<float>(ring + 1) / kRings - 0.08f;
-            const float t0 = std::clamp(e0 / (0.5f * kPiF), 0.0f, 1.0f);
-            const float t1 = std::clamp(e1 / (0.5f * kPiF), 0.0f, 1.0f);
-            auto mix_c = [&](float t) {
-                const float k = std::sqrt(t);
-                return Color{horizon.r + (zenith.r - horizon.r) * k,
-                             horizon.g + (zenith.g - horizon.g) * k,
-                             horizon.b + (zenith.b - horizon.b) * k};
-            };
-            const Color c0 = mix_c(t0), c1 = mix_c(t1);
-            for (int sgi = 0; sgi < kSeg; ++sgi) {
-                const float a0 = 2.0f * kPiF * static_cast<float>(sgi) / kSeg;
-                const float a1 = 2.0f * kPiF * static_cast<float>(sgi + 1) / kSeg;
-                auto P = [&](float a, float e) {
-                    return V3{kR * std::cos(e) * std::cos(a), kR * std::sin(e), kR * std::cos(e) * std::sin(a)};
-                };
-                const V3 p00 = P(a0, e0), p10 = P(a1, e0), p11 = P(a1, e1), p01 = P(a0, e1);
-                const V3 n0 = normalize(p00) * -1.0f;
-                mb.vertex(p00, n0, c0, mat::Emissive);
-                mb.vertex(p10, n0, c0, mat::Emissive);
-                mb.vertex(p11, n0, c1, mat::Emissive);
-                mb.vertex(p00, n0, c0, mat::Emissive);
-                mb.vertex(p11, n0, c1, mat::Emissive);
-                mb.vertex(p01, n0, c1, mat::Emissive);
-            }
-        }
-    }
+    add_night_skyline(mb, 96.0f);
     return mb.verts;
 }
 
