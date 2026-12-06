@@ -1,5 +1,6 @@
-// (7) Procedural car and garage geometry invariants: finite vertices, unit normals, zero
-// degenerate triangles, FD3S proportions/detail placement, and garage MEP clearance.
+// (7) Car and garage geometry invariants: finite vertices, unit normals, zero degenerate
+// triangles, the baked wireframe's proportions and lamp, exhaust and pop-up placement, and
+// garage MEP clearance.
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -70,28 +71,23 @@ TEST_CASE(geometry, all_procedural_meshes_are_valid_and_non_degenerate) {
     CHECK(gb.max_x <= static_cast<float>(g.max_x) + 1.5f);
     CHECK(gb.min_y >= -0.01f && gb.max_y <= static_cast<float>(g.ceiling_height) + 0.05f);
 
+    // The baked Midnight Club: Los Angeles wireframe on the 2425 mm wheelbase: 4.244 m long,
+    // 1.894 m over the door mirrors, 1.191 m tall, 0.112 m underbody clearance, the figures
+    // tools/glb_scan.py measures on the donor GLB.
     const std::vector<gfx::Vertex> body = gfx::build_car_body(vp);
     const Bounds cb = check_mesh_validity(body, "car_body");
-    // FD3S dimensions: length 4.285 m with overhangs of 0.815 m front and 1.045 m rear, width
-    // 1.76 m (+ door mirrors to ~0.99 m), height ~1.23 m, underbody clearance ~0.135 m.
-    float paint_min_x = 10.0f, paint_max_x = -10.0f;
-    for (const gfx::Vertex& v : body) {
-        if (static_cast<int>(v.mat + 0.5f) != static_cast<int>(gfx::mat::Paint)) continue;
-        paint_min_x = std::min(paint_min_x, v.px);
-        paint_max_x = std::max(paint_max_x, v.px);
-    }
-    CHECK_NEAR(gfx::kAxleX, static_cast<float>(vp.cg_to_front), 1e-6f);
-    CHECK_NEAR(gfx::kAxleX, static_cast<float>(vp.cg_to_rear()), 1e-6f);
-    CHECK_NEAR(paint_max_x - static_cast<float>(vp.cg_to_front), 0.815f, 0.005f);
-    CHECK_NEAR(-paint_min_x - static_cast<float>(vp.cg_to_rear()), 1.045f, 0.005f);
-    // The physics collision box covers the same span as the painted body.
-    CHECK_NEAR(static_cast<float>(vp.box_center_x + vp.half_length), paint_max_x, 0.01f);
-    CHECK_NEAR(static_cast<float>(vp.box_center_x - vp.half_length), paint_min_x, 0.01f);
-    // Only the front plate (~6 mm) and nothing else sits proud of the paint lengthwise.
-    CHECK(cb.min_x >= paint_min_x - 0.01f && cb.max_x <= paint_max_x + 0.01f);
-    CHECK(cb.min_y >= 0.12f && cb.min_y <= 0.16f);
-    CHECK(cb.max_y >= 1.20f && cb.max_y <= 1.25f);
-    CHECK(cb.max_z <= 1.02f && cb.min_z >= -1.02f);
+    CHECK_NEAR(cb.max_x - cb.min_x, 4.244f, 0.003f);
+    CHECK_NEAR(cb.max_y, 1.191f, 0.003f);
+    CHECK_NEAR(cb.min_y, 0.112f, 0.003f);
+    CHECK(cb.max_z <= 0.950f && cb.max_z >= 0.940f && cb.min_z >= -0.950f && cb.min_z <= -0.940f);
+    CHECK_NEAR(cb.max_x, gfx::kCarNoseX, 0.001f);
+    CHECK_NEAR(cb.min_x, gfx::kCarTailX, 0.001f);
+    // The physics collision box (4.285 m x 1.760 m, centred 0.115 m behind the mid-wheelbase)
+    // covers the whole body with a little to spare at each end.
+    const float box_front = static_cast<float>(vp.box_center_x + vp.half_length);
+    const float box_rear = static_cast<float>(vp.box_center_x - vp.half_length);
+    CHECK(box_front >= cb.max_x && box_front - cb.max_x < 0.03f);
+    CHECK(box_rear <= cb.min_x && cb.min_x - box_rear < 0.03f);
 
     check_mesh_validity(gfx::build_car_glass(vp), "car_glass");
     check_mesh_validity(gfx::build_headlight_pod(false), "headlight_pod_left");
@@ -127,70 +123,53 @@ TEST_CASE(geometry, all_procedural_meshes_are_valid_and_non_degenerate) {
     check_mesh_validity(gfx::build_shadow_quad(2.50f, 1.30f), "shadow_quad");
 }
 
-TEST_CASE(geometry, fd3s_kouki_taillights_exhaust_and_popups_match_spec) {
+TEST_CASE(geometry, baked_lamps_exhaust_and_popups_match_the_donor) {
     const drift::VehicleParams vp{};
     const std::vector<gfx::Vertex> body = gfx::build_car_body(vp);
+    const auto mat_of = [](const gfx::Vertex& v) { return static_cast<int>(v.mat + 0.5f); };
+    const float wheel_r = static_cast<float>(vp.wheel_radius);
 
-    // Kouki FD3S: inner twin red tail/brake lamps (|z| < 0.50), center CHMSL, lower reverse lamps.
-    float max_tail_abs_z = 0.0f;
-    int tail_verts = 0;
-    int chmsl_verts = 0;
-    int reverse_verts = 0;
-    int right_exhaust_verts = 0;
-    int left_exhaust_verts = 0;
+    // '95 tail: two round red lamps a side, the high stop strip above them, reverse lamps low
+    // in the bumper, both exhaust mouths on the right only.
+    int lamp_verts = 0, inner_lamp_verts = 0, outer_lamp_verts = 0, chmsl_verts = 0,
+        reverse_verts = 0, right_exhaust_verts = 0, left_exhaust_verts = 0, front_amber_verts = 0;
+    float lamp_max_y = -10.0f, chmsl_min_y = 10.0f;
     for (const gfx::Vertex& v : body) {
-        const int m = static_cast<int>(v.mat + 0.5f);
-        if (m == static_cast<int>(gfx::mat::Taillight)) {
-            ++tail_verts;
-            max_tail_abs_z = std::max(max_tail_abs_z, std::abs(v.pz));
+        const int m = mat_of(v);
+        if (m == static_cast<int>(gfx::mat::Taillight) && v.px < -1.9f) {
+            ++lamp_verts;
+            lamp_max_y = std::max(lamp_max_y, v.py);
+            if (std::abs(v.pz) < 0.52f) ++inner_lamp_verts;
+            if (std::abs(v.pz) > 0.60f) ++outer_lamp_verts;
         } else if (m == static_cast<int>(gfx::mat::Chmsl)) {
             ++chmsl_verts;
+            chmsl_min_y = std::min(chmsl_min_y, v.py);
         } else if (m == static_cast<int>(gfx::mat::ReverseLamp)) {
             ++reverse_verts;
-        } else if ((m == static_cast<int>(gfx::mat::Metal) ||
-                    m == static_cast<int>(gfx::mat::Chrome)) &&
+        } else if ((m == static_cast<int>(gfx::mat::Metal) || m == static_cast<int>(gfx::mat::Chrome)) &&
                    v.px < -2.05f && v.py < 0.32f) {
             if (v.pz > 0.30f) ++right_exhaust_verts;
             if (v.pz < -0.30f) ++left_exhaust_verts;
-        }
-    }
-    // Kouki layout (Mazda Brand Space Spirit R, straight rear): per side the outer round lamp
-    // is the amber turn signal and the two inboard ones are red tail/brake.
-    float min_rear_amber_abs_z = 10.0f;
-    for (const gfx::Vertex& v : body) {
-        if (static_cast<int>(v.mat + 0.5f) == static_cast<int>(gfx::mat::ReflectorAmber) &&
-            v.px < -1.70f) {
-            min_rear_amber_abs_z = std::min(min_rear_amber_abs_z, std::abs(v.pz));
-        }
-    }
-    CHECK(tail_verts > 0);
-    CHECK_MSG(max_tail_abs_z < min_rear_amber_abs_z,
-              "red tail lamps reach |z| %.3f, outboard of the amber turn lamps at %.3f",
-              max_tail_abs_z, min_rear_amber_abs_z);
-    CHECK(chmsl_verts > 0);
-    CHECK(reverse_verts > 0);
-    CHECK(right_exhaust_verts > 0);
-    CHECK(left_exhaust_verts == 0);  // single right-side (+Z) FD3S exhaust layout
-
-    // Series 8 front almond combination lamps: faceted amber reflectors + clear acrylic covers.
-    int front_amber_verts = 0;
-    for (const gfx::Vertex& v : body) {
-        if (static_cast<int>(v.mat + 0.5f) == static_cast<int>(gfx::mat::ReflectorAmber) &&
-            v.px > 1.70f) {
+        } else if (m == static_cast<int>(gfx::mat::ReflectorAmber) && v.px > 1.70f) {
             ++front_amber_verts;
         }
     }
-    const std::vector<gfx::Vertex> glass = gfx::build_car_glass(vp);
-    int lamp_glass_verts = 0;
-    for (const gfx::Vertex& v : glass) {
-        if (static_cast<int>(v.mat + 0.5f) == static_cast<int>(gfx::mat::LampGlass)) {
-            ++lamp_glass_verts;
-        }
-    }
+    CHECK(lamp_verts > 0 && inner_lamp_verts > 0 && outer_lamp_verts > 0);
+    CHECK(chmsl_verts > 0);
+    CHECK(chmsl_verts < 2000);  // the thin strip only: 52 triangles of the lamp part
+    CHECK_MSG(chmsl_min_y > lamp_max_y, "stop strip starts at y %.3f, below the lamp tops %.3f",
+              chmsl_min_y, lamp_max_y);
+    CHECK(reverse_verts > 0);
     CHECK(front_amber_verts > 0);
-    CHECK(lamp_glass_verts > 0);
+    CHECK(right_exhaust_verts > 0);
+    CHECK(left_exhaust_verts == 0);  // single right-side (+Z) FD3S exhaust layout
+    // The flames leave from the baked mouths, which sit just inside the chrome pipe's rear.
+    for (const auto& tip : gfx::kExhaustTips) {
+        CHECK(tip[0] < -2.05f && tip[1] > 0.2f && tip[1] < 0.32f && tip[2] > 0.30f);
+    }
 
-    // Articulated pop-up headlight pod: hidden inside nose at 0 rad, headlamp raised at open rad.
+    // Articulated pop-up headlight pod: closed it sits in the nose; at open rad the lens faces
+    // forward above the bonnet.
     const std::vector<gfx::Vertex> pod = gfx::build_headlight_pod(true);
     const gfx::M4 closed_xf =
         gfx::translate({gfx::kHeadlightHingeX, gfx::kHeadlightHingeY, gfx::kHeadlightHingeZ});
@@ -206,7 +185,7 @@ TEST_CASE(geometry, fd3s_kouki_taillights_exhaust_and_popups_match_spec) {
         lid_max_x = std::max(lid_max_x, pc.x);
         lid_min_z = std::min(lid_min_z, pc.z);
         lid_max_z = std::max(lid_max_z, pc.z);
-        if (static_cast<int>(v.mat + 0.5f) == static_cast<int>(gfx::mat::HeadLamp)) {
+        if (mat_of(v) == static_cast<int>(gfx::mat::HeadLamp)) {
             const gfx::V3 po = open_xf.transform_point({v.px, v.py, v.pz});
             lens_min_y = std::min(lens_min_y, po.y);
             lens_max_x = std::max(lens_max_x, po.x);
@@ -214,11 +193,11 @@ TEST_CASE(geometry, fd3s_kouki_taillights_exhaust_and_popups_match_spec) {
             lens_max_z = std::max(lens_max_z, po.z);
         }
     }
-    // Body paint in a 40 mm ring around the closed lid's planform, and directly ahead of the
+    // Painted body in a 40 mm ring around the closed lid's planform, and directly ahead of the
     // raised lens across its width.
     float ring_max_y = -10.0f, ahead_max_y = -10.0f;
     for (const gfx::Vertex& v : body) {
-        if (static_cast<int>(v.mat + 0.5f) != static_cast<int>(gfx::mat::Paint)) continue;
+        if (mat_of(v) != static_cast<int>(gfx::mat::Paint)) continue;
         const bool in_lid = v.px >= lid_min_x && v.px <= lid_max_x && v.pz >= lid_min_z &&
                             v.pz <= lid_max_z;
         const bool near_lid = v.px >= lid_min_x - 0.04f && v.px <= lid_max_x + 0.04f &&
@@ -229,82 +208,30 @@ TEST_CASE(geometry, fd3s_kouki_taillights_exhaust_and_popups_match_spec) {
             ahead_max_y = std::max(ahead_max_y, v.py);
         }
     }
-    CHECK(closed_min_y > 0.45f);  // closed housing stays inside nose above bumper floor
-    // Closed lid is flush with the fender crest around it: neither proud of it nor sunk.
-    CHECK_MSG(std::abs(closed_max_y - ring_max_y) < 0.008f,
+    CHECK(closed_min_y > 0.38f);  // closed housing stays inside the nose above bumper floor
+    // The hinge is the rear edge of the lid: nothing of the closed pod hangs behind it.
+    CHECK(lid_min_x > gfx::kHeadlightHingeX - 0.002f);
+    CHECK_MSG(std::abs(closed_max_y - ring_max_y) < 0.015f,
               "closed lid top %.4f vs surrounding fender %.4f", closed_max_y, ring_max_y);
     // Raised lamp clears the nose: the lens's lowest point is above the body just ahead of it.
     CHECK_MSG(lens_min_y > ahead_max_y + 0.02f, "raised lens min y %.4f vs nose ahead %.4f",
               lens_min_y, ahead_max_y);
 
-    // Full-lock (+/-VehicleParams::max_steer, 0.72 rad) steered front 235 mm tire must clear the
-    // recessed inner wheel-well wall.
-    const std::vector<gfx::Vertex> front_wheel =
-        gfx::build_wheel(static_cast<float>(vp.wheel_radius), 0.235f, true);
-    const drift::Vec2 fr_off = vp.wheel_offset(drift::FR);
-    const float fr_x = static_cast<float>(fr_off.x);
-    const float fr_z = static_cast<float>(-fr_off.y);  // +0.73 m
-    float min_steered_z = 10.0f;
-    for (const float steer : {-static_cast<float>(vp.max_steer), 0.0f,
-                              static_cast<float>(vp.max_steer)}) {
-        const gfx::M4 hub =
-            gfx::translate({fr_x, static_cast<float>(vp.wheel_radius), fr_z}) * gfx::rotate_y(steer);
-        for (const gfx::Vertex& v : front_wheel) {
-            const gfx::V3 wp = hub.transform_point({v.px, v.py, v.pz});
-            min_steered_z = std::min(min_steered_z, wp.z);
-        }
-    }
-    // Check inner wheel-well wall vertices in the front axle longitudinal band (x in fr_x +/- 0.35).
-    float max_front_well_inner_z = 0.0f;
+    // The resting 235 mm front tyre sits inside the donor's arch: no body vertex lies within
+    // the tyre's cylinder (the rear hub's suspension arms are the only ones there, and they
+    // sit inside the rim barrel).
+    int front_intruders = 0;
+    int rear_outside_barrel = 0;
     for (const gfx::Vertex& v : body) {
-        if (std::abs(v.px - fr_x) < 0.35f && v.py > 0.16f && v.py < 0.65f && v.pz > 0.20f &&
-            v.pz < 0.60f && static_cast<int>(v.mat + 0.5f) == static_cast<int>(gfx::mat::Trim)) {
-            max_front_well_inner_z = std::max(max_front_well_inner_z, v.pz);
+        const float fr = std::hypot(v.px - static_cast<float>(vp.cg_to_front), v.py - wheel_r);
+        if (fr < 0.32f && v.py > 0.05f && v.pz > 0.6125f && v.pz < 0.8475f) ++front_intruders;
+        const float rr = std::hypot(v.px + static_cast<float>(vp.cg_to_rear()), v.py - wheel_r);
+        if (rr < 0.32f && v.py > 0.05f && v.pz > 0.6025f && v.pz < 0.8575f && rr > 0.20f) {
+            ++rear_outside_barrel;
         }
     }
-    CHECK_MSG(max_front_well_inner_z > 0.35f && max_front_well_inner_z + 0.015f < min_steered_z,
-              "front inner liner z=%.3f intrudes on full-lock tire min_z=%.3f",
-              max_front_well_inner_z, min_steered_z);
-
-    // Rear license plate "FD3S" text vertices must be symmetrically centered around z = 0.
-    // The plate's green lettering is the only colour of its kind on the rear half of the car.
-    float plate_min_z = 10.0f, plate_max_z = -10.0f;
-    for (const gfx::Vertex& v : body) {
-        if (v.px < 0.0f && v.g > 0.18f && v.r < 0.08f && v.b < 0.12f) {
-            plate_min_z = std::min(plate_min_z, v.pz);
-            plate_max_z = std::max(plate_max_z, v.pz);
-        }
-    }
-    CHECK(plate_min_z < 0.0f && plate_max_z > 0.0f);
-    CHECK_NEAR(plate_min_z + plate_max_z, 0.0f, 0.002f);
-
-    // Front JDM plate: centred on the nose, its lettering likewise centred about z = 0.
-    float front_plate_min_z = 10.0f, front_plate_max_z = -10.0f;
-    for (const gfx::Vertex& v : body) {
-        if (v.px > 0.0f && v.g > 0.18f && v.r < 0.08f && v.b < 0.12f) {
-            front_plate_min_z = std::min(front_plate_min_z, v.pz);
-            front_plate_max_z = std::max(front_plate_max_z, v.pz);
-        }
-    }
-    CHECK(front_plate_min_z < 0.0f && front_plate_max_z > 0.0f);
-    CHECK_NEAR(front_plate_min_z + front_plate_max_z, 0.0f, 0.002f);
-}
-
-// The shader undoes gfx::body_fit with the same Newton step to keep shut lines on the panels;
-// the C++ inverse must round-trip across the whole body envelope.
-TEST_CASE(geometry, body_fit_inverse_round_trips_over_the_body) {
-    float worst = 0.0f;
-    for (float x = -2.3f; x <= 2.1f; x += 0.05f) {
-        for (float y = 0.1f; y <= 1.3f; y += 0.05f) {
-            for (float z = -0.95f; z <= 0.95f; z += 0.05f) {
-                const gfx::V3 p{x, y, z};
-                const gfx::V3 r = gfx::body_fit_inverse(gfx::body_fit(p));
-                worst = std::max({worst, std::abs(r.x - p.x), std::abs(r.y - p.y),
-                                  std::abs(r.z - p.z)});
-            }
-        }
-    }
-    CHECK_MSG(worst < 1e-4f, "body_fit round trip error %.6f m", worst);
+    CHECK(front_intruders == 0);
+    CHECK(rear_outside_barrel == 0);
 }
 
 TEST_CASE(geometry, garage_overhead_signs_and_grates_respect_clearances) {

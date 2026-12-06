@@ -1,4 +1,4 @@
-// meshgen.hpp — procedural geometry: FD3S RX-7 body and wheels, the garage, decals.
+// meshgen.hpp — geometry: the baked Midnight Club: Los Angeles RX-7 wireframe, procedural wheels, the garage, decals.
 #pragma once
 
 #include <string>
@@ -49,46 +49,19 @@ inline constexpr float ReflectorAmber = 24.0f;
 inline constexpr float LampGlass = 25.0f;
 }  // namespace mat
 
-/// Shared pop-up headlight hinge pivot in car-local metres (+X forward, +Y up, +/-Z right/left).
-inline constexpr float kHeadlightHingeX = 1.44f;
-inline constexpr float kHeadlightHingeY = 0.728f;
-inline constexpr float kHeadlightHingeZ = 0.535f;
-inline constexpr float kHeadlightOpenRad = 0.60f;
+/// Shared pop-up headlight hinge pivot in car-local metres (+X forward, +Y up, +/-Z right/left):
+/// the rear edge of the baked lid, where the pod turns (baked::kPodHinge).
+inline constexpr float kHeadlightHingeX = 1.5172f;
+inline constexpr float kHeadlightHingeY = 0.6743f;
+inline constexpr float kHeadlightHingeZ = 0.5933f;
+inline constexpr float kHeadlightOpenRad = 1.00f;
 
-/// FD3S overhangs: the body is designed on a symmetric +/-2.1425 m grid, then remapped
-/// lengthwise so it reaches 0.815 m ahead of the front axle and 1.045 m behind the rear axle
-/// (docs/rx7-fd3s-reference-images.md, Q5: a near-orthographic side photo scaled by the
-/// 2425 mm wheelbase, with three game models agreeing within 40 mm). Between the start points the map is the identity, so the
-/// wheel arches, doors and scoop keep their design positions; past them it eases over
-/// kOverhangBlend into a constant scale.
-inline constexpr float kDesignTip = 2.1425f;
-inline constexpr float kAxleX = 1.2125f;
-inline constexpr float kOverhangFront = 0.815f;
-inline constexpr float kOverhangRear = 1.045f;
-inline constexpr float kOverhangFrontStart = 1.68f;
-inline constexpr float kOverhangRearStart = 1.74f;  ///< magnitude; applies at x < -1.74
-inline constexpr float kOverhangBlend = 0.12f;
-inline constexpr float kOverhangFrontScale =
-    (kAxleX + kOverhangFront - kOverhangFrontStart - 0.5f * kOverhangBlend) /
-    (kDesignTip - kOverhangFrontStart - 0.5f * kOverhangBlend);
-inline constexpr float kOverhangRearScale =
-    (kAxleX + kOverhangRear - kOverhangRearStart - 0.5f * kOverhangBlend) /
-    (kDesignTip - kOverhangRearStart - 0.5f * kOverhangBlend);
-
-/// Design-grid x -> car-local x (see kOverhangFront).
-float overhang_x(float x_design);
-/// d(overhang_x)/dx at a design-grid x.
-float overhang_slope(float x_design);
-/// Car-local x -> design-grid x: the inverse of overhang_x.
-float overhang_design_x(float x_local);
-/// Shape correction measured from a scan-based FD3S model (gfx::fit in car_fit_field.hpp):
-/// car-local position after the overhang remap -> final body position. Scales z by a table
-/// over (x, y), then lifts y by a table over (x, |z|) that fades in between y 0.58 and 0.80.
-V3 body_fit(V3 p);
-/// Inverse of body_fit.
-V3 body_fit_inverse(V3 p);
-/// MSL declarations of the overhang constants and body-fit tables, prepended to kShaderSource.
-std::string car_shape_msl_constants();
+/// Extents of the baked body along X (baked::kBoundsMax[0], kBoundsMin[0]): nose and tail tips.
+inline constexpr float kCarNoseX = 2.0070f;
+inline constexpr float kCarTailX = -2.2370f;
+/// The baked exhaust mouths (baked::kExhaustTips), car frame, metres: x, y, z each.
+inline constexpr float kExhaustTips[][3] = {{-2.0974f, 0.2864f, 0.4458f}, {-2.0819f, 0.2864f, 0.5413f}};
+inline constexpr int kExhaustTipCount = 2;
 
 struct Color {
     float r, g, b;
@@ -117,11 +90,16 @@ public:
 };
 
 std::vector<Vertex> build_garage(const drift::Garage& g);
+/// The baked Midnight Club: Los Angeles wireframe (car_mesh_data.hpp): shell, lamps, bumpers,
+/// interior, suspension, everything but glass, the pop-up pods, rims and tyres.
 std::vector<Vertex> build_car_body(const drift::VehicleParams& p);
-/// Translucent Fresnel-tinted windshield, side windows, and sweeping fastback rear hatch.
+/// The baked window panes; colour channels carry frit distance, hatch and windshield flags.
 std::vector<Vertex> build_car_glass(const drift::VehicleParams& p);
-/// Retractable pop-up headlight pod in hinge-local space (hinge at origin, rotates around +Z).
+/// Baked pop-up pod in hinge-local space (hinge at origin, rotates around +Z); left is the
+/// mirror of the right-hand pod.
 std::vector<Vertex> build_headlight_pod(bool right_side);
+/// MSL declarations of the measured lamp circles and lens, prepended to kShaderSource.
+std::string car_shape_msl_constants();
 /// Wheel centred at the origin, axle along Z; the rim face points to +Z if outer_positive_z.
 std::vector<Vertex> build_wheel(float radius, float width, bool outer_positive_z);
 /// Non-spinning Spirit R brake caliper in hub-local space (steers with wheel, does not spin).
