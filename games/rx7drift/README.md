@@ -18,7 +18,8 @@ cmake --preset release && cmake --build --preset release
 ./build/release/bin/rx7drift     # -O3 -mcpu=apple-m1 -flto=thin
 ./build/release/bin/rx7drift --capture ./captures  # headless Metal PPM showcase capture
 ./build/release/drift_bench      # handling figures per engine map and diff (--csv for a sheet)
-./build/release/car_glb car.glb  # our procedural car as one GLB
+./build/release/car_glb car.glb  # our car as a GLB, for the scanner
+python3 tools/glb_scan.py RECOVERED.glb --compare car.glb --html compare.html
 ```
 
 **metal-cpp lookup order:** `-DMETAL_CPP_DIR=…`, then `$METAL_CPP_DIR`, then `third_party/metal-cpp`,
@@ -80,6 +81,8 @@ physics/   drift_physics: a headless static library (links only the C++ runtime)
 tests/     zero-dependency harness, 73 cases in 8 CTest suites (incl. procedural geometry and the HUD)
 tools/     drift_bench: 0-100, 400 m, 100-0, free-rev, lift turn-in and held-drift figures
            car_glb: the procedural car as one GLB (carmodels frame: Y-up, facing -Z, +X right)
+           glb_scan.py: scans any car GLB (container, parts, materials, textures, wireframe,
+           wheelbase, sections) and sets a recovered mesh against ours (--compare, --html)
 game/      rx7drift executable
   metal_impl.cpp  the only TU defining NS_/CA_/MTL_PRIVATE_IMPLEMENTATION
   renderer        CAMetalLayer from SDL_Metal_GetLayer, 4x memoryless MSAA, reverse-Z Depth32Float,
@@ -126,7 +129,7 @@ shrinks in narrow windows.
 
 **Verified on Apple Silicon:** both Debug (ASan + UBSan) and Release (ThinLTO) builds compile with
 zero warnings under full `-Werror` and link against Metal, QuartzCore, Foundation, and SDL2; all
-**8 of 8 CTest suites (73 cases)** pass in Debug and Release; the embedded MSL shaders compile
+**10 of 10 CTest suites (73 cases and the two tool checks)** pass in Debug and Release; the embedded MSL shaders compile
 cleanly on the local Metal device; and headless 4× memoryless MSAA Metal captures (`--capture`)
 render all 5 factory paints, pop-up states, reverse/brake lighting, and desktop/portrait/tiny HUD
 layouts (including boost bar, active differential readout and the telemetry overlay) cleanly. Live
