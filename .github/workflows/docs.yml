@@ -13,4 +13,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Check links, examples, and the launch catalog
-        run: python3 scripts/check-docs.py
+        run: |
+          python3 scripts/check-docs.py
+          python3 scripts/source-manifest.py --check

@@ -1,0 +1,42 @@
+name: macOS builds and tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  arm64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure and test with sanitizers
+        run: |
+          cmake --preset debug
+          cmake --build --preset debug --parallel 4
+          ctest --preset debug --parallel 4
+      - name: Build and test the release
+        run: |
+          cmake --preset release
+          cmake --build --preset release --parallel 4
+          ctest --preset release --parallel 4
+      - name: Verify package and static SDL2 linkage
+        run: |
+          app=build/release/bin/rx7drift.app
+          binary="$app/Contents/MacOS/rx7drift"
+          plutil -lint "$app/Contents/Info.plist"
+          test "$(lipo -archs "$binary")" = arm64
+          otool -L "$binary" | tee "$RUNNER_TEMP/rx7drift-linkage.txt"
+          if grep -i 'libSDL' "$RUNNER_TEMP/rx7drift-linkage.txt"; then
+            exit 1
+          fi
+          "$binary" --help
+      - name: Archive the Finder app
+        run: ditto -c -k --keepParent build/release/bin/rx7drift.app "$RUNNER_TEMP/rx7drift-arm64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rx7drift-macos-arm64
+          path: ${{ runner.temp }}/rx7drift-arm64.zip

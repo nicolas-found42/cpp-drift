@@ -1,5 +1,0 @@
--- Required C++26 mode verified: -std=c++26
--- Headless mode: no SDL2, Metal, frameworks, or window server required
--- Configuring done (0.0s)
--- Generating done (0.0s)
--- Build files have been written to: /workspace/scratch/95fd0d5b6101/tokyo-drift-metal/build/debug

@@ -71,30 +71,23 @@ def main():
     require(source.startswith(ASSIGNMENT) and source.endswith(";"), "Unexpected catalog wrapper")
     catalog = json.loads(source[len(ASSIGNMENT):-1])
     require(isinstance(catalog, list) and catalog, "The catalog has no games")
+    require(len(catalog) == 1 and catalog[0]["id"] == "rx7drift", "Expected the single RX-7 Drift entry")
+    (game,) = catalog
+    check_entry(game)
+    require((ROOT / "CMakeLists.txt").is_file(), "The CMake project must be at the root")
+    require(not (ROOT / "games").exists(), "Standalone projects still exist")
     readme = README.read_text()
-    release_rows = re.findall(r"^\| .+? \| `(\./games/[^\s`]+|open games/[^\s`]+)` \|$", readme, re.M)
-    expected_rows = set()
-    for game in catalog:
-        check_entry(game)
-        folder = ROOT / "games" / game["id"]
-        require((folder / "CMakeLists.txt").is_file(), f"No CMake project for {game['id']}")
-        require((folder / "README.md").is_file(), f"No project README for {game['id']}")
-        executable = f"games/{game['id']}/{game['launch']}"
-        expected_rows.add(f"open {executable}" if executable.endswith(".app") else f"./{executable}")
-    require(len(expected_rows) == len({game["id"] for game in catalog}) == len(catalog), "Duplicate catalog entries")
-    require(Counter(release_rows) == Counter(expected_rows), "README release commands differ from the catalog")
-    for field in sorted(REQUIRED | OPTIONAL):
-        require(readme.count(f"### {field}\n") == 1, f"Expected one reference entry for {field}")
-    for body in re.findall(r"```json\n(.*?)\n```", readme, re.S):
-        example = json.loads(body)
-        check_entry(example)
-        require(example in catalog, "README catalog example differs from the actual entry")
-    for body in re.findall(r"```bash\n(.*?)\n```", readme, re.S):
-        subprocess.run(["bash", "-n"], input=body, text=True, check=True)
-    documents = [README, *ROOT.glob("docs/*.md"), *ROOT.glob("games/*/README.md")]
+    launch = f"open {game['launch']}"
+    require(launch in readme, "README launch command differs from the catalog")
+    require((ROOT / "index.html").is_file() and (ROOT / "setup-hub.command").is_file(),
+            "Missing offline launcher entry point")
+
+    documents = [README, *sorted(ROOT.glob("docs/*.md"))]
     for document in documents:
         check_links(document)
-    print(f"{len(catalog)} catalog entries and release commands checked. Links in {len(documents)} documents resolve.")
+        for body in re.findall(r"```bash\n(.*?)\n```", document.read_text(), re.S):
+            subprocess.run(["bash", "-n"], input=body, text=True, check=True)
+    print(f"Root launch catalog and links in {len(documents)} documents verified.")
 
 
 if __name__ == "__main__":

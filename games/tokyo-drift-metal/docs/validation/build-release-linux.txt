@@ -1,8 +1,0 @@
-[1/8] Building CXX object CMakeFiles/drift_presentation_tests.dir/src/synth.cpp.o
-[2/8] Building CXX object CMakeFiles/drift_physics.dir/src/physics.cpp.o
-[3/8] Linking CXX static library libdrift_physics.a
-[4/8] Building CXX object CMakeFiles/drift_presentation_tests.dir/tests/presentation_tests.cpp.o
-[5/8] Building CXX object CMakeFiles/drift_tests.dir/tests/physics_tests.cpp.o
-[6/8] Linking CXX executable drift_tests
-[7/8] Building CXX object CMakeFiles/drift_presentation_tests.dir/src/render_geometry.cpp.o
-[8/8] Linking CXX executable drift_presentation_tests
