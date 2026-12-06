@@ -107,38 +107,172 @@ float filtered_pulse(float p, float duty) {
     return saturate(i);
 }
 
-// Procedural garage reflection matching the actual ceiling fixture layout:
-// x = -36 + 8*ix (ix=0..9, 1.2 m tubes along X), z in {-19.0, -9.25, +9.25, +19.0}.
+// Procedural garage reflection matching the actual B2F architecture:
+// floor bounce -> teal dado + yellow safety stripe -> concrete wall -> dark cross-beams &
+// 1.2 m fluorescent tube rows (x = -36 + 8*ix, z in {-19.0, -9.25, +9.25, +19.0}).
 float3 environment(float3 R, float3 P, float perceptual_roughness) {
     const float r2 = perceptual_roughness * perceptual_roughness;
-    // Lower floor -> teal wall dado -> upper concrete wall -> dark ceiling slab.
-    float3 col = mix(float3(0.016, 0.019, 0.023), float3(0.022, 0.048, 0.055),
-                     smoothstep(-0.35, -0.02, R.y));
-    col = mix(col, float3(0.055, 0.060, 0.065), smoothstep(-0.02, 0.14, R.y));
-    col = mix(col, float3(0.028, 0.032, 0.038), smoothstep(0.18, 0.45, R.y));
+    // Lower concrete floor bounce -> horizon dado band (teal + thin amber safety line) -> ceiling.
+    float3 col = mix(float3(0.020, 0.024, 0.030), float3(0.024, 0.058, 0.066),
+                     smoothstep(-0.34, -0.02, R.y));
+    // Crisp illuminated garage wall & amber stripe right at the horizon (classic car-paint reflection).
+    const float stripe_band = exp(-pow((R.y - 0.015) / (0.022 + 0.14 * r2), 2.0));
+    col += float3(0.11, 0.095, 0.035) * (stripe_band * (1.0 - 0.65 * r2));
+    col = mix(col, float3(0.075, 0.082, 0.090), smoothstep(0.01, 0.12, R.y));
+    col = mix(col, float3(0.022, 0.026, 0.033), smoothstep(0.15, 0.42, R.y));
 
-    if (R.y > 0.02) {
+    if (R.y > 0.015) {
         const float t = (2.73 - P.y) / R.y;
         if (t > 0.0) {
             const float2 hit = P.xz + R.xz * t;
-            // Nearest ceiling light along X (clamped to the 10 fixtures at -36..+36 step 8).
+            // Rhythmic structural concrete cross-beams every 6 m along X modulate ceiling reflection.
+            const float beam_dx = abs(hit.x - round(hit.x / 6.0) * 6.0);
+            const float beam_mask = 1.0 - smoothstep(0.18, 0.42 + r2 * 1.4, beam_dx);
+            col *= (1.0 - 0.48 * beam_mask * smoothstep(0.06, 0.24, R.y));
+
+            // Nearest ceiling light along X (10 fixtures at -36..+36 step 8).
             const float lx = clamp(round((hit.x + 36.0) / 8.0), 0.0, 9.0) * 8.0 - 36.0;
             const float dx = abs(hit.x - lx);
             // Nearest ceiling fixture row along Z: exact rows at +/-9.25 and +/-19.0.
             const float az = abs(hit.y);
             const float dz = min(abs(az - 9.25), abs(az - 19.0));
 
-            const float bx = 0.06 + r2 * 2.2;
-            const float bz = 0.05 + r2 * 1.6;
+            const float bx = 0.04 + r2 * 2.0;
+            const float bz = 0.035 + r2 * 1.4;
             const float sx = 1.0 - smoothstep(max(0.60 - bx * 0.25, 0.0), 0.60 + bx, dx);
             const float sz = 1.0 - smoothstep(max(0.075 - bz * 0.25, 0.0), 0.075 + bz, dz);
-            const float energy = 1.0 / ((1.0 + r2 * 5.0) * (1.0 + r2 * 3.5));
-            const float dist_fade = (1.0 - smoothstep(26.0, 48.0, t)) * smoothstep(0.02, 0.14, R.y);
-            const float3 tube_rgb = float3(2.8, 3.0, 3.05);
+            const float energy = 1.0 / ((1.0 + r2 * 5.2) * (1.0 + r2 * 3.6));
+            const float dist_fade = (1.0 - smoothstep(26.0, 50.0, t)) * smoothstep(0.015, 0.12, R.y);
+            const float3 tube_rgb = float3(3.6, 3.85, 3.95);
             col += tube_rgb * (sx * sz * energy * dist_fade);
         }
     }
     return col;
+}
+
+// FD3S body shut lines and the left-only round fuel door in car-local space.
+// Returns float4(signed distance in m, local gradient) so gaps can be filtered and edges bevelled.
+float4 eval_fd3s_panel_seam(float3 p) {
+    float best_d = 10.0;
+    float3 best_g = float3(1.0, 0.0, 0.0);
+    const float az = abs(p.z);
+    const float sz = (p.z < 0.0) ? -1.0 : 1.0;
+
+    // 1) Front hood nose transverse seam connecting the two pop-up headlight lids (|z| <= 0.405).
+    if (p.y > 0.56 && az <= 0.415 && p.x > 1.66 && p.x < 1.92) {
+        const float u = az / 0.405;
+        const float x_curve = 1.805 - 0.048 * u * u;
+        const float d = p.x - x_curve;
+        if (abs(d) < abs(best_d)) {
+            best_d = d;
+            best_g = normalize(float3(1.0, 0.0, 0.096 * u * sz / 0.405));
+        }
+    }
+    // 2) Signature FD3S wrap-around clamshell hood side seams (x in 0.52..1.44, y > 0.72).
+    if (p.y > 0.72 && p.x >= 0.52 && p.x <= 1.45 && az > 0.34 && az < 0.72) {
+        const float t = saturate((p.x - 0.52) / (1.44 - 0.52));
+        const float z_hood = mix(0.650, 0.398, smoothstep(0.0, 1.0, t));
+        const float d = az - z_hood;
+        if (abs(d) < abs(best_d)) {
+            best_d = d;
+            best_g = normalize(float3(0.26, 0.0, sz));
+        }
+    }
+    // 3) Front bumper-to-fender joint sweeping from pop-up outer corner down to front wheel arch.
+    if (az > 0.60 && p.x > 1.48 && p.x < 1.84 && p.y > 0.44 && p.y < 0.65) {
+        const float d = (p.x - 1.545) * 0.58 - (p.y - 0.465) * 0.815;
+        if (abs(d) < abs(best_d)) {
+            best_d = d;
+            best_g = float3(0.58, -0.815, 0.0);
+        }
+    }
+    // 4) Front door shut line dropping behind the fender D-scoop & Spirit R badge (y in 0.16..0.815).
+    if (az > 0.66 && p.y >= 0.16 && p.y <= 0.815 && p.x > 0.36 && p.x < 0.58) {
+        const float yn = (p.y - 0.48) / 0.33;
+        const float x_fd = 0.468 + 0.016 * yn * yn + 0.008 * yn;
+        const float d = p.x - x_fd;
+        if (abs(d) < abs(best_d)) {
+            best_d = d;
+            best_g = normalize(float3(1.0, -0.10 * yn, 0.0));
+        }
+    }
+    // 5) Iconic FD3S forward-sweeping rear door shut line (belt -0.835 -> rocker sill -0.495).
+    if (az > 0.66 && p.y >= 0.205 && p.y <= 0.875 && p.x > -0.94 && p.x < -0.42) {
+        const float t = saturate((0.70 - p.y) / 0.495);
+        const float x_rd = -0.835 + 0.340 * pow(t, 1.85);
+        const float d = p.x - x_rd;
+        if (abs(d) < abs(best_d)) {
+            best_d = d;
+            best_g = normalize(float3(1.0, 1.15 * pow(max(t, 1e-3), 0.85), 0.0));
+        }
+    }
+    // 6) Door lower sill horizontal cut along rocker (y = 0.212, x in [-0.495, +0.470]).
+    if (az > 0.66 && p.x >= -0.495 && p.x <= 0.470 && p.y > 0.16 && p.y < 0.27) {
+        const float d = p.y - 0.212;
+        if (abs(d) < abs(best_d)) {
+            best_d = d;
+            best_g = float3(0.0, 1.0, 0.0);
+        }
+    }
+    // 7) Round fuel filler door, left (-Z) rear quarter only.
+    if (p.z < -0.70 && p.x < -1.52 && p.x > -1.82 && p.y > 0.52 && p.y < 0.82) {
+        const float2 delta = p.xy - float2(-1.665, 0.668);
+        const float r = length(delta);
+        const float d = r - 0.072;
+        if (abs(d) < abs(best_d)) {
+            best_d = d;
+            const float2 gr = delta / max(r, 1e-4);
+            best_g = float3(gr.x, gr.y, 0.0);
+        }
+    }
+    // 8) Rear bumper-to-quarter horizontal/swept joint below outer Kouki taillight corner.
+    if (az > 0.64 && p.x < -1.50 && p.x > -1.96 && p.y > 0.46 && p.y < 0.72) {
+        const float t = saturate((-1.54 - p.x) / 0.36);
+        const float y_rb = mix(0.495, 0.680, smoothstep(0.0, 1.0, t));
+        const float d = p.y - y_rb;
+        if (abs(d) < abs(best_d)) {
+            best_d = d;
+            best_g = normalize(float3(0.45, 1.0, 0.0));
+        }
+    }
+    // 9) Rear hatch liftback outer seam on upper deck flanking the bubble rear glass.
+    if (p.y > 0.80 && p.x < -1.58 && p.x > -1.98 && az > 0.46 && az < 0.62) {
+        const float d = az - 0.545;
+        if (abs(d) < abs(best_d)) {
+            best_d = d;
+            best_g = float3(0.0, 0.0, sz);
+        }
+    }
+    return float4(best_d, best_g);
+}
+
+// Analytical self-occlusion for the FD3S body in car-local space (grounds wing, arches & scoop).
+float fd3s_car_ao(float3 p, float3 N) {
+    float ao = 1.0;
+    const float az = abs(p.z);
+    // 1) Under-wing shadow cast softly onto the rear decklid beneath the Series 8 airfoil blade.
+    if (p.x < -1.68 && p.y > 0.78 && p.y < 0.97 && az < 0.66) {
+        const float wx = 1.0 - smoothstep(0.06, 0.22, abs(p.x + 1.93));
+        const float wz = 1.0 - smoothstep(0.50, 0.66, az);
+        const float wy = smoothstep(0.78, 0.86, p.y) * (1.0 - smoothstep(0.91, 0.96, p.y));
+        ao *= 1.0 - 0.44 * wx * wz * wy * saturate(N.y * 0.8 + 0.2);
+    }
+    // 2) Wheel-arch cavity & rolled fender-lip return darkening around all 4 wheel wells.
+    const float d_af = length(p.xy - float2(1.2125, 0.320));
+    const float d_ar = length(p.xy - float2(-1.2125, 0.320));
+    const float d_arch = min(d_af, d_ar);
+    const float arch_in = (1.0 - smoothstep(0.345, 0.395, d_arch)) * (1.0 - smoothstep(0.81, 0.865, az));
+    ao *= 1.0 - 0.58 * arch_in;
+    // 3) Stamped front fender extraction D-scoop depth darkening (x in 0.52..0.79, y in 0.20..0.50).
+    if (p.x > 0.52 && p.x < 0.79 && p.y > 0.20 && p.y < 0.50 && az > 0.76) {
+        const float sx = 1.0 - smoothstep(0.06, 0.14, abs(p.x - 0.68));
+        const float sy = 1.0 - smoothstep(0.07, 0.15, abs(p.y - 0.345));
+        const float depth = 1.0 - smoothstep(0.785, 0.842, az);
+        ao *= 1.0 - 0.52 * sx * sy * depth;
+    }
+    // 4) Soft lower rocker undercut & tucked bumper apron bounce darkening.
+    ao *= mix(0.62, 1.0, smoothstep(0.12, 0.34, p.y));
+    return ao;
 }
 
 // Khronos PBR Neutral tone mapper (zero hue shift on saturated Vintage Red & brake lamps).
@@ -364,7 +498,6 @@ fragment float4 scene_fs(VOut in [[stage_in]],
     float3 N = normalize(in.normal);
     if (dot(N, V) < 0.0) N = -N;  // geometry is double-sided; light the side we see
     const float ndv = max(dot(N, V), 1e-4);
-    const float3 R = reflect(-V, N);
 
     float3 base = in.color;
     float3 emissive = float3(0.0);
@@ -376,6 +509,8 @@ fragment float4 scene_fs(VOut in [[stage_in]],
     float out_alpha = in.alpha_scale;
     bool is_garage = false;
     bool pure_emissive = false;
+
+    float car_ao_mul = 1.0;
 
     if (m == 1 || m == 9) {  // epoxy-sealed concrete slab / worn floor paint
         is_garage = true;
@@ -534,14 +669,65 @@ fragment float4 scene_fs(VOut in [[stage_in]],
         out_alpha = is_smoked
                         ? clamp(mix(0.36, 0.88, f_lens) * in.alpha_scale, 0.34, 0.90)
                         : clamp(mix(0.14, 0.72, f_lens) * in.alpha_scale, 0.12, 0.76);
-    } else if (m == 4) {  // FD3S dual-lobe clearcoat automotive paint
-        // Vertex colour acts as subtle shade multiplier so panel seams/crevices can darken cleanly.
-        base = fu.paint_color.rgb * in.color;
+    } else if (m == 4) {  // FD3S dual-lobe clearcoat paint w/ panel shut lines, bevels, flop & mica flake
+        const float3 dpx_l = dfdx(in.local_pos);
+        const float3 dpy_l = dfdy(in.local_pos);
+        const bool is_main_body = (in.local_pos.y > 0.11);
+        const float flop = mix(0.66, 1.12, pow(ndv, 0.56));
+        base = fu.paint_color.rgb * in.color * flop;
         metallic = fu.paint_color.w;
-        roughness = 0.34;
+        roughness = mix(0.24, 0.29, metallic);
         clearcoat = 1.0;
-        cc_roughness = 0.07;
-        env_scale = 1.25;
+        cc_roughness = 0.042;
+        env_scale = 1.65;
+
+        // Anti-aliased triplanar micro-flake sparkle (visible up close on metallic/mica finishes).
+        if (metallic > 0.08) {
+            const float3 fp_cell = in.local_pos * 1550.0;
+            const float foot = length(dpx_l * 1550.0) + length(dpy_l * 1550.0);
+            const float flake_vis = (1.0 - smoothstep(0.45, 1.35, foot)) * saturate(metallic * 1.4);
+            if (flake_vis > 0.01) {
+                const float3 cell = floor(fp_cell);
+                const float h1 = hash21(cell.xy + cell.z * 37.1);
+                const float h2 = hash21(cell.yz + cell.x * 53.7);
+                const float sparkle = smoothstep(0.72, 0.98, h1);
+                base *= 1.0 + 0.24 * sparkle * flake_vis;
+                N = normalize(N + float3(h1 - 0.5, h2 - 0.5, (h1 + h2) * 0.5 - 0.5) *
+                                      (0.06 * flake_vis));
+            }
+        }
+
+        if (is_main_body) {
+            car_ao_mul = fd3s_car_ao(in.local_pos, N);
+            // Shut lines filtered by their analytic screen footprint, with a world-space micro-bevel.
+            const float4 seam = eval_fd3s_panel_seam(in.local_pos);
+            const float sd = seam.x;
+            const float ad = abs(sd);
+            if (ad < 0.018) {
+                const float fw = max(abs(dot(dpx_l, seam.yzw)) + abs(dot(dpy_l, seam.yzw)), 0.00055);
+                const float gap = 1.0 - smoothstep(0.0010 - fw, 0.0016 + fw, ad);
+                const float seam_ao = 1.0 - 0.34 * (1.0 - smoothstep(0.0014, 0.013, ad));
+                // Transform analytical seam gradient into world space via car forward vector.
+                const float2 fwd_xz = fu.head_dir.xz;
+                const float fwd_len = max(length(fwd_xz), 1e-4);
+                const float3 fwd_w = float3(fwd_xz.x / fwd_len, 0.0, fwd_xz.y / fwd_len);
+                const float3 right_w = float3(-fwd_w.z, 0.0, fwd_w.x);
+                const float3 g_w =
+                    fwd_w * seam.y + float3(0.0, 1.0, 0.0) * seam.z + right_w * seam.w;
+                const float3 g_t = g_w - N * dot(g_w, N);
+                const float gt_len = length(g_t);
+                if (gt_len > 1e-4) {
+                    const float bev_zone =
+                        smoothstep(0.0012, 0.0025, ad) * (1.0 - smoothstep(0.0025, 0.0078, ad));
+                    const float bev_atten = 1.0 - smoothstep(0.0025, 0.0095, fw);
+                    const float sgn = (sd >= 0.0) ? -1.0 : 1.0;
+                    N = normalize(N + (g_t / gt_len) * (sgn * 0.22 * bev_zone * bev_atten));
+                }
+                base = mix(base * seam_ao, float3(0.004, 0.005, 0.006), gap);
+                clearcoat *= (1.0 - gap);
+                roughness = mix(roughness, 0.85, gap);
+            }
+        }
     } else if (m == 5) {  // JDM Fresnel-tinted automotive glass w/ black ceramic frit & rear defroster
         const float edge_d = in.color.r;       // 0 at black weatherstrip -> 1 at 48 mm inward
         const float is_hatch = in.color.g;     // 1 on compound-curved bubble rear hatch
@@ -620,11 +806,13 @@ fragment float4 scene_fs(VOut in [[stage_in]],
     } else if (m == 22) {  // Spirit R 314 mm cross-drilled ventilated cast-iron brake rotor
         const float r_rot = length(in.local_pos.xy);
         const float theta = atan2(in.local_pos.y, in.local_pos.x);
+        const float rot_fw = max(length(fwidth(in.local_pos.xy)), 0.00075);
         // Fine concentric lathe / pad-sweep score lines.
         const float fp_r = max(fwidth(r_rot * 360.0), 1e-3);
         const float sweep = mix(0.5, 0.5 + 0.5 * sin(r_rot * 360.0), 1.0 - smoothstep(0.25, 0.85, fp_r));
-        // 10 curved arcs x 3 cross-drilled cooling holes across the swept face (r in 0.098..0.146 m).
+        // 10 curved arcs x 3 cross-drilled cooling holes with bright machined chamfered rims.
         float hole = 0.0;
+        float hole_rim = 0.0;
         if (r_rot > 0.092 && r_rot < 0.152) {
             const float sector = 2.0 * kPi / 10.0;
             const float curved_a = theta + (r_rot - 0.105) * 4.2;
@@ -632,15 +820,18 @@ fragment float4 scene_fs(VOut in [[stage_in]],
             for (int k = 0; k < 3; ++k) {
                 const float r_h = 0.105 + 0.0175 * float(k);
                 const float d_h = length(float2(r_rot - r_h, a_cell * r_h));
-                const float fw = max(fwidth(d_h), 0.0008);
-                hole = max(hole, 1.0 - smoothstep(0.0024 - fw, 0.0024 + fw, d_h));
+                hole = max(hole, 1.0 - smoothstep(0.0024 - rot_fw, 0.0024 + rot_fw, d_h));
+                hole_rim = max(hole_rim, smoothstep(0.0022, 0.0029, d_h) *
+                                             (1.0 - smoothstep(0.0032, 0.0044, d_h)));
             }
         }
-        const float3 iron = base * (0.86 + 0.24 * sweep);
-        base = mix(iron, float3(0.018, 0.020, 0.024), hole);
-        metallic = mix(0.90, 0.10, hole);
-        roughness = mix(0.26 + 0.08 * (1.0 - sweep), 0.85, hole);
-        env_scale = mix(1.05, 0.10, hole);
+        // Subtle lathe-turned radial anisotropic "bowtie" highlight modulation across rotor face.
+        const float aniso = 0.88 + 0.24 * pow(abs(sin(theta * 2.0 + 0.55)), 1.6);
+        const float3 iron = base * ((0.84 + 0.26 * sweep) * aniso + 0.22 * hole_rim);
+        base = mix(iron, float3(0.016, 0.018, 0.022), hole);
+        metallic = mix(0.92, 0.10, hole);
+        roughness = mix(0.22 + 0.09 * (1.0 - sweep), 0.85, hole);
+        env_scale = mix(1.20, 0.10, hole);
     } else if (m == 23) {  // mirror-polished chrome / diamond-cut rim lip / badges / exhaust tips
         metallic = 0.98;
         roughness = 0.07;
@@ -648,6 +839,9 @@ fragment float4 scene_fs(VOut in [[stage_in]],
     } else if (m == 14) {  // satin black automotive trim (lip, skirts, grilles, arch liners)
         roughness = 0.46;
         env_scale = 0.30;
+        if (in.local_pos.y > 0.11 && abs(in.local_pos.x) < 2.20) {
+            car_ao_mul = fd3s_car_ao(in.local_pos, N);
+        }
     } else if (m == 15) {  // glossy smoked acrylic (tail fascia garnish, mirror lens)
         roughness = 0.12;
         clearcoat = 0.85;
@@ -670,9 +864,13 @@ fragment float4 scene_fs(VOut in [[stage_in]],
         const float3 f0 = mix(float3(0.04), base, metallic);
         const float3 c_diff = base * (1.0 - metallic);
 
+        // Recompute reflection vector after any procedural seam bevel or micro-flake normal tweak.
+        const float3 R_surf = reflect(-V, N);
+        const float ndv_s = max(dot(N, V), 1e-4);
+
         // Hemispheric garage bounce ambient + closed-form analytical crevice AO.
         const float3 hemi = mix(float3(0.095, 0.103, 0.114), float3(0.125, 0.132, 0.142), N.y * 0.5 + 0.5);
-        const float ao = is_garage ? garage_ao(P, N) : mix(0.68, 1.0, smoothstep(0.08, 0.55, P.y));
+        const float ao = is_garage ? garage_ao(P, N) : (mix(0.68, 1.0, smoothstep(0.08, 0.55, P.y)) * car_ao_mul);
         float3 diff_acc = (c_diff / kPi) * (hemi * ao * 2.9);
         float3 spec_acc = float3(0.0);
 
@@ -680,7 +878,7 @@ fragment float4 scene_fs(VOut in [[stage_in]],
         const float3 tube_color = float3(0.92, 0.98, 1.00);
         const int count = clamp(int(fu.params.x + 0.5), 0, 20);
         for (int i = 0; i < count; ++i) {
-            eval_tube_light(P, N, V, R, fu.lights[i].xyz, fu.lights[i].w, tube_color,
+            eval_tube_light(P, N, V, R_surf, fu.lights[i].xyz, fu.lights[i].w, tube_color,
                             c_diff, f0, alpha, clearcoat, cc_alpha, diff_acc, spec_acc);
         }
 
@@ -699,7 +897,7 @@ fragment float4 scene_fs(VOut in [[stage_in]],
                 diff_acc += (c_diff / kPi) * head_rgb * (ndl * att);
                 const float3 H = normalize(L + V);
                 const float D = d_ggx(saturate(dot(N, H)), alpha);
-                const float Vis = v_smith_ggx_correlated(ndv, max(ndl, 1e-4), alpha);
+                const float Vis = v_smith_ggx_correlated(ndv_s, max(ndl, 1e-4), alpha);
                 const float head_spec_scale = is_garage ? 0.18 : 0.40;
                 spec_acc += (D * Vis) * f_schlick(max(dot(L, H), 1e-4), f0) * head_rgb * (ndl * att * head_spec_scale);
             }
@@ -729,11 +927,11 @@ fragment float4 scene_fs(VOut in [[stage_in]],
         }
 
         // Dual-lobe environment reflection (roughness-blurred base + crisp clearcoat).
-        const float3 f_env = f_schlick(ndv, f0);
-        float3 refl = environment(R, P, roughness) * f_env * env_scale;
+        const float3 f_env = f_schlick(ndv_s, f0);
+        float3 refl = environment(R_surf, P, roughness) * f_env * env_scale;
         if (clearcoat > 0.001) {
-            const float fc_env = f_schlick_scalar(ndv, 0.04) * clearcoat;
-            refl = refl * (1.0 - fc_env) + environment(R, P, cc_roughness) * (fc_env * env_scale * 1.15);
+            const float fc_env = f_schlick_scalar(ndv_s, 0.04) * clearcoat;
+            refl = refl * (1.0 - fc_env) + environment(R_surf, P, cc_roughness) * (fc_env * env_scale * 1.15);
         }
         color = diff_acc + spec_acc + refl * mix(0.45, 1.0, ao) + emissive;
     }
