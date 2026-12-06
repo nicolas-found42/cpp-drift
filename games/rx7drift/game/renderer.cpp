@@ -113,7 +113,7 @@ bool Renderer::init_device_and_resources(const drift::Garage& garage,
         return false;
     }
 
-    // ---- procedural geometry ---------------------------------------------------------------
+    // ---- geometry ----------------------------------------------------------------------------
     garage_buf_ = upload_static(build_garage(garage), garage_count_);
     body_buf_ = upload_static(build_car_body(car), body_count_);
     glass_buf_ = upload_static(build_car_glass(car), glass_count_);
@@ -137,7 +137,7 @@ bool Renderer::init_device_and_resources(const drift::Garage& garage,
         caliper_buf_[0] != nullptr && caliper_buf_[1] != nullptr && caliper_buf_[2] != nullptr &&
         caliper_buf_[3] != nullptr && shadow_buf_ != nullptr;
     if (!meshes_ok) {
-        error = "failed to upload procedural mesh buffers to Metal";
+        error = "failed to upload mesh buffers to Metal";
         return false;
     }
     return true;
