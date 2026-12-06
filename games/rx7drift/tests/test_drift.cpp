@@ -741,3 +741,30 @@ TEST_CASE(drift, a_non_finite_or_out_of_range_assist_is_ignored_or_clamped) {
     s.set_stability_assist(1.0);
     CHECK(s.params().stability_assist == 1.0);
 }
+
+TEST_CASE(drift, a_combo_counts_the_drifts_linked_into_it) {
+    const CarState left = drifting_state(10.0, -5.8);
+    const CarState right = drifting_state(10.0, 5.8);
+    const CarState straight = drifting_state(11.0, 0.0);
+    DriftScore sc{};
+    auto hold = [&](const CarState& c, double seconds) {
+        for (int i = 0; i < static_cast<int>(seconds * Simulation::kHz); ++i) {
+            update_drift_score(sc, c, Simulation::kDt, false);
+        }
+    };
+    hold(left, 1.0);
+    CHECK(sc.links == 0);  // the first drift is not a link
+    hold(straight, 0.3);
+    hold(right, 1.0);
+    CHECK(sc.links == 1);
+    hold(straight, 0.3);
+    hold(left, 1.0);
+    CHECK(sc.links == 2);
+    hold(straight, 1.5);  // banks
+    CHECK(sc.combo == 0.0);
+    CHECK(sc.links == 0);
+    hold(right, 1.0);
+    CHECK(sc.links == 0);
+    update_drift_score(sc, right, Simulation::kDt, true);  // an impact clears the chain
+    CHECK(sc.links == 0);
+}

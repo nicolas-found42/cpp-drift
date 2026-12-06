@@ -20,6 +20,7 @@ struct DriftScore {
     bool drifting{false};
     bool near_pillar{false};  ///< drifting within kPillarClipGap of a pillar ("PILLAR CLIP")
     bool scraping{false};     ///< touching a wall, pillar or barrier: the slide earns nothing
+    int links{0};             ///< drifts chained into the running combo after the first
     bool operator==(const DriftScore&) const noexcept = default;
 };
 

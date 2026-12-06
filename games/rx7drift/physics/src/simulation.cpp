@@ -21,16 +21,19 @@ void update_drift_score(DriftScore& sc, const CarState& s, double dt, bool impac
         sc.near_pillar = false;
         sc.scraping = contact;
         sc.idle_time = 0.0;
+        sc.links = 0;
         return;
     }
 
     // Gate on total speed (not vl.x) so high-angle entries (>70 deg) score properly, with
     // small angle hysteresis to avoid low-angle boundary flicker.
     const double min_angle = sc.drifting ? 10.0 : 12.0;
+    const bool was_drifting = sc.drifting;
     sc.drifting = s.gear > 0 && speed > 4.5 && beta_deg > min_angle && beta_deg < 115.0;
     sc.scraping = contact;
     sc.near_pillar = sc.drifting && !contact && pillar_gap <= kPillarClipGap;
     if (sc.drifting) {
+        if (!was_drifting && sc.combo > 0.0) ++sc.links;  // caught again inside the grace window
         sc.idle_time = 0.0;
         if (!contact) {
             const double bonus = sc.near_pillar ? kPillarClipBonus : 1.0;
@@ -49,10 +52,12 @@ void update_drift_score(DriftScore& sc, const CarState& s, double dt, bool impac
             sc.multiplier = 1.0;
             sc.drift_time = 0.0;
             sc.idle_time = 0.0;
+            sc.links = 0;
         }
     } else {
         sc.drift_time = 0.0;
         sc.multiplier = 1.0;
+        sc.links = 0;
     }
 }
 
