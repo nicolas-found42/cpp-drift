@@ -51,6 +51,10 @@ double surface_grip_at(const Garage& g, Vec2 world_pt) noexcept;
 /// Deepest contact between the car box and any wall or obstacle (hit == false if none).
 Contact deepest_contact(const Garage& g, const OBB& car) noexcept;
 
+/// Gap in metres between the car box and the nearest pillar (0 when touching or overlapping;
+/// +infinity in a garage without pillars). Jersey barriers and walls do not count.
+double pillar_clearance(const Garage& g, const OBB& car) noexcept;
+
 /// True when the box overlaps nothing and lies inside the perimeter.
 inline bool is_clear(const Garage& g, const OBB& car) noexcept {
     return !deepest_contact(g, car).hit;

@@ -307,3 +307,23 @@ TEST_CASE(collision, car_box_spans_the_fd3s_overhangs_and_spawns_clear) {
     const Garage& g = s.garage();
     CHECK(!deepest_contact(g, s.car_box(CarState{.pos = g.spawn_pos, .yaw = g.spawn_yaw})).hit);
 }
+
+TEST_CASE(collision, pillar_clearance_is_the_gap_to_the_nearest_pillar_face) {
+    Garage g = scen::skidpad();
+    g.obstacles.push_back({pillar_at({0.0, 0.0}), ObstacleKind::Pillar});
+    g.obstacles.push_back({pillar_at({30.0, 0.0}), ObstacleKind::Pillar});
+    // Nose 1.0 m short of the near pillar's face.
+    CHECK_NEAR(pillar_clearance(g, car_at({-(kP.half_length + 0.45 + 1.0), 0.0}, 0.0)), 1.0, 1e-9);
+    // Broadside, rotated a quarter turn: the gap is measured from the car's flank.
+    CHECK_NEAR(pillar_clearance(g, car_at({0.0, kP.half_length + 0.45 + 0.6}, kPi / 2.0)), 0.6, 1e-9);
+    // Corner to corner across the diagonal.
+    const double d = 0.8 / std::sqrt(2.0);
+    CHECK_NEAR(pillar_clearance(g, car_at({-(kP.half_length + 0.45 + d), kP.half_width + 0.45 + d}, 0.0)), 0.8,
+               1e-9);
+    // Overlapping reads zero; the far pillar never wins over the near one.
+    CHECK(pillar_clearance(g, car_at({-kP.half_length, 0.0}, 0.0)) == 0.0);
+    // Barriers and walls are not pillars; an empty garage has infinite room.
+    Garage barrier_only = scen::skidpad();
+    barrier_only.obstacles.push_back({OBB{{0.0, 0.0}, {1.0, 0.3}, 0.0}, ObstacleKind::Barrier});
+    CHECK(std::isinf(pillar_clearance(barrier_only, car_at({-kP.half_length - 1.2, 0.0}, 0.0))));
+}

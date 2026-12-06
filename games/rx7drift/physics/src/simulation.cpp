@@ -6,7 +6,8 @@
 
 namespace drift {
 
-void update_drift_score(DriftScore& sc, const CarState& s, double dt, bool impact) noexcept {
+void update_drift_score(DriftScore& sc, const CarState& s, double dt, bool impact, double pillar_gap,
+                        bool contact) noexcept {
     const double beta = body_slip_angle(s);
     const double beta_deg = std::abs(beta) * 180.0 / kPi;
     const double speed = length(s.vel);
@@ -17,6 +18,8 @@ void update_drift_score(DriftScore& sc, const CarState& s, double dt, bool impac
         sc.multiplier = 1.0;
         sc.drift_time = 0.0;
         sc.drifting = false;
+        sc.near_pillar = false;
+        sc.scraping = contact;
         sc.idle_time = 0.0;
         return;
     }
@@ -25,11 +28,16 @@ void update_drift_score(DriftScore& sc, const CarState& s, double dt, bool impac
     // small angle hysteresis to avoid low-angle boundary flicker.
     const double min_angle = sc.drifting ? 10.0 : 12.0;
     sc.drifting = s.gear > 0 && speed > 4.5 && beta_deg > min_angle && beta_deg < 115.0;
+    sc.scraping = contact;
+    sc.near_pillar = sc.drifting && !contact && pillar_gap <= kPillarClipGap;
     if (sc.drifting) {
-        sc.drift_time += dt;
         sc.idle_time = 0.0;
-        sc.multiplier = std::min(5.0, 1.0 + 0.5 * std::floor(sc.drift_time / 2.0));
-        sc.combo += beta_deg * speed * 0.1 * sc.multiplier * dt;
+        if (!contact) {
+            const double bonus = sc.near_pillar ? kPillarClipBonus : 1.0;
+            sc.drift_time += dt * bonus;
+            sc.multiplier = std::min(5.0, 1.0 + 0.5 * std::floor(sc.drift_time / 2.0));
+            sc.combo += beta_deg * speed * 0.1 * sc.multiplier * bonus * dt;
+        }
     } else if (sc.combo > 0.0) {
         // Freeze drift_time & multiplier through the 1.2 s transition grace window so S-turn
         // direction switches keep chaining; reset only on bank-out.
@@ -85,14 +93,16 @@ void Simulation::reset() {
     ticks_ = 0;
 }
 
-double Simulation::resolve_contacts(CarState& s) const noexcept {
+double Simulation::resolve_contacts(CarState& s, bool& touched) const noexcept {
     double impact = 0.0;
+    touched = false;
     RigidBody2D body{};
     body.inv_mass = 1.0 / params_.mass;
     body.inv_inertia = 1.0 / params_.yaw_inertia;
     for (int iter = 0; iter < 8; ++iter) {
         const Contact c = deepest_contact(garage_, car_box(s));
         if (!c.hit) break;
+        touched = true;
         body.pos = s.pos;
         body.vel = s.vel;
         body.yaw_rate = s.yaw_rate;
@@ -142,10 +152,12 @@ void Simulation::step_dt(const ControlInput& raw, double dt) {
         }
     }
 
-    last_impact_ = resolve_contacts(next);
+    bool touched = false;
+    last_impact_ = resolve_contacts(next, touched);
     current_ = next;
     const bool impact = last_impact_ > 1.0 * params_.mass;  // >= ~1 m/s velocity change
-    update_drift_score(score_, current_, dt, impact);
+    update_drift_score(score_, current_, dt, impact, pillar_clearance(garage_, car_box(current_)),
+                       touched);
     ++ticks_;
 }
 

@@ -1,6 +1,7 @@
 #include "drift/garage.hpp"
 
 #include <array>
+#include <limits>
 
 namespace drift {
 
@@ -159,6 +160,28 @@ Contact deepest_contact(const Garage& g, const OBB& car) noexcept {
     for (const Obstacle& o : g.obstacles) {
         const Contact c = collide_obb_obb(car, o.box);
         if (c.hit && (!best.hit || c.depth > best.depth)) best = c;
+    }
+    return best;
+}
+
+namespace {
+
+double point_box_distance(Vec2 p, const OBB& b) noexcept {
+    const Vec2 local = rotate(p - b.center, -b.angle);
+    return std::hypot(std::max(std::abs(local.x) - b.half.x, 0.0),
+                      std::max(std::abs(local.y) - b.half.y, 0.0));
+}
+
+}  // namespace
+
+double pillar_clearance(const Garage& g, const OBB& car) noexcept {
+    double best = std::numeric_limits<double>::infinity();
+    for (const Obstacle& o : g.obstacles) {
+        if (o.kind != ObstacleKind::Pillar) continue;
+        if (collide_obb_obb(car, o.box).hit) return 0.0;
+        // Two disjoint convex boxes are closest at a corner of one of them.
+        for (const Vec2& c : car.corners()) best = std::min(best, point_box_distance(c, o.box));
+        for (const Vec2& c : o.box.corners()) best = std::min(best, point_box_distance(c, car));
     }
     return best;
 }

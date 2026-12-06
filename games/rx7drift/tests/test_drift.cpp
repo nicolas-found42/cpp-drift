@@ -592,6 +592,103 @@ TEST_CASE(drift, lsd_variants_reverse_boost_valley_and_nan_surface_resilience) {
           std::isfinite(st.boost) && length(st.vel) > 5.0);
 }
 
+namespace {
+
+CarState drifting_state(double vx, double vy) {
+    CarState c = make_rest_state(VehicleParams{}, {}, 0.0);
+    c.vel = {vx, vy};
+    return c;
+}
+
+}  // namespace
+
+TEST_CASE(drift, a_drift_that_clips_a_pillar_scores_faster) {
+    const CarState c = drifting_state(10.0, -5.8);
+    DriftScore open{};
+    DriftScore close{};
+    DriftScore just_out{};
+    for (int i = 0; i < 720; ++i) {  // 3 s
+        update_drift_score(open, c, Simulation::kDt, false);
+        update_drift_score(close, c, Simulation::kDt, false, 1.0);
+        update_drift_score(just_out, c, Simulation::kDt, false, kPillarClipGap + 0.01);
+    }
+    CHECK(close.near_pillar);
+    CHECK(!open.near_pillar);
+    CHECK(!just_out.near_pillar);
+    CHECK(just_out == open);
+    // Faster rate and a faster-building multiplier: more than the bare rate bonus.
+    CHECK_MSG(close.combo > open.combo * kPillarClipBonus, "clip %.0f vs open %.0f", close.combo, open.combo);
+    CHECK(close.multiplier > open.multiplier);
+    // Not drifting: a pillar alongside earns nothing and shows no clip.
+    DriftScore straight{};
+    update_drift_score(straight, drifting_state(12.0, 0.0), Simulation::kDt, false, 0.5);
+    CHECK(!straight.near_pillar);
+    CHECK(straight.combo == 0.0);
+}
+
+TEST_CASE(drift, scraping_pauses_the_score_without_cancelling_the_combo) {
+    const CarState c = drifting_state(10.0, -5.8);
+    DriftScore sc{};
+    for (int i = 0; i < 480; ++i) update_drift_score(sc, c, Simulation::kDt, false);
+    const DriftScore before = sc;
+    REQUIRE(before.combo > 0.0);
+    // Two seconds grinding a wall (longer than the 1.2 s bank-out grace): nothing earned, nothing lost.
+    for (int i = 0; i < 480; ++i) update_drift_score(sc, c, Simulation::kDt, false, 0.0, true);
+    CHECK(sc.scraping);
+    CHECK(!sc.near_pillar);  // touching a pillar is not clipping it
+    CHECK(sc.drifting);
+    CHECK(sc.combo == before.combo);
+    CHECK(sc.multiplier == before.multiplier);
+    CHECK(sc.drift_time == before.drift_time);
+    CHECK(sc.total == before.total);
+    // Off the wall the combo grows again from where it stood.
+    update_drift_score(sc, c, Simulation::kDt, false);
+    CHECK(!sc.scraping);
+    CHECK(sc.combo > before.combo);
+    // A real impact still cancels everything.
+    update_drift_score(sc, c, Simulation::kDt, true, 0.0, true);
+    CHECK(sc.combo == 0.0);
+    CHECK(sc.scraping);
+    CHECK(!sc.near_pillar);
+}
+
+TEST_CASE(drift, the_simulation_reports_a_pillar_clip_and_a_scrape) {
+    Simulation base = scen::establish_drift(1.0);
+    const CarState c = base.state();
+    REQUIRE(base.score().drifting);
+    const OBB box = base.car_box(c);
+    const double side = box.half.y + 0.45 + 1.0;
+    Garage g = scen::skidpad();
+    g.obstacles.push_back({OBB{box.center + rotate(Vec2{0.0, -side}, c.yaw), {0.45, 0.45}, 0.0},
+                           ObstacleKind::Pillar});
+    Simulation near(VehicleParams{}, g);
+    near.set_state(c);
+    Simulation open(VehicleParams{}, scen::skidpad());
+    open.set_state(c);
+    const ControlInput in = scen::drift_driver(c);
+    near.step(in);
+    open.step(in);
+    CHECK(near.score().near_pillar);
+    CHECK(!open.score().near_pillar);
+    CHECK(near.score().combo > open.score().combo * (kPillarClipBonus - 0.01));
+
+    // Grazing a wall sideways (too gently to count as an impact) reads as a scrape.
+    CarState pushed = c;
+    pushed.yaw = 0.0;
+    pushed.yaw_rate = 0.0;
+    pushed.vel = {0.4, 9.0};
+    double nose = -1e9;
+    for (const Vec2& k : base.car_box(pushed).corners()) nose = std::max(nose, k.x);
+    Garage walled = scen::skidpad();
+    walled.walls[1] = Wall{{-1.0, 0.0}, -(nose - 0.02)};
+    walled.max_x = nose - 0.02;
+    Simulation scrape(VehicleParams{}, walled);
+    scrape.set_state(pushed);
+    scrape.step({.throttle = 0.5});
+    CHECK(scrape.score().scraping);
+    CHECK(scrape.last_impact_impulse() < 1.0 * scrape.params().mass);
+}
+
 TEST_CASE(drift, stability_assist_catches_a_spin_and_caps_yaw_rate) {
     auto worst_slip = [](double assist, double& peak_rate) {
         VehicleParams p{};

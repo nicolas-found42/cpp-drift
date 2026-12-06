@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 
 #include "drift/garage.hpp"
 #include "drift/vehicle.hpp"
@@ -17,11 +18,21 @@ struct DriftScore {
     double idle_time{0.0};   ///< seconds since the drift ended (combo banks after a grace period)
     double angle_deg{0.0};
     bool drifting{false};
+    bool near_pillar{false};  ///< drifting within kPillarClipGap of a pillar ("PILLAR CLIP")
+    bool scraping{false};     ///< touching a wall, pillar or barrier: the slide earns nothing
     bool operator==(const DriftScore&) const noexcept = default;
 };
 
-/// Advances the score for one step. An impact cancels the running combo.
-void update_drift_score(DriftScore& score, const CarState& s, double dt, bool impact) noexcept;
+/// A drift with this much room or less to the nearest pillar scores, and builds its
+/// multiplier, kPillarClipBonus times faster (drift-game's pillar clip).
+inline constexpr double kPillarClipGap = 1.5;  ///< m, car box to pillar face
+inline constexpr double kPillarClipBonus = 1.65;
+
+/// Advances the score for one step. An impact cancels the running combo; `contact` (any touch
+/// this step) pauses scoring without cancelling; `pillar_gap` is pillar_clearance() for the car.
+void update_drift_score(DriftScore& score, const CarState& s, double dt, bool impact,
+                        double pillar_gap = std::numeric_limits<double>::infinity(),
+                        bool contact = false) noexcept;
 
 /// Rate-limits raw (often digital keyboard) controls toward their targets.
 ControlInput shape_input(const ControlInput& previous, const ControlInput& raw, double dt) noexcept;
@@ -82,7 +93,7 @@ public:
     }
 
 private:
-    double resolve_contacts(CarState& s) const noexcept;
+    double resolve_contacts(CarState& s, bool& touched) const noexcept;
 
     VehicleParams params_;
     Garage garage_;
