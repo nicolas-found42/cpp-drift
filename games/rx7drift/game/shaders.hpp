@@ -107,46 +107,129 @@ float filtered_pulse(float p, float duty) {
     return saturate(i);
 }
 
-// Procedural garage reflection matching the actual B2F architecture:
-// floor bounce -> teal dado + yellow safety stripe -> concrete wall -> dark cross-beams &
-// 1.2 m fluorescent tube rows (x = -36 + 8*ix, z in {-19.0, -9.25, +9.25, +19.0}).
+// One structural column seen in a reflection. The pillar grid is the built one: rows at z = -13.5
+// and +13.5 with columns at x = -30 + 12k, plus the island spine at z = 0 with x = -24 + 12k.
+// A ray that crosses the row plane inside a column's silhouette is occluded by it.
+void pillar_row(float3 P, float3 R, float zc, float spacing, float origin, float blur_floor,
+                thread float& t_hit, thread float3& col) {
+    if (abs(R.z) < 2e-3) return;
+    const float t = (zc - P.z) / R.z;
+    if (t <= 1e-3 || t >= t_hit) return;
+    const float hx = P.x + R.x * t;
+    const float hy = P.y + R.y * t;
+    if (hy < -0.05 || hy > 3.2) return;
+    const float px = clamp(round((hx - origin) / spacing) * spacing + origin, -30.0, 30.0);
+    const float half_w = 0.45 * (1.0 + abs(R.x / R.z));
+    const float blur = max(t * blur_floor, 0.006);
+    const float m = 1.0 - smoothstep(half_w - blur, half_w + blur, abs(hx - px));
+    if (m <= 0.002) return;
+
+    // Bare concrete column, hazard wrap to 1.2 m (stripes settle to their mean at distance), and the
+    // blue level plate above.
+    float3 c = float3(0.070, 0.073, 0.080);
+    float stripe = step(0.5, fract((hx + hy + zc) * 2.2));
+    stripe = mix(stripe, 0.5, smoothstep(0.015, 0.09, blur));
+    c = mix(c, mix(float3(0.016, 0.017, 0.020), float3(0.62, 0.42, 0.030), stripe),
+            1.0 - smoothstep(1.18, 1.22, hy));
+    c = mix(c, float3(0.018, 0.042, 0.140), smoothstep(1.90, 1.94, hy) * (1.0 - smoothstep(2.44, 2.48, hy)));
+    col = mix(col, c, m);
+    t_hit = t;
+}
+
+// The room as a reflection sees it: concrete floor with its lane paint, the ceiling slab and its
+// beams, the twin-tube troffers at their built coordinates, the dadoed perimeter walls and the
+// pillar grid. Distances are real, so a highlight in the paint lands on the fixture that made it,
+// and every feature is widened by the pixel's footprint at that depth instead of aliasing.
 float3 environment(float3 R, float3 P, float perceptual_roughness) {
-    const float r2 = perceptual_roughness * perceptual_roughness;
-    // Lower concrete floor bounce -> horizon dado band (teal + thin amber safety line) -> ceiling.
-    float3 col = mix(float3(0.020, 0.024, 0.030), float3(0.024, 0.058, 0.066),
-                     smoothstep(-0.34, -0.02, R.y));
-    // Crisp illuminated garage wall & amber stripe right at the horizon (classic car-paint reflection).
-    const float stripe_band = exp(-pow((R.y - 0.015) / (0.022 + 0.14 * r2), 2.0));
-    col += float3(0.11, 0.095, 0.035) * (stripe_band * (1.0 - 0.65 * r2));
-    col = mix(col, float3(0.075, 0.082, 0.090), smoothstep(0.01, 0.12, R.y));
-    col = mix(col, float3(0.022, 0.026, 0.033), smoothstep(0.15, 0.42, R.y));
+    // Angular size of one pixel, plus the blur the surface's own lobe adds to the image. A GGX lobe
+    // is about alpha = roughness^2 wide, not roughness, and getting that wrong smears every fixture
+    // into one continuous ribbon.
+    const float fp = 0.5 * length(fwidth(R)) + 1.5 * perceptual_roughness * perceptual_roughness;
 
-    if (R.y > 0.015) {
-        const float t = (2.73 - P.y) / R.y;
-        if (t > 0.0) {
-            const float2 hit = P.xz + R.xz * t;
-            // Rhythmic structural concrete cross-beams every 6 m along X modulate ceiling reflection.
-            const float beam_dx = abs(hit.x - round(hit.x / 6.0) * 6.0);
-            const float beam_mask = 1.0 - smoothstep(0.18, 0.42 + r2 * 1.4, beam_dx);
-            col *= (1.0 - 0.48 * beam_mask * smoothstep(0.06, 0.24, R.y));
+    float3 col = float3(0.017, 0.019, 0.023);
+    float t_best = 1e9;
 
-            // Nearest ceiling light along X (10 fixtures at -36..+36 step 8).
-            const float lx = clamp(round((hit.x + 36.0) / 8.0), 0.0, 9.0) * 8.0 - 36.0;
-            const float dx = abs(hit.x - lx);
-            // Nearest ceiling fixture row along Z: exact rows at +/-9.25 and +/-19.0.
-            const float az = abs(hit.y);
-            const float dz = min(abs(az - 9.25), abs(az - 19.0));
-
-            const float bx = 0.04 + r2 * 2.0;
-            const float bz = 0.035 + r2 * 1.4;
-            const float sx = 1.0 - smoothstep(max(0.60 - bx * 0.25, 0.0), 0.60 + bx, dx);
-            const float sz = 1.0 - smoothstep(max(0.075 - bz * 0.25, 0.0), 0.075 + bz, dz);
-            const float energy = 1.0 / ((1.0 + r2 * 5.2) * (1.0 + r2 * 3.6));
-            const float dist_fade = (1.0 - smoothstep(26.0, 50.0, t)) * smoothstep(0.015, 0.12, R.y);
-            const float3 tube_rgb = float3(3.6, 3.85, 3.95);
-            col += tube_rgb * (sx * sz * energy * dist_fade);
+    // ---- perimeter walls (x = +-42, z = +-26): grey field, teal dado, amber stripe, sign band ----
+    {
+        const float tx = (42.0 - abs(P.x)) / max(abs(R.x), 1e-4);
+        const float tz = (26.0 - abs(P.z)) / max(abs(R.z), 1e-4);
+        const float t = min(tx, tz);
+        const float hy = P.y + R.y * t;
+        if (hy > 0.0 && hy < 3.2) {
+            // A band 10 cm tall seen from 30 m is a couple of pixels; widen it with the footprint so
+            // the dado does not strobe as the camera moves.
+            const float w = 0.010 + t * fp;
+            float3 c = float3(0.052, 0.055, 0.060);
+            c = mix(c, float3(0.010, 0.028, 0.034), 1.0 - smoothstep(1.09 - w, 1.09 + w, hy));
+            c = mix(c, float3(0.190, 0.125, 0.010),
+                    smoothstep(1.09 - w, 1.09 + w, hy) * (1.0 - smoothstep(1.17 - w, 1.17 + w, hy)));
+            c = mix(c, float3(0.012, 0.014, 0.017),
+                    smoothstep(1.47 - w, 1.47 + w, hy) * (1.0 - smoothstep(2.11 - w, 2.11 + w, hy)));
+            col = c;
+            t_best = t;
         }
     }
+
+    // ---- ceiling: slab, 6 m cross beams every 6 m, soffits on the pillar rows, tube troffers ----
+    if (R.y > 2.5e-3) {
+        const float t = (2.73 - P.y) / R.y;
+        if (t < t_best) {
+            const float2 hit = P.xz + R.xz * t;
+            const float blur = max(t * fp, 0.004);
+            // Mean radiance of the ceiling over an 8 m x 9.75 m fixture bay: one twin-tube troffer,
+            // its reflector pan and the slab. A footprint wider than the bay sees this, not a single
+            // fixture, so widen every feature by its own energy share instead of letting it grow.
+            float3 c = mix(float3(0.014, 0.016, 0.019), float3(0.023, 0.024, 0.026),
+                           saturate(blur * 2.5));
+            const float beam_x = abs(hit.x - round(hit.x / 6.0) * 6.0);
+            const float beam_z = abs(hit.y - round(hit.y / 13.5) * 13.5);
+            const float m_x = 1.0 - smoothstep(0.20 - blur, 0.24 + blur, beam_x);
+            const float m_z = 1.0 - smoothstep(0.23 - blur, 0.27 + blur, beam_z);
+            c = mix(c, float3(0.042, 0.044, 0.050), saturate(max(m_x, m_z)));
+
+            // Twin 1.19 m tubes (r 17 mm, 96 mm apart) in a white enamel reflector, every 8 m in x
+            // and on the four rows z = +-9.25 / +-19.0.
+            const float lx = clamp(round((hit.x + 36.0) / 8.0), 0.0, 9.0) * 8.0 - 36.0;
+            const float az = abs(hit.y);
+            const float row = abs(az - 9.25) < abs(az - 19.0) ? 9.25 : 19.0;
+            const float dx = max(abs(hit.x - lx) - 0.595, 0.0);
+            const float dy = abs(abs(az - row) - 0.048);
+            const float d_tube = length(float2(dx, dy));
+            const float lit = 1.0 - smoothstep(0.017, 0.017 + blur + 0.030, d_tube);
+            const float pan = (1.0 - smoothstep(0.60, 0.635 + blur, max(abs(hit.x - lx) - 0.595, 0.0)))
+                            * (1.0 - smoothstep(0.070, 0.105 + blur, abs(az - row)));
+            const float fade = 1.0 - smoothstep(26.0, 46.0, t);
+            c = mix(c, float3(0.46, 0.47, 0.49), pan * 0.75 * fade);
+            // A line keeps its peak until the footprint outgrows it, then spreads its energy instead.
+            const float tube_energy = saturate(2.0 * 0.017 / (0.017 + blur));
+            c += float3(7.6, 7.9, 8.1) * (lit * fade) * tube_energy;
+            col = c;
+            t_best = t;
+        }
+    }
+
+    // ---- floor: epoxy slab, 0.15 m yellow spine line, white stall edges ----
+    if (R.y < -2.5e-3) {
+        const float t = -P.y / R.y;
+        if (t < t_best) {
+            const float2 hit = P.xz + R.xz * t;
+            const float blur = max(t * fp, 0.004);
+            float3 c = float3(0.028, 0.031, 0.035);
+            const float lane = 1.0 - smoothstep(0.075, 0.075 + blur + 0.012, abs(hit.y));
+            c = mix(c, float3(0.235, 0.175, 0.030), lane * 0.9 * saturate(2.0 * 0.075 / (0.075 + blur)));
+            const float stall_x = abs(hit.x - round(hit.x / 2.5) * 2.5);
+            const float stall = (1.0 - smoothstep(0.030, 0.030 + blur + 0.008, stall_x))
+                              * smoothstep(4.9, 5.1, abs(hit.y)) * (1.0 - smoothstep(20.0, 22.0, abs(hit.y)));
+            c = mix(c, float3(0.180, 0.180, 0.165), stall * 0.55 * saturate(2.0 * 0.030 / (0.030 + blur)));
+            col = c;
+            t_best = t;
+        }
+    }
+
+    // ---- the column grid, when one stands between the panel and the wall ----
+    pillar_row(P, R, -13.5, 12.0, -30.0, fp, t_best, col);
+    pillar_row(P, R, 0.0, 12.0, -24.0, fp, t_best, col);
+    pillar_row(P, R, 13.5, 12.0, -30.0, fp, t_best, col);
     return col;
 }
 
@@ -354,17 +437,22 @@ fragment float4 scene_fs(VOut in [[stage_in]],
         // Wide ambient penumbra + tight deep sill core matching 4.285 x 1.760 m on 5.0 x 2.6 m quad.
         const float2 q_wide = abs(uv) - float2(0.76, 0.56);
         const float d_wide = length(max(q_wide, 0.0)) + min(max(q_wide.x, q_wide.y), 0.0);
-        const float a_wide = (1.0 - smoothstep(-0.08, 0.30, d_wide)) * 0.56;
+        const float a_wide = (1.0 - smoothstep(-0.10, 0.34, d_wide)) * 0.52;
 
-        const float2 q_core = abs(uv) - float2(0.73, 0.53);
+        const float2 q_core = abs(uv) - float2(0.72, 0.52);
         const float d_core = length(max(q_core, 0.0)) + min(max(q_core.x, q_core.y), 0.0);
-        const float a_core = (1.0 - smoothstep(-0.06, 0.14, d_core)) * 0.72;
+        const float a_core = (1.0 - smoothstep(-0.05, 0.13, d_core)) * 0.70;
 
-        // Four tight dark tire-contact ellipses at (+/-1.2125/2.50, +/-0.73/1.30).
-        const float2 tire_delta = (abs(uv) - float2(0.485, 0.562)) / float2(0.165, 0.145);
-        const float a_tire = (1.0 - smoothstep(0.35, 1.15, length(tire_delta))) * 0.82;
+        // The loaded tyre's footprint: 195 mm across the tread and 73 mm fore-aft at 2.2 bar
+        // (Spirit R kerb weight, 50:50, 320 kg a corner), inside a load halo. Without this the car
+        // reads as hovering a few millimetres above the floor.
+        const float2 dp = (abs(uv) - float2(0.485, 0.5615)) / float2(0.0146, 0.0750);
+        const float r_tire = length(dp);
+        const float a_patch = (1.0 - smoothstep(0.55, 1.10, r_tire)) * 0.94;
+        const float a_halo = (1.0 - smoothstep(0.40, 2.30, r_tire)) * 0.34;
 
-        const float a = min(1.0 - (1.0 - a_wide) * (1.0 - a_core) * (1.0 - a_tire), 0.90) * in.alpha_scale;
+        const float a = min(1.0 - (1.0 - a_wide) * (1.0 - a_core) * (1.0 - a_patch) * (1.0 - a_halo),
+                            0.96) * in.alpha_scale;
         return float4(0.0, 0.0, 0.0, a);
     }
     if (m == 10) {  // skid mark: colour.x = across (-1..1), colour.z = alpha
@@ -463,7 +551,7 @@ fragment float4 scene_fs(VOut in [[stage_in]],
         const float fl = fu.params.z;
         emissive = mix(base * float3(1.0, 0.88, 0.72), base, fl) * (2.2 * fl);
         pure_emissive = true;
-    } else if (m == 8) {  // circular red pillow-grid Fresnel tail/brake optics around the measured lamps
+    } else if (m == 8) {  // smoked kouki lamp: round optics under a dark lens, lit only when braking
         const float brk = fu.params.y;
         const float az = abs(in.local_pos.z);
         // Nearest of the round lamps measured from the baked cluster (kTailLampY/Z/R).
@@ -475,24 +563,26 @@ fragment float4 scene_fs(VOut in [[stage_in]],
             }
         }
         const float2 d = float2(az - kTailLampZ[near], in.local_pos.y - kTailLampY[near]);
-        const float r_norm = saturate(length(d) / kTailLampR[near]);
-        // Fine 4.2 mm rectangular pillow-grid micro-lens optics + concentric Fresnel rings (spirit_r_8).
+        const float r_m = length(d) / kTailLampR[near];
+        // Fine 4.2 mm rectangular pillow-grid micro-lens optics inside each disc.
         const float fp_p = max(length(fwidth(d * 235.0)), 1e-3);
         const float grid_w = 1.0 - smoothstep(0.25, 0.85, fp_p);
         const float pillow =
-            mix(0.65, 0.45 + 0.55 * (0.5 + 0.5 * cos(d.x * 1450.0)) * (0.5 + 0.5 * cos(d.y * 1450.0)),
+            mix(0.72, 0.50 + 0.50 * (0.5 + 0.5 * cos(d.x * 1450.0)) * (0.5 + 0.5 * cos(d.y * 1450.0)),
                 grid_w);
-        const float ring = 0.78 + 0.22 * cos(r_norm * 18.0);
-        const float core = exp(-r_norm * r_norm * 2.2);
-        const float rim = 1.0 - 0.48 * smoothstep(0.76, 1.0, r_norm);
-        const float optic = (0.48 + 0.85 * core) * pillow * ring * rim;
-        const float3 crimson = mix(float3(0.78, 0.015, 0.010), float3(1.0, 0.14, 0.03), core * (0.25 + 0.55 * brk));
-        base = float3(0.45, 0.012, 0.008) * pillow;
-        roughness = 0.10;
+        const float disc = 1.0 - smoothstep(0.84, 0.97, r_m);
+        const float rim = smoothstep(0.82, 0.96, r_m) * (1.0 - smoothstep(0.97, 1.08, r_m));
+
+        // The lens field between the optics is smoked almost to black and mirrors the room; only
+        // the discs carry colour, and they stay dark until the brake lights come on.
+        base = mix(float3(0.0075, 0.0052, 0.0055), float3(0.075, 0.0060, 0.0048) * pillow, disc);
+        roughness = mix(0.040, 0.070, disc);
         clearcoat = 1.0;
-        cc_roughness = 0.04;
-        env_scale = 1.15;
-        emissive = crimson * (0.62 + 2.25 * brk) * optic;
+        cc_roughness = 0.032;
+        env_scale = mix(1.95, 1.40, disc);
+        const float3 crimson = mix(float3(0.50, 0.010, 0.006), float3(1.0, 0.11, 0.02),
+                                   0.40 + 0.60 * brk);
+        emissive = crimson * (disc * pillow * (0.045 + 2.45 * brk) + rim * (0.02 + 0.25 * brk));
     } else if (m == 17) {  // center CHMSL brake strip
         const float brk = fu.params.y;
         if (brk > 0.02) {
@@ -550,21 +640,19 @@ fragment float4 scene_fs(VOut in [[stage_in]],
             cc_roughness = 0.04;
             env_scale = 1.50;
         }
-    } else if (m == 24) {  // faceted deep amber turn-signal multi-reflector (Series 8 combo / Kouki)
+    } else if (m == 24) {  // Series 8 bumper combination lamp: amber lens over a faceted reflector
         // The facet grid fades to its mean once a pixel covers much of a cell, as the tail lamps' does.
         const float fp_f = max(length(fwidth(in.local_pos.yz * 440.0)), 1e-3);
         const float facet = mix(0.5, 0.5 + 0.5 * sin(in.local_pos.y * 440.0) * cos(in.local_pos.z * 440.0),
                                 1.0 - smoothstep(0.25, 0.85, fp_f));
-        const float hl = fu.head_pos.w;
-        base = mix(float3(0.76, 0.24, 0.006), float3(1.0, 0.46, 0.016), 0.32 + 0.58 * facet);
-        metallic = 0.56;
-        roughness = 0.12 + 0.08 * (1.0 - facet);
+        // The indicator is not lit with the headlamps: it is an amber lens with a dark edge, and the
+        // reflector cells behind it do the work.
+        base = mix(float3(0.26, 0.062, 0.004), float3(0.84, 0.32, 0.010), 0.22 + 0.62 * facet);
+        metallic = 0.34;
+        roughness = 0.070 + 0.055 * (1.0 - facet);
         clearcoat = 1.0;
-        cc_roughness = 0.04;
-        env_scale = 1.40;
-        if (in.local_pos.x > 1.0 && hl > 0.05) {
-            emissive = float3(1.0, 0.42, 0.015) * (0.42 * hl * (0.65 + 0.55 * facet));
-        }
+        cc_roughness = 0.030;
+        env_scale = 1.55;
     } else if (m == 25) {  // curved acrylic lamp cover (clear front almond vs smoked rear Kouki)
         const bool is_smoked = in.color.r < 0.5;
         base = is_smoked ? float3(0.012, 0.010, 0.014) : float3(0.06, 0.07, 0.08);
@@ -598,7 +686,7 @@ fragment float4 scene_fs(VOut in [[stage_in]],
                 const float h1 = hash21(cell.xy + cell.z * 37.1);
                 const float h2 = hash21(cell.yz + cell.x * 53.7);
                 const float sparkle = smoothstep(0.72, 0.98, h1);
-                base *= 1.0 + 0.24 * sparkle * flake_vis;
+                base *= 1.0 + 0.13 * sparkle * flake_vis;
                 N = normalize(N + float3(h1 - 0.5, h2 - 0.5, (h1 + h2) * 0.5 - 0.5) *
                                       (0.06 * flake_vis));
             }
@@ -607,16 +695,29 @@ fragment float4 scene_fs(VOut in [[stage_in]],
         if (is_main_body) {
             car_ao_mul = fd3s_car_ao(in.local_pos, N);
         }
+
+        // Orange peel: a factory clearcoat is never optically flat. 6-10 mm waves tilt the
+        // reflection just enough to ripple the edge of a strip light, which is the cue that
+        // separates paint from polished plastic.
+        {
+            const float2 peel_p = in.local_pos.xy * 40.0 + float2(in.local_pos.z * 17.0);
+            const float peel0 = vnoise(peel_p);
+            const float peel_x = vnoise(peel_p + float2(0.7, 0.0)) - peel0;
+            const float peel_y = vnoise(peel_p + float2(0.0, 0.7)) - peel0;
+            const float3 tx = dpx_l / max(length(dpx_l), 1e-6);
+            const float3 ty = dpy_l / max(length(dpy_l), 1e-6);
+            N = normalize(N + (tx * peel_x + ty * peel_y) * 0.025);
+        }
     } else if (m == 5) {  // JDM Fresnel-tinted automotive glass w/ black ceramic frit & rear defroster
         const float edge_d = in.color.r;       // 0 at the pane's border -> 1 at 48 mm inward
         const float is_hatch = in.color.g;     // 1 on the fastback rear hatch
         const float is_windshield = in.color.b;
-        // Solid black ceramic frit border (0..18 mm) fading via fine dot-matrix (18..32 mm).
-        const float frit_solid = 1.0 - smoothstep(0.32, 0.42, edge_d);
+        // Solid black ceramic frit border (0..15 mm) fading via fine dot-matrix (15..30 mm).
+        const float frit_solid = 1.0 - smoothstep(0.27, 0.36, edge_d);
         const float dot_grid =
-            0.5 + 0.5 * sin(in.local_pos.x * 460.0) * sin((in.local_pos.y + in.local_pos.z) * 460.0);
+            0.5 + 0.5 * sin(in.local_pos.x * 620.0) * sin((in.local_pos.y + in.local_pos.z) * 620.0);
         const float frit_dots =
-            (1.0 - smoothstep(0.40, 0.72, edge_d)) * smoothstep(0.38, 0.78, dot_grid);
+            (1.0 - smoothstep(0.34, 0.62, edge_d)) * smoothstep(0.38, 0.78, dot_grid);
         const float frit = saturate(max(frit_solid, frit_dots * 0.75));
 
         // Subtle upper windshield sun-visor shade band behind rearview mirror.
@@ -631,17 +732,19 @@ fragment float4 scene_fs(VOut in [[stage_in]],
             (1.0 - smoothstep(0.002, 0.006, abs(abs(in.local_pos.z) - 0.455)));
         const float defroster = max(def_line, def_bus);
 
-        base = mix(float3(0.014, 0.030, 0.028), float3(0.006, 0.007, 0.008), max(frit, visor));
+        // A weakly absorbing green-grey pane: the tint is in transmission, not in a dark base
+        // colour, so the cabin behind it keeps its own contrast.
+        base = mix(float3(0.010, 0.019, 0.017), float3(0.005, 0.006, 0.007), max(frit, visor));
         base = mix(base, float3(0.28, 0.14, 0.05), defroster * 0.75);
-        roughness = mix(0.04, 0.22, frit);
+        roughness = mix(0.020, 0.22, frit);
         clearcoat = 0.0;
-        env_scale = mix(1.65, 0.55, frit);
+        env_scale = mix(1.95, 0.55, frit);
         const float f_glass = f_schlick_scalar(ndv, 0.05);
         // Crystal-clear JDM automotive glazing revealing red Recaros, Kevlar backs & RHD Nardi cabin!
-        const float clear_alpha = mix(0.25, 0.90, f_glass);
+        const float clear_alpha = mix(0.17, 0.92, f_glass);
         out_alpha = clamp(max(max(clear_alpha, frit * 0.96), max(visor * 0.65, defroster * 0.55)) *
                               in.alpha_scale,
-                          0.22, 0.97);
+                          0.15, 0.97);
     } else if (m == 6) {  // vulcanized rubber (Potenza tires with tread/sidewall detail, pillar guards)
         const float r_wheel = length(in.local_pos.xy);
         const float az = abs(in.local_pos.z);
@@ -672,16 +775,19 @@ fragment float4 scene_fs(VOut in [[stage_in]],
 
             const float3 rubber_base = mix(float3(0.056, 0.060, 0.066), float3(0.044, 0.046, 0.051), is_tread);
             base = rubber_base * (1.0 - 0.58 * tread_cut) + float3(0.022, 0.024, 0.027) * sidewall_mod;
-            roughness = mix(0.54, 0.72, is_tread) + 0.14 * tread_cut;
-            env_scale = mix(0.46, 0.24, is_tread);
+            roughness = mix(0.66, 0.78, is_tread) + 0.12 * tread_cut;
+            env_scale = mix(0.20, 0.14, is_tread);
         } else {
             roughness = 0.84;
             env_scale = 0.18;
         }
     } else if (m == 7) {  // forged alloy wheels (BBS hyper-silver), exhaust, ducts, convex mirrors
+        // Forged spokes are machined flat, not mirror-polished: at 0.18 the faceted spokes flashed
+        // one pixel at a time and read as glitter. The wheel mesh lives in wheel-local space.
+        const bool is_wheel = length(in.local_pos.xy) < 0.5;
         metallic = 0.92;
-        roughness = 0.18;
-        env_scale = 1.25;
+        roughness = is_wheel ? 0.27 : 0.13;
+        env_scale = is_wheel ? 1.18 : 1.30;
     } else if (m == 22) {  // Spirit R 314 mm cross-drilled ventilated cast-iron brake rotor
         const float r_rot = length(in.local_pos.xy);
         const float theta = atan2(in.local_pos.y, in.local_pos.x);
