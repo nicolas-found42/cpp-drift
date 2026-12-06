@@ -118,6 +118,13 @@ if(DRIFT_BUILD_TESTS)
             TIMEOUT 120
             ENVIRONMENT "ASAN_OPTIONS=abort_on_error=1:halt_on_error=1:detect_stack_use_after_return=1;UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1")
     endforeach()
+
+    # The exporter's GLB must open in the scanner and measure what the exporter claims about
+    # it: one test writes it, the next reads it back.
+    add_test(NAME car_glb COMMAND car_glb ${CMAKE_BINARY_DIR}/rx7drift_car.glb)
+    add_test(NAME glb_scan COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/glb_scan.py
+        ${CMAKE_BINARY_DIR}/rx7drift_car.glb --brief --check)
+    set_tests_properties(glb_scan PROPERTIES DEPENDS car_glb TIMEOUT 300)
 endif()
 
 # ---------------------------------------------------------------------------------------------
