@@ -93,9 +93,11 @@ if(DRIFT_BUILD_TESTS)
         tests/test_hud.cpp
         tests/test_effects.cpp
         tests/test_camera.cpp
+        tests/test_audio.cpp
         game/meshgen.cpp
         game/car_mesh.cpp
-        game/hud.cpp)
+        game/hud.cpp
+        game/synth.cpp)
     target_include_directories(drift_tests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/tests
         ${CMAKE_CURRENT_SOURCE_DIR}/game)
@@ -114,7 +116,7 @@ if(DRIFT_BUILD_TESTS)
     target_link_libraries(car_glb PRIVATE drift_physics)
     drift_strict(car_glb)
 
-    foreach(suite IN ITEMS weight_transfer tire_slip drift collision timestep determinism geometry hud effects camera)
+    foreach(suite IN ITEMS weight_transfer tire_slip drift collision timestep determinism geometry hud effects camera audio)
         add_test(NAME ${suite} COMMAND drift_tests ${suite})
         set_tests_properties(${suite} PROPERTIES
             TIMEOUT 120
@@ -197,6 +199,7 @@ if(DRIFT_BUILD_GAME)
         game/meshgen.cpp
         game/car_mesh.cpp
         game/hud.cpp
+        game/synth.cpp
         game/audio.cpp)
     target_include_directories(rx7drift PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/game)
     # Re-state SDL's include directories as SYSTEM so its headers never trip -Werror.
