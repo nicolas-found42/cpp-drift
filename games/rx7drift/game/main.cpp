@@ -17,6 +17,7 @@
 #include <QuartzCore/QuartzCore.hpp>
 
 #include "audio.hpp"
+#include "camera.hpp"
 #include "drift/simulation.hpp"
 #include "effects.hpp"
 #include "drift/timestep.hpp"
@@ -27,6 +28,7 @@
 
 namespace {
 
+using gfx::CameraRig;
 using fx::ExhaustFlames;
 using fx::SkidMarks;
 using fx::Smoke;
@@ -39,125 +41,6 @@ float frand_hash(float x) {
     const float s = std::sin(x * 12.9898f) * 43758.5453f;
     return s - std::floor(s);
 }
-
-// --------------------------------------------------------------------------------------------
-// Camera rig: chase (follows travel direction so drift angle reads), bonnet, and TV cameras.
-// Constrained under the beams, inside the walls and out of pillars.
-// --------------------------------------------------------------------------------------------
-class CameraRig {
-public:
-    enum Mode { Chase = 0, Bonnet = 1, Tv = 2, ModeCount = 3 };
-
-    void cycle() { mode_ = static_cast<Mode>((mode_ + 1) % ModeCount); snap_ = true; }
-    void snap() { snap_ = true; }
-    const char* name() const {
-        switch (mode_) {
-            case Chase: return "CHASE";
-            case Bonnet: return "BONNET";
-            case Tv: return "TV";
-            default: return "?";
-        }
-    }
-    void add_shake(float s) { shake_ = std::min(1.0f, shake_ + s); }
-
-    void update(float dt, const drift::CarState& c, const drift::Garage& g) {
-        const V3 car = gfx::from_plan(c.pos.x, c.pos.y, 0.0f);
-        const V3 fwd{static_cast<float>(std::cos(c.yaw)), 0.0f, static_cast<float>(-std::sin(c.yaw))};
-        const float speed = static_cast<float>(drift::length(c.vel));
-        V3 travel = fwd;
-        if (speed > 2.0f) {
-            travel = gfx::normalize(V3{static_cast<float>(c.vel.x), 0.0f, static_cast<float>(-c.vel.y)});
-            if (gfx::dot(travel, fwd) < -0.2f) travel = fwd;  // reversing: stay behind the car
-        }
-        V3 desired_pos;
-        V3 desired_look;
-        float k_pos = 7.0f;
-        float k_look = 12.0f;
-        switch (mode_) {
-            case Chase: {
-                const float blend = std::clamp((speed - 2.0f) / 6.0f, 0.0f, 1.0f) * 0.6f;
-                const V3 dir = gfx::normalize(gfx::lerp(fwd, travel, blend));
-                desired_pos = car - dir * 6.0f + V3{0, 2.0f, 0};
-                desired_look = car + fwd * 1.2f + V3{0, 0.8f, 0};
-                break;
-            }
-            case Bonnet: {
-                desired_pos = car + fwd * 0.35f + V3{0, 1.12f, 0};
-                desired_look = car + fwd * 12.0f + V3{0, 0.85f, 0};
-                k_pos = k_look = 1e4f;  // rigid
-                break;
-            }
-            case Tv:
-            default: {
-                // Nearest of a ring of fixed security-camera spots, with hysteresis.
-                static const std::array<V3, 10> spots{{{-38, 2.5f, 22}, {-12, 2.5f, 22}, {12, 2.5f, 22},
-                                                       {38, 2.5f, 22}, {38, 2.5f, -22}, {12, 2.5f, -22},
-                                                       {-12, 2.5f, -22}, {-38, 2.5f, -22}, {0, 2.5f, 7},
-                                                       {0, 2.5f, -7}}};
-                std::size_t best = tv_spot_;
-                float best_d = gfx::length(spots[tv_spot_] - car) - 4.0f;
-                for (std::size_t i = 0; i < spots.size(); ++i) {
-                    const float d = gfx::length(spots[i] - car);
-                    if (d < best_d) { best_d = d; best = i; }
-                }
-                if (best != tv_spot_) { tv_spot_ = best; snap_ = true; }
-                desired_pos = spots[tv_spot_];
-                desired_look = car + V3{0, 0.6f, 0};
-                k_pos = 1e4f;
-                break;
-            }
-        }
-        if (snap_) {
-            pos_ = desired_pos;
-            look_ = desired_look;
-            snap_ = false;
-        } else {
-            pos_ = gfx::lerp(pos_, desired_pos, 1.0f - std::exp(-k_pos * dt));
-            look_ = gfx::lerp(look_, desired_look, 1.0f - std::exp(-k_look * dt));
-        }
-        constrain(g);
-        shake_ *= std::exp(-6.0f * dt);
-        time_ += dt;
-        const float fov_target = 1.08f + 0.18f * std::clamp(speed / 30.0f, 0.0f, 1.0f);
-        fov_ += (fov_target - fov_) * (1.0f - std::exp(-3.0f * dt));
-    }
-
-    V3 eye() const {
-        const float s = shake_ * 0.12f;
-        return pos_ + V3{s * std::sin(time_ * 61.0f), s * std::sin(time_ * 47.0f + 1.0f),
-                         s * std::sin(time_ * 53.0f + 2.0f)};
-    }
-    V3 look() const { return look_; }
-    float fov() const { return mode_ == Bonnet ? fov_ + 0.12f : fov_; }
-
-private:
-    void constrain(const drift::Garage& g) {
-        pos_.y = std::clamp(pos_.y, 0.45f, 2.6f);  // under the 2.75 m beams
-        pos_.x = std::clamp(pos_.x, static_cast<float>(g.min_x) + 0.35f, static_cast<float>(g.max_x) - 0.35f);
-        pos_.z = std::clamp(pos_.z, static_cast<float>(-g.max_y) + 0.35f, static_cast<float>(-g.min_y) - 0.35f);
-        for (const drift::Obstacle& o : g.obstacles) {
-            if (o.kind != drift::ObstacleKind::Pillar) continue;
-            const float cx = static_cast<float>(o.box.center.x);
-            const float cz = static_cast<float>(-o.box.center.y);
-            const float h = static_cast<float>(o.box.half.x) + 0.3f;
-            const float dx = pos_.x - cx;
-            const float dz = pos_.z - cz;
-            if (std::abs(dx) < h && std::abs(dz) < h) {  // push to the nearest face
-                if (h - std::abs(dx) < h - std::abs(dz)) pos_.x = cx + (dx < 0 ? -h : h);
-                else pos_.z = cz + (dz < 0 ? -h : h);
-            }
-        }
-    }
-
-    Mode mode_{Chase};
-    V3 pos_{};
-    V3 look_{};
-    bool snap_{true};
-    float shake_{0.0f};
-    float time_{0.0f};
-    float fov_{1.08f};
-    std::size_t tv_spot_{0};
-};
 
 // --------------------------------------------------------------------------------------------
 // Input

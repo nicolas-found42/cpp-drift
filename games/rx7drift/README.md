@@ -51,7 +51,7 @@ come in as SYSTEM includes.
 | B | engine map: light street tune (~325 PS, default) / factory Series 8 (280 PS, 314 N·m) | |
 | R | reset to spawn | B |
 | M | mute (click-free ramp) | Back |
-| C | camera: chase / bonnet / TV | Y |
+| C | camera: chase (pulls back with speed) / low / wide / bonnet / TV / orbit | Y |
 | L | headlights (animated pop-up pods) | |
 | K | cycle factory FD3S paint (Vintage Red / Yellow / Blue / White / Black) | |
 | P | pause (also pauses automatically on focus loss) | Start |
@@ -102,7 +102,10 @@ game/      rx7drift executable
   hud             5x7 bitmap-font HUD, integer-scaled from the drawable's pixel size
   audio           SDL audio callback: two-rotor pulse synthesis, exhaust resonances, overrun pops,
                   limiter, sequential-turbo whistle and blow-off, tyre screech, impact thuds
-  main            loop, input, cameras, skids, smoke, exhaust flames, per-frame NS::AutoreleasePool
+  camera          chase, low, wide, bonnet, TV and orbit rig; chase cameras clip their sight
+                  line in front of pillars
+  effects         slide analysis, skid marks, tyre smoke, exhaust flames
+  main            loop, input, per-frame NS::AutoreleasePool
 ```
 
 **Frame loop:** measured frame time, in integer ns, goes into `FixedStepClock`. Deltas are capped
