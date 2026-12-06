@@ -20,6 +20,7 @@ cmake --preset release && cmake --build --preset release
 ./build/release/drift_bench      # handling figures per engine map and diff (--csv for a sheet)
 ./build/release/car_glb car.glb  # our car as a GLB, for the scanner
 python3 tools/glb_scan.py RECOVERED.glb --compare car.glb --html compare.html
+python3 tools/glb_bake.py RECOVERED.glb game/car_mesh_data.hpp  # bake a donor's wireframe
 ```
 
 **metal-cpp lookup order:** `-DMETAL_CPP_DIR=…`, then `$METAL_CPP_DIR`, then `third_party/metal-cpp`,
