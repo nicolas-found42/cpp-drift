@@ -217,6 +217,20 @@ float top_deck_dy(float x0, float u, float front_w) {
     return mixf(base_crown, hood, hood_mask);
 }
 
+/// Inward depth of the stamped front-fender D-scoop at (x, y); 0 outside it (spirit_r_9.jpg).
+/// Its edges span ~2 body stations (24 mm) and rows (~35 mm) so the grid can resolve them;
+/// narrower edges land on the grid as a visible staircase.
+float fd3s_scoop_depth(float x, float y) {
+    if (x <= 0.50f || x >= 0.84f || y <= 0.17f || y >= 0.52f) return 0.0f;
+    const float yn = (y - 0.345f) / 0.140f;
+    const float y_env = 1.0f - smooth01(0.48f, 1.10f, std::abs(yn));
+    const float x_front_lip = 0.770f - 0.024f * yn * yn + 0.012f * yn;
+    const float x_back_fade = 0.530f + 0.022f * yn * yn;
+    const float front_roll = 1.0f - smooth01(x_front_lip - 0.040f, x_front_lip + 0.028f, x);
+    const float rear_sweep = smooth01(x_back_fade, x_front_lip - 0.040f, x);
+    return 0.056f * y_env * front_roll * std::pow(rear_sweep, 1.05f);
+}
+
 struct StationParam {
     float x_base;
     float w_end;     ///< superelliptical end planform taper (1 in mid-body -> 0 at nose/tail apex)
@@ -325,18 +339,7 @@ V3 eval_lower_shell_pt(const StationParam& sp, int j, float af, float ar) {
 
         z = std::min(hw * z_frac, 0.880f);
 
-        // Stamped body-colored FD3S front fender extraction D-scoop behind front wheel arch
-        // (matching Mazda Museum Spirit R: smooth recessed D-pocket, zero black stickers).
-        if (x > 0.50f && x < 0.80f && y > 0.17f && y < 0.52f) {
-            const float yn = (y - 0.345f) / 0.140f;
-            const float y_env = 1.0f - smooth01(0.58f, 1.02f, std::abs(yn));
-            const float x_front_lip = 0.770f - 0.024f * yn * yn + 0.012f * yn;
-            const float x_back_fade = 0.530f + 0.022f * yn * yn;
-            const float front_roll = 1.0f - smooth01(x_front_lip - 0.018f, x_front_lip + 0.008f, x);
-            const float rear_sweep = smooth01(x_back_fade, x_front_lip - 0.026f, x);
-            const float scoop = y_env * front_roll * std::pow(rear_sweep, 1.05f);
-            z -= 0.056f * scoop;
-        }
+        z -= fd3s_scoop_depth(x, y);
     } else {
         const float u = static_cast<float>(j - kSideProf) / static_cast<float>(kTopProf);
         const float z_shoulder = std::min(hw * 0.828f, 0.880f);
@@ -1225,12 +1228,23 @@ std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
         // ---- 4. Recessed dark extraction mesh tucked inside the stamped fender D-scoop ------
         // Plus authentic JDM oval amber fender repeater & triangular Spirit R shield badge.
         {
-            const float z_fend = sample_fender_outer_z(0.75f, 0.35f, af, ar);
-            // Dark vertical air-exit duct mouth nestled inside the forward wall of the D-scoop.
-            mb.quad({0.742f, 0.228f, sz * (z_fend - 0.052f)},
-                    {0.774f, 0.228f, sz * (z_fend - 0.008f)},
-                    {0.778f, 0.462f, sz * (z_fend - 0.008f)},
-                    {0.746f, 0.462f, sz * (z_fend - 0.052f)}, trim, mat::Trim);
+            // Dark air-exit duct mouth laid on the scoop's deep forward wall, 1 mm proud of it.
+            constexpr int kDuctSegs = 10;
+            auto duct_pt = [&](float x, float y) {
+                const float z = sample_fender_outer_z(x, y, af, ar) - fd3s_scoop_depth(x, y);
+                return V3{x, y, sz * (z + 0.001f)};
+            };
+            for (int k = 0; k < kDuctSegs; ++k) {
+                const float y0 = mixf(0.250f, 0.440f, static_cast<float>(k) / kDuctSegs);
+                const float y1 = mixf(0.250f, 0.440f, static_cast<float>(k + 1) / kDuctSegs);
+                const auto lip = [](float y) {
+                    const float yn = (y - 0.345f) / 0.140f;
+                    return 0.770f - 0.024f * yn * yn + 0.012f * yn;
+                };
+                mb.quad(duct_pt(lip(y0) - 0.036f, y0), duct_pt(lip(y0) - 0.006f, y0),
+                        duct_pt(lip(y1) - 0.006f, y1), duct_pt(lip(y1) - 0.036f, y1), trim,
+                        mat::Trim);
+            }
 
             // Oval amber JDM front fender side repeater lamp (x = 0.66, y = 0.575).
             const float z_rep = sample_fender_outer_z(0.66f, 0.575f, af, ar);
