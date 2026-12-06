@@ -262,6 +262,17 @@ TEST_CASE(geometry, fd3s_kouki_taillights_exhaust_and_popups_match_spec) {
     }
     CHECK(plate_min_z < 0.0f && plate_max_z > 0.0f);
     CHECK_NEAR(plate_min_z + plate_max_z, 0.0f, 0.002f);
+
+    // Front JDM plate: centred on the nose, its lettering likewise centred about z = 0.
+    float front_plate_min_z = 10.0f, front_plate_max_z = -10.0f;
+    for (const gfx::Vertex& v : body) {
+        if (v.px > 0.0f && v.g > 0.18f && v.r < 0.08f && v.b < 0.12f) {
+            front_plate_min_z = std::min(front_plate_min_z, v.pz);
+            front_plate_max_z = std::max(front_plate_max_z, v.pz);
+        }
+    }
+    CHECK(front_plate_min_z < 0.0f && front_plate_max_z > 0.0f);
+    CHECK_NEAR(front_plate_min_z + front_plate_max_z, 0.0f, 0.002f);
 }
 
 TEST_CASE(geometry, garage_overhead_signs_and_grates_respect_clearances) {
