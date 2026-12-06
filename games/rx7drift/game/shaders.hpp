@@ -775,16 +775,19 @@ fragment float4 scene_fs(VOut in [[stage_in]],
 
             const float3 rubber_base = mix(float3(0.056, 0.060, 0.066), float3(0.044, 0.046, 0.051), is_tread);
             base = rubber_base * (1.0 - 0.58 * tread_cut) + float3(0.022, 0.024, 0.027) * sidewall_mod;
-            roughness = mix(0.54, 0.72, is_tread) + 0.14 * tread_cut;
-            env_scale = mix(0.46, 0.24, is_tread);
+            roughness = mix(0.66, 0.78, is_tread) + 0.12 * tread_cut;
+            env_scale = mix(0.20, 0.14, is_tread);
         } else {
             roughness = 0.84;
             env_scale = 0.18;
         }
     } else if (m == 7) {  // forged alloy wheels (BBS hyper-silver), exhaust, ducts, convex mirrors
+        // Forged spokes are machined flat, not mirror-polished: at 0.18 the faceted spokes flashed
+        // one pixel at a time and read as glitter. The wheel mesh lives in wheel-local space.
+        const bool is_wheel = length(in.local_pos.xy) < 0.5;
         metallic = 0.92;
-        roughness = 0.18;
-        env_scale = 1.25;
+        roughness = is_wheel ? 0.27 : 0.13;
+        env_scale = is_wheel ? 1.18 : 1.30;
     } else if (m == 22) {  // Spirit R 314 mm cross-drilled ventilated cast-iron brake rotor
         const float r_rot = length(in.local_pos.xy);
         const float theta = atan2(in.local_pos.y, in.local_pos.x);
