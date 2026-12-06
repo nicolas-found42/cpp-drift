@@ -68,7 +68,7 @@ public:
     ~Renderer() { shutdown(); }
 
     /// Binds the device to SDL's CAMetalLayer, compiles the embedded MSL and uploads the
-    /// procedural meshes. On failure returns false and fills `error`.
+    /// mesh buffers. On failure returns false and fills `error`.
     bool init(CA::MetalLayer* layer, const drift::Garage& garage, const drift::VehicleParams& car,
               std::string& error);
     /// Initializes Metal without a window/CAMetalLayer for headless offscreen captures.

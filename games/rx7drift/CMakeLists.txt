@@ -106,12 +106,25 @@ if(DRIFT_BUILD_TESTS)
     target_link_libraries(drift_bench PRIVATE drift_physics)
     drift_strict(drift_bench)
 
+    # Car exporter (not a test): the procedural RX-7 as a GLB, for tools/glb_scan.py --compare.
+    add_executable(car_glb tools/car_glb.cpp game/meshgen.cpp game/car_mesh.cpp)
+    target_include_directories(car_glb PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/game)
+    target_link_libraries(car_glb PRIVATE drift_physics)
+    drift_strict(car_glb)
+
     foreach(suite IN ITEMS weight_transfer tire_slip drift collision timestep determinism geometry hud)
         add_test(NAME ${suite} COMMAND drift_tests ${suite})
         set_tests_properties(${suite} PROPERTIES
             TIMEOUT 120
             ENVIRONMENT "ASAN_OPTIONS=abort_on_error=1:halt_on_error=1:detect_stack_use_after_return=1;UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1")
     endforeach()
+
+    # The exporter's GLB must open in the scanner and measure what the exporter claims about
+    # it: one test writes it, the next reads it back.
+    add_test(NAME car_glb COMMAND car_glb ${CMAKE_BINARY_DIR}/rx7drift_car.glb)
+    add_test(NAME glb_scan COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/glb_scan.py
+        ${CMAKE_BINARY_DIR}/rx7drift_car.glb --brief --check)
+    set_tests_properties(glb_scan PROPERTIES DEPENDS car_glb TIMEOUT 300)
 endif()
 
 # ---------------------------------------------------------------------------------------------
