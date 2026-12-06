@@ -1923,6 +1923,30 @@ std::vector<Vertex> build_car_body(const drift::VehicleParams& p) {
                 mb.quad(p3, p2, p2 - n_em * 0.005f, p3 - n_em * 0.005f, chrome, mat::Chrome);
             }
         }
+
+        // 4) JDM 330x165 mm front plate, centred on a black bracket (straight-on Mazda Brand
+        //    Space Spirit R photo): its centre level with the combo lamps, its lower ~30%
+        //    overlapping the mouth's top edge, its top ~35 mm under the Flying-M. Flat and
+        //    vertical, standing just proud of the nose.
+        {
+            constexpr float kPlateY = 0.362f, kPlateHy = 0.0825f, kPlateHz = 0.165f;
+            const float x_pl = std::max({eval_nose_surface_x(kPlateY - kPlateHy, 0.0f, af, ar),
+                                         eval_nose_surface_x(kPlateY, 0.0f, af, ar),
+                                         eval_nose_surface_x(kPlateY + kPlateHy, 0.0f, af, ar)}) +
+                               0.008f;
+            mb.box({x_pl - 0.052f, kPlateY, 0.0f}, {0.050f, 0.070f, 0.120f}, trim, mat::Trim);
+            mb.box({x_pl - 0.002f, kPlateY, 0.0f}, {0.002f, kPlateHy, kPlateHz},
+                   {0.85f, 0.86f, 0.82f}, mat::Matte);
+            const float plate_px = 0.0092f;
+            const float plate_w = static_cast<float>(font::text_width("FD3S")) * plate_px;
+            // Text runs toward -Z so it reads left-to-right for a viewer facing the nose.
+            mb.text("FD3S", {x_pl + 0.001f, kPlateY - 0.047f, 0.5f * plate_w}, {0, 0, -1},
+                    {0, 1, 0}, plate_px, {0.03f, 0.22f, 0.08f}, mat::Matte);
+            for (const float bz : {-0.105f, 0.105f}) {
+                mb.disc({x_pl + 0.001f, kPlateY + 0.063f, bz}, {1, 0, 0}, {0, 1, 0}, 0.008f, 10,
+                        chrome, mat::Chrome);
+            }
+        }
     }
 
     // ---- 8. Sculpted aerodynamic teardrop door mirrors (anchored cleanly on door shoulder,
