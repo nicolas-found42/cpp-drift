@@ -1,4 +1,4 @@
-// Exports the procedural RX-7 exactly as rx7drift builds it, as one GLB, so a recovered game mesh
+// Exports the RX-7 exactly as rx7drift builds it, as one GLB, so a recovered game mesh
 // can be set against it (tools/glb_scan.py --compare). Frame: Y-up, facing -Z, +X right (the
 // convention the carmodels exports use), origin at the mid-wheelbase on the ground. One node per
 // part (body, glass, headlight pods, wheels, calipers) and one primitive per material; the game's
@@ -252,7 +252,7 @@ int main(int argc, char** argv) {
     }
 
     std::string json = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"rx7drift-car-glb\"},";
-    json += "\"extras\":{\"source\":\"rx7drift procedural car, as built by game/car_mesh.cpp\",";
+    json += "\"extras\":{\"source\":\"rx7drift car, as built by game/car_mesh.cpp\",";
     json += "\"frame\":\"Y-up, facing -Z, +X right; origin at the mid-wheelbase on the ground\",";
     json += "\"wheelbase\":" + num(static_cast<float>(vp.wheelbase)) + ",";
     json += "\"track_front\":" + num(static_cast<float>(vp.track_front)) + ",";

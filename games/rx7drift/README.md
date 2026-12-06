@@ -2,8 +2,10 @@
 
 A pure C++26 drifting game set on level B2 of a Tokyo parking garage. Targets Apple Silicon macOS:
 SDL2 for the window, input and audio; Metal through Apple's header-only **metal-cpp** for 3D (no
-Objective-C++, no `.mm` files). Zero external assets. The car, garage, paint, signage (including
-the 出口 EXIT sign), HUD font, shaders and every sound are generated in code.
+Objective-C++, no `.mm` files). Zero external asset files. The car's wireframe is the Midnight
+Club: Los Angeles RX-7 '95 mesh recovered by the owner's [carmodels](https://github.com/nicolas-found42/carmodels)
+repo, baked into a C++ header by `tools/glb_bake.py`; its wheels, the garage, paint, signage
+(including the 出口 EXIT sign), HUD font, shaders and every sound are generated in code.
 
 ## Build and run (macOS, Apple Silicon)
 
@@ -79,19 +81,24 @@ physics/   drift_physics: a headless static library (links only the C++ runtime)
               deterministic per-wheel surface_grip_at map matching concrete sheen & parking bays
   simulation  240 Hz step, anti-tunnelling sweep, contact resolution, drift scoring, input shaping
   timestep    integer-exact fixed-step accumulator (frame-delta clamp + step cap)
-tests/     zero-dependency harness, 73 cases in 8 CTest suites (incl. procedural geometry and the HUD)
+tests/     zero-dependency harness, 73 cases in 8 CTest suites (incl. car geometry and the HUD)
 tools/     drift_bench: 0-100, 400 m, 100-0, free-rev, lift turn-in and held-drift figures
-           car_glb: the procedural car as one GLB (carmodels frame: Y-up, facing -Z, +X right)
+           car_glb: the car as one GLB (carmodels frame: Y-up, facing -Z, +X right)
            glb_scan.py: scans any car GLB (container, parts, materials, textures, wireframe,
            wheelbase, sections) and sets a recovered mesh against ours (--compare, --html)
+           glb_bake.py: bakes a carmodels GLB into game/car_mesh_data.hpp (see car_mesh below)
 game/      rx7drift executable
   metal_impl.cpp  the only TU defining NS_/CA_/MTL_PRIVATE_IMPLEMENTATION
   renderer        CAMetalLayer from SDL_Metal_GetLayer, 4x memoryless MSAA, reverse-Z Depth32Float,
                   3 frames in flight, offscreen PPM capture, runtime-compiled MSL (shaders.hpp)
-  meshgen         lofted Series 8 FD3S (double-bubble roof, animated pop-up headlights, Kouki
-                  taillights, RHD interior, staggered 17" wheels + 314 mm rotors + Spirit R
-                  calipers), Tokyo B2F garage (troffers, HVAC ducts, grates, convex mirrors, JIS
-                  exit signage)
+  car_mesh_data   the Midnight Club: Los Angeles FD3S wireframe, baked: 78k triangles of shell,
+                  glass, '95 round tail lamps, bumpers, interior and suspension in the car frame,
+                  plus the measured lamp circles, headlamp lens, hinge and exhaust mouths
+  car_mesh        unpacks that wireframe with vertex colours for the game's materials (RHD-mirrored
+                  interior, one pop-up pod the renderer mirrors), and builds the procedural 17"
+                  Spirit R BBS wheels, 314 mm rotors, Spirit R calipers and the shadow quad
+  meshgen         Tokyo B2F garage (troffers, HVAC ducts, grates, convex mirrors, JIS exit
+                  signage) and decals
   hud             5x7 bitmap-font HUD, integer-scaled from the drawable's pixel size
   audio           SDL audio callback: two-rotor pulse synthesis, exhaust resonances, overrun pops,
                   limiter, sequential-turbo whistle and blow-off, tyre screech, impact thuds
@@ -130,7 +137,9 @@ shrinks in narrow windows.
 
 **Verified on Apple Silicon:** both Debug (ASan + UBSan) and Release (ThinLTO) builds compile with
 zero warnings under full `-Werror` and link against Metal, QuartzCore, Foundation, and SDL2; all
-**10 of 10 CTest suites (73 cases and the two tool checks)** pass in Debug and Release; the embedded MSL shaders compile
+**10 of 10 CTest suites (73 cases and the two tool checks)** pass in Debug and Release; `glb_scan`
+measures the baked car against its donor GLB at 1 mm mean surface deviation with every section
+within 4 mm; the embedded MSL shaders compile
 cleanly on the local Metal device; and headless 4× memoryless MSAA Metal captures (`--capture`)
 render all 5 factory paints, pop-up states, reverse/brake lighting, and desktop/portrait/tiny HUD
 layouts (including boost bar, active differential readout and the telemetry overlay) cleanly. Live
