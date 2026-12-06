@@ -83,8 +83,11 @@ public:
     std::uint32_t height() const { return height_; }
     std::uint32_t sample_count() const { return static_cast<std::uint32_t>(sample_count_); }
 
-    /// Encodes and presents one frame. Returns false when no drawable was available.
+    /// Encodes and presents one frame; false when there was nothing to draw into (no drawable
+    /// yet, a zero-sized or hidden window), so the caller can sleep instead of spinning.
     bool render(const RenderFrame& f);
+    /// Frames whose command buffer finished in error (each is logged, then rate-limited).
+    std::uint64_t gpu_errors() const { return gpu_errors_; }
     /// Encodes one frame into an offscreen resolve texture and writes a binary P6 PPM image.
     bool render_to_ppm(const RenderFrame& f, std::uint32_t width, std::uint32_t height,
                        const std::string& path, std::string& error);
@@ -135,6 +138,7 @@ private:
     std::array<std::size_t, kFramesInFlight> dynamic_capacity_{};
     std::array<MTL::CommandBuffer*, kFramesInFlight> in_flight_{};
     int slot_{0};
+    std::uint64_t gpu_errors_{0};
     std::uint32_t width_{0};
     std::uint32_t height_{0};
 };

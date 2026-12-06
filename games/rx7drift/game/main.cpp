@@ -585,6 +585,7 @@ int run_game(const app::Options& options) {
     gfx::HudState hud_state{};
     bool running = true;
     bool paused = false;
+    bool minimised = (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) != 0;
     bool headlights = true;
     float headlight_open = 1.0f;
     std::size_t paint_index = 0;
@@ -628,6 +629,13 @@ int run_game(const app::Options& options) {
             switch (e.type) {
                 case SDL_QUIT: running = false; break;
                 case SDL_WINDOWEVENT:
+                    if (e.window.event == SDL_WINDOWEVENT_MINIMIZED) {
+                        minimised = true;
+                    } else if (e.window.event == SDL_WINDOWEVENT_RESTORED ||
+                               e.window.event == SDL_WINDOWEVENT_SHOWN) {
+                        if (minimised) clock.reset();  // forget the time spent minimised
+                        minimised = false;
+                    }
                     if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
                         // Keys held while focus leaves never send their key-up: drop them, and
                         // let the clock forget the time spent away.
@@ -731,7 +739,7 @@ int run_game(const app::Options& options) {
 
         // ---- fixed-step physics -------------------------------------------------------------
         double max_impact = 0.0;
-        if (!paused) {
+        if (!paused && !minimised) {
             const drift::ControlInput sampled = sample_input(pad);
             const std::uint32_t steps = clock.advance(frame_ns);
             for (std::uint32_t i = 0; i < steps; ++i) {
@@ -778,6 +786,8 @@ int run_game(const app::Options& options) {
         audio.set_engine(static_cast<float>(car.engine_rpm), static_cast<float>(car.throttle),
                          on_limiter, static_cast<float>(car.boost));
         audio.set_tires(paused ? 0.0f : slide.screech, slide.pitch);
+        audio.set_motion(static_cast<float>(drift::length(car.vel)), static_cast<float>(car.yaw_rate));
+        audio.set_suspended(paused || minimised);
 
         // ---- camera & frame uniforms ------------------------------------------------------
         int dw = 0;
@@ -787,7 +797,7 @@ int run_game(const app::Options& options) {
                                    static_cast<std::uint32_t>(std::max(dh, 0)));
         camera.update(std::max(fx_dt, 1e-4f), car, sim.garage());
 
-        if (dw > 0 && dh > 0) {
+        if (dw > 0 && dh > 0 && !minimised) {
             const V3 eye = camera.eye();
             const M4 viewm = gfx::look_at(eye, camera.look(), {0, 1, 0});
             const V3 cam_right{viewm.at(0, 0), viewm.at(0, 1), viewm.at(0, 2)};
@@ -848,7 +858,7 @@ int run_game(const app::Options& options) {
                 sim.garage(), vp, car, eye, camera.look(), camera.fov(),
                 static_cast<std::uint32_t>(dw), static_cast<std::uint32_t>(dh), time_s,
                 headlight_open, paint_index, &skids.vertices(), &fx_verts, &hud);
-            renderer.render(rf);
+            if (!renderer.render(rf)) SDL_Delay(4);  // no drawable: don't spin
         } else {
             SDL_Delay(16);  // minimised: no drawable to present
         }

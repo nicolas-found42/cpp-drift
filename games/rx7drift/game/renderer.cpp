@@ -398,6 +398,14 @@ bool Renderer::render(const RenderFrame& f) {
     const auto s = static_cast<std::size_t>(slot_);
     if (in_flight_[s] != nullptr) {
         in_flight_[s]->waitUntilCompleted();
+        if (in_flight_[s]->status() == MTL::CommandBufferStatusError) {
+            ++gpu_errors_;
+            if (gpu_errors_ <= 3 || gpu_errors_ % 600 == 0) {
+                std::fprintf(stderr, "renderer: GPU error on a frame (%llu so far): %s\n",
+                             static_cast<unsigned long long>(gpu_errors_),
+                             describe(in_flight_[s]->error()).c_str());
+            }
+        }
         release(in_flight_[s]);
     }
 
