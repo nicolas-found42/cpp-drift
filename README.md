@@ -18,8 +18,9 @@ Open the same executable from a terminal with `./build/release/bin/rx7drift`. Fo
 Windows, use the `portable` preset and run the binary under `build/portable/bin`.
 [Build instructions for each platform](docs/BUILDING.md)
 
-The optional macOS launcher still works from disk. Run `./setup-hub.command` once and open
-`index.html` in your browser. Select **RX-7 Drift** to open `build/release/bin/rx7drift.app`.
+Open `index.html` from the checkout for the offline home page, quick start and driving guide.
+On macOS, run `./setup-hub.command` once to enable **Launch RX-7 Drift** on that page.
+[Home page source](index.html)
 
 ## Courses
 

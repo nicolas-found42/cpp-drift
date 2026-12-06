@@ -4,32 +4,139 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <title>Drift Garage</title>
+  <meta name="description" content="Launch RX-7 Drift, set up your first drive, and find the controls and handling documentation.">
+  <title>RX-7 Drift — Home and Docs</title>
   <link rel="stylesheet" href="hub/hub.css">
-  <script src="hub/games.js" defer></script>
-  <script src="hub/hub.js" defer></script>
 </head>
-<body>
-  <main class="garage">
-    <header class="garage-header">
-      <div class="garage-mark" aria-hidden="true"></div>
-      <h1>Drift Garage</h1>
-      <p>Launch RX-7 Drift on this Mac.</p>
-    </header>
+<body id="top">
+  <a class="skip" href="#content">Skip to content</a>
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a class="brand" href="#top"><span class="garage-mark" aria-hidden="true"></span> RX-7 Drift</a>
+      <nav aria-label="Documentation">
+        <a href="#quick-start">Quick start</a>
+        <a href="#learn">Learn</a>
+        <a href="#guides">Guides</a>
+        <a href="#reference">Reference</a>
+      </nav>
+    </div>
+  </header>
+  <main id="content" class="shell">
+    <section class="hero" aria-labelledby="game-title">
+      <div class="hero-copy">
+        <h1 id="game-title">RX-7 <span>Drift</span></h1>
+        <p>Learn to hold a slide in a Mazda RX-7 FD3S across seven Tokyo parking courses.</p>
+        <div class="hero-actions" id="games">
+          <a class="launch" href="cpp-drift-garage://play/rx7drift">Launch RX-7 Drift</a>
+          <a class="text-link" href="#quick-start">Set up the game <span aria-hidden="true">↓</span></a>
+        </div>
+        <p class="launch-note" id="status">Browser launch uses the macOS launcher. Linux and Windows use the native executable.</p>
+      </div>
+      <figure class="hero-image">
+        <img src="hub/rx7-b2.webp" width="1280" height="720" alt="Red Mazda RX-7 with its pop-up headlights raised in the B2 Garage.">
+        <figcaption>B2 Garage <span>In-game capture</span></figcaption>
+      </figure>
+    </section>
 
-    <ul class="games" id="games" aria-label="Games"></ul>
-    <p class="status" id="status">Your browser may ask to open Drift Garage Launcher.</p>
-    <noscript><p class="status">Enable JavaScript to use the game launcher.</p></noscript>
+    <section class="doc-section" aria-labelledby="quick-start">
+      <div class="section-intro">
+        <h2 id="quick-start">Quick start</h2>
+        <p>Run these commands from the repository root. See the build guide for compilers and graphics dependencies.</p>
+        <a class="text-link" href="docs/BUILDING.md">Build requirements <span aria-hidden="true">↗</span></a>
+      </div>
+      <div class="setup-list">
+        <details open>
+          <summary>Apple Silicon macOS</summary>
+          <div class="setup-body">
+            <p>Build the Finder app and register the browser launcher.</p>
+            <pre><code>cmake --preset release
+cmake --build --preset release
+./setup-hub.command</code></pre>
+            <p>Return to <a href="#games">Launch RX-7 Drift</a> and allow the browser to open Drift Garage Launcher.</p>
+          </div>
+        </details>
+        <details>
+          <summary>Linux</summary>
+          <div class="setup-body">
+            <pre><code>cmake --preset portable -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+cmake --build --preset portable
+./build/portable/bin/rx7drift</code></pre>
+          </div>
+        </details>
+        <details>
+          <summary>Windows</summary>
+          <div class="setup-body">
+            <p>Run these commands in an MSYS2 CLANG64 shell.</p>
+            <pre><code>cmake --preset portable -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+cmake --build --preset portable
+./build/portable/bin/rx7drift.exe</code></pre>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <section class="doc-section" aria-labelledby="learn">
+      <div class="section-intro">
+        <h2 id="learn">Learn to drift</h2>
+        <p>Start with a clean turn. Add slip once you can choose your line and where to recover.</p>
+      </div>
+      <div class="lesson-list">
+        <article>
+          <h3 id="drive">Drive a clean line</h3>
+          <p>Use the <a href="#throttle">throttle</a> to build speed, then <a href="#brake">brake</a> before the turn. The
+            <a href="#course">course control</a> cycles through the layouts. Try Gymkhana for room to steer and recover.</p>
+        </article>
+        <article>
+          <h3 id="slide">Catch a slide</h3>
+          <p>Once the car is turning, tap the <a href="#handbrake">handbrake</a> to start a slide. Release it, steer
+            against the slide and modulate the throttle. Unwind the steering as the car straightens.</p>
+        </article>
+        <article>
+          <h3 id="link">Link two drifts</h3>
+          <p>After a <a href="#slide">controlled slide</a>, catch the car and begin the next drift while the combo can still link.
+            Watch the <a href="#telemetry">telemetry display</a> to see how the car responds to your changes in steering and throttle.</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="doc-section" aria-labelledby="guides">
+      <div class="section-intro">
+        <h2 id="guides">Guides</h2>
+      </div>
+      <ul class="guide-list">
+        <li><a href="docs/BUILDING.md">Build RX-7 Drift <span aria-hidden="true">↗</span></a>
+          <p>Platform prerequisites, install paths and offline builds.</p></li>
+        <li><a href="docs/HANDLING.md">Run the handling benchmark <span aria-hidden="true">↗</span></a>
+          <p>Run 500 cases headlessly and compare tuning changes against the baseline.</p></li>
+        <li><a href="docs/VALIDATION.md">Verify a game build <span aria-hidden="true">↗</span></a>
+          <p>Test the simulation, capture frames and check the renderer.</p></li>
+      </ul>
+    </section>
+
+    <section class="doc-section" aria-labelledby="reference">
+      <div class="section-intro">
+        <h2 id="reference">Reference</h2>
+        <p>Driving controls for a first session.</p>
+        <a class="text-link" href="README.md#controls">All controls and scoring <span aria-hidden="true">↗</span></a>
+        <a class="text-link" href="README.md#courses">Course layouts <span aria-hidden="true">↗</span></a>
+      </div>
+      <table class="controls" aria-label="Driving controls">
+        <thead><tr><th scope="col">Action</th><th scope="col">Keyboard</th><th scope="col">Gamepad</th></tr></thead>
+        <tbody>
+          <tr><th scope="row" id="throttle"><a href="#drive">Throttle</a></th><td><kbd>W</kbd> <kbd>↑</kbd></td><td>RT</td></tr>
+          <tr><th scope="row" id="brake"><a href="#drive">Brake</a></th><td><kbd>S</kbd> <kbd>↓</kbd></td><td>LT</td></tr>
+          <tr><th scope="row" id="steer"><a href="#drive">Steer</a></th><td><kbd>A</kbd> <kbd>D</kbd> <kbd>←</kbd> <kbd>→</kbd></td><td>Left stick</td></tr>
+          <tr><th scope="row" id="handbrake"><a href="#slide">Handbrake</a></th><td><kbd>Space</kbd></td><td>A</td></tr>
+          <tr><th scope="row" id="course"><a href="#drive">Next course</a></th><td><kbd>N</kbd></td><td>D-pad up</td></tr>
+          <tr><th scope="row" id="telemetry"><a href="#link">Telemetry</a></th><td><kbd>G</kbd></td><td>—</td></tr>
+          <tr><th scope="row" id="reset"><a href="#drive">Reset to spawn</a></th><td><kbd>R</kbd></td><td>B</td></tr>
+        </tbody>
+      </table>
+    </section>
   </main>
-
-  <template id="game-tile">
-    <li>
-      <a class="game">
-        <span class="cover" aria-hidden="true"><span class="play"></span></span>
-        <span class="game-name"></span>
-        <span class="game-detail"></span>
-      </a>
-    </li>
-  </template>
+  <footer class="shell site-footer">
+    <a href="#top">Back to top <span aria-hidden="true">↑</span></a>
+    <a href="README.md">Repository README <span aria-hidden="true">↗</span></a>
+  </footer>
 </body>
 </html>
