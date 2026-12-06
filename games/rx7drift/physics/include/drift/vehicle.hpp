@@ -95,6 +95,10 @@ struct VehicleParams {
     double rolling_resistance{0.013};
     double half_length{2.143};        ///< collision OBB (4.285 m x 1.760 m)
     double half_width{0.880};
+    /// Collision OBB centre, m forward of the CG. The FD3S overhangs are 0.815 m front and
+    /// 1.045 m rear (docs/rx7-fd3s-reference-images.md, Q5), so the body's
+    /// centre sits 0.115 m behind the 50:50 CG.
+    double box_center_x{-0.115};
     TireParams tire_front{};
     TireParams tire_rear{.mu = 0.94,
                          .mu_long_scale = 1.05,
