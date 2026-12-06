@@ -443,9 +443,10 @@ fragment float4 scene_fs(VOut in [[stage_in]],
         const float d_core = length(max(q_core, 0.0)) + min(max(q_core.x, q_core.y), 0.0);
         const float a_core = (1.0 - smoothstep(-0.05, 0.13, d_core)) * 0.70;
 
-        // The loaded tyre's footprint: about 150 x 180 mm of tread flat on the slab, inside a load
-        // halo. Without this the car reads as hovering a few millimetres above the floor.
-        const float2 dp = (abs(uv) - float2(0.485, 0.5615)) / float2(0.030, 0.069);
+        // The loaded tyre's footprint: 195 mm across the tread and 73 mm fore-aft at 2.2 bar
+        // (Spirit R kerb weight, 50:50, 320 kg a corner), inside a load halo. Without this the car
+        // reads as hovering a few millimetres above the floor.
+        const float2 dp = (abs(uv) - float2(0.485, 0.5615)) / float2(0.0146, 0.0750);
         const float r_tire = length(dp);
         const float a_patch = (1.0 - smoothstep(0.55, 1.10, r_tire)) * 0.94;
         const float a_halo = (1.0 - smoothstep(0.40, 2.30, r_tire)) * 0.34;
