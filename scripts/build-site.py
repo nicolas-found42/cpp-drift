@@ -38,10 +38,8 @@ def local_target(href, source):
 
 
 def rewrite_link(href, source, pages, files, revision):
-    if href == SITE + "play.html":
-        return "play.html"
-    if href == SITE + ARCHIVE and source == ROOT / "index.html":
-        return ARCHIVE
+    if source == ROOT / "index.html" and href.startswith(SITE):
+        return href.removeprefix(SITE) or "index.html"
     parts, target = local_target(href, source)
     if target is None or not parts.path:
         return href
