@@ -681,7 +681,7 @@ fragment float4 scene_fs(VOut in [[stage_in]],
                 const float h1 = hash21(cell.xy + cell.z * 37.1);
                 const float h2 = hash21(cell.yz + cell.x * 53.7);
                 const float sparkle = smoothstep(0.72, 0.98, h1);
-                base *= 1.0 + 0.24 * sparkle * flake_vis;
+                base *= 1.0 + 0.13 * sparkle * flake_vis;
                 N = normalize(N + float3(h1 - 0.5, h2 - 0.5, (h1 + h2) * 0.5 - 0.5) *
                                       (0.06 * flake_vis));
             }
@@ -691,6 +691,18 @@ fragment float4 scene_fs(VOut in [[stage_in]],
             car_ao_mul = fd3s_car_ao(in.local_pos, N);
         }
 
+        // Orange peel: a factory clearcoat is never optically flat. 6-10 mm waves tilt the
+        // reflection just enough to ripple the edge of a strip light, which is the cue that
+        // separates paint from polished plastic.
+        {
+            const float2 peel_p = in.local_pos.xy * 40.0 + float2(in.local_pos.z * 17.0);
+            const float peel0 = vnoise(peel_p);
+            const float peel_x = vnoise(peel_p + float2(0.7, 0.0)) - peel0;
+            const float peel_y = vnoise(peel_p + float2(0.0, 0.7)) - peel0;
+            const float3 tx = dpx_l / max(length(dpx_l), 1e-6);
+            const float3 ty = dpy_l / max(length(dpy_l), 1e-6);
+            N = normalize(N + (tx * peel_x + ty * peel_y) * 0.025);
+        }
     } else if (m == 5) {  // JDM Fresnel-tinted automotive glass w/ black ceramic frit & rear defroster
         const float edge_d = in.color.r;       // 0 at the pane's border -> 1 at 48 mm inward
         const float is_hatch = in.color.g;     // 1 on the fastback rear hatch
