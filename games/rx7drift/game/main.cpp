@@ -128,7 +128,7 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
                                        float headlight_open, std::size_t paint_index,
                                        const std::vector<gfx::Vertex>* skids,
                                        const std::vector<gfx::Vertex>* smoke,
-                                       const gfx::HudBatch* hud) {
+                                       const gfx::HudBatch* hud, float hit_flash = 0.0f) {
     gfx::RenderFrame rf{};
     const float aspect = static_cast<float>(dw) / static_cast<float>(dh);
     const M4 viewm = gfx::look_at(eye, look, {0, 1, 0});
@@ -189,9 +189,10 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
     rf.frame.params[3] = 1.18f;
     rf.frame.extra[0] = car.gear < 0 ? 1.0f : 0.0f;
     const PaintPreset& pp = kFactoryPaints[paint_index % kFactoryPaints.size()];
-    rf.frame.paint_color[0] = pp.r;
-    rf.frame.paint_color[1] = pp.g;
-    rf.frame.paint_color[2] = pp.b;
+    const fx::Paint paint = fx::impact_tint({pp.r, pp.g, pp.b}, hit_flash);
+    rf.frame.paint_color[0] = paint.r;
+    rf.frame.paint_color[1] = paint.g;
+    rf.frame.paint_color[2] = paint.b;
     rf.frame.paint_color[3] = pp.metallic;
 
     rf.car_ground = car_ground_matrix(car);
@@ -260,11 +261,12 @@ int run_headless_capture(const std::string& out_dir) {
     auto capture = [&](const std::string& name, std::uint32_t w, std::uint32_t h,
                        const drift::CarState& car, V3 eye, V3 look, float fov, float headlight_open,
                        std::size_t paint_idx, float time_s, const std::vector<gfx::Vertex>* skids,
-                       const std::vector<gfx::Vertex>* smoke, const gfx::HudBatch* hud) -> bool {
+                       const std::vector<gfx::Vertex>* smoke, const gfx::HudBatch* hud,
+                       float hit_flash = 0.0f) -> bool {
         NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
         const gfx::RenderFrame rf = populate_render_frame(sim.garage(), sim.params(), car, eye,
                                                           look, fov, w, h, time_s, headlight_open,
-                                                          paint_idx, skids, smoke, hud);
+                                                          paint_idx, skids, smoke, hud, hit_flash);
         const bool ok = renderer.render_to_ppm(rf, w, h, out_dir + "/" + name, err);
         pool->release();
         if (!ok) {
@@ -475,6 +477,17 @@ int run_headless_capture(const std::string& out_dir) {
     gfx::build_hud(hud_pause, hpa, 1280, 720);
     ok = ok && capture("15c_paused_assist.ppm", 1280, 720, dc, deye, dlook, 1.14f, 1.0f, 0, 3.0f,
                        &dskids.vertices(), &dsmoke.vertices(), &hud_pause);
+    // A hard hit a moment ago, on blue paint: the body glows hot and the banner says CRASH!.
+    gfx::HudBatch hud_hit;
+    gfx::HudState hhi = hdt;
+    hhi.show_telemetry = false;
+    hhi.impact_flash = 0.9;
+    hhi.paint_name = kFactoryPaints[2].name;
+    hhi.drifting = false;
+    hhi.combo = 0.0;
+    gfx::build_hud(hud_hit, hhi, 1280, 720);
+    ok = ok && capture("15d_hit_flash.ppm", 1280, 720, dc, deye, dlook, 1.14f, 1.0f, 2, 3.0f,
+                       &dskids.vertices(), &dsmoke.vertices(), &hud_hit, 0.9f);
 
     // Full throttle from the spawn, then a lift at high revs: overrun flames at the twin tips.
     sim.reset();
@@ -869,7 +882,7 @@ int run_game(const app::Options& options) {
             const gfx::RenderFrame rf = populate_render_frame(
                 sim.garage(), vp, car, eye, camera.look(), camera.fov(),
                 static_cast<std::uint32_t>(dw), static_cast<std::uint32_t>(dh), time_s,
-                headlight_open, paint_index, &skids.vertices(), &fx_verts, &hud);
+                headlight_open, paint_index, &skids.vertices(), &fx_verts, &hud, impact_flash);
             if (!renderer.render(rf)) SDL_Delay(4);  // no drawable: don't spin
         } else {
             SDL_Delay(16);  // minimised: no drawable to present

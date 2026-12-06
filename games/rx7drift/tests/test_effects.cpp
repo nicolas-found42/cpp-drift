@@ -87,3 +87,28 @@ TEST_CASE(effects, a_high_rpm_lift_pops_flames_at_the_exhaust) {
     flames.clear();
     CHECK(!flames.active());
 }
+
+TEST_CASE(effects, a_hard_hit_tints_the_paint_hot_and_it_fades_back) {
+    const fx::Paint blue{0.022f, 0.145f, 0.52f};
+    const fx::Paint none = fx::impact_tint(blue, 0.0f);
+    CHECK(none.r == blue.r && none.g == blue.g && none.b == blue.b);
+    const fx::Paint tap = fx::impact_tint(blue, 0.04f);  // below the flash threshold
+    CHECK(tap.r == blue.r && tap.b == blue.b);
+    const fx::Paint nan = fx::impact_tint(blue, std::nanf(""));
+    CHECK(nan.r == blue.r && nan.g == blue.g && nan.b == blue.b);
+
+    const fx::Paint hit = fx::impact_tint(blue, 1.0f);
+    CHECK_MSG(hit.r > 0.7f && hit.b < 0.2f, "hit paint %f %f %f", static_cast<double>(hit.r),
+              static_cast<double>(hit.g), static_cast<double>(hit.b));
+    const fx::Paint over = fx::impact_tint(blue, 7.0f);  // clamps, never past the hot colour
+    CHECK(over.r == hit.r && over.g == hit.g && over.b == hit.b);
+
+    // Fading flash: red falls back monotonically to the paint.
+    float prev = hit.r;
+    for (float f = 1.0f; f >= 0.0f; f -= 0.05f) {
+        const float r = fx::impact_tint(blue, f).r;
+        REQUIRE(r <= prev + 1e-6f);
+        prev = r;
+    }
+    CHECK(prev == blue.r);
+}

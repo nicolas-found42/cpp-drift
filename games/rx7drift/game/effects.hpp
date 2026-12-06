@@ -17,6 +17,21 @@ namespace fx {
 using gfx::M4;
 using gfx::V3;
 
+/// Body paint after a hit: blends toward a hot red-orange as `flash` (0..1, decaying after the
+/// impact) rises, so a crash reads on the car as well as on the HUD (drift-game's hit flash).
+/// Linear RGB; light taps below 0.05 leave the paint alone and the blend tops out at 80 %.
+struct Paint {
+    float r, g, b;
+};
+inline Paint impact_tint(Paint base, float flash) {
+    constexpr Paint kHot{0.913f, 0.107f, 0.058f};  // sRGB (245, 92, 68)
+    if (!std::isfinite(flash)) return base;
+    const float t = std::clamp((flash - 0.05f) / 0.45f, 0.0f, 1.0f);
+    const float k = 0.8f * t * t * (3.0f - 2.0f * t);
+    return {base.r + (kHot.r - base.r) * k, base.g + (kHot.g - base.g) * k,
+            base.b + (kHot.b - base.b) * k};
+}
+
 // --------------------------------------------------------------------------------------------
 // Small cosmetic RNG (render-side effects only; physics never uses it).
 // --------------------------------------------------------------------------------------------
