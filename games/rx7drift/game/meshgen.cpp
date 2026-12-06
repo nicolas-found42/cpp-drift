@@ -515,8 +515,15 @@ std::vector<Vertex> build_garage(const drift::Garage& g) {
                     const V3 b{xe, prof[k][1], prof[k][0]};
                     const V3 cc{xe, prof[k + 1][1], prof[k + 1][0]};
                     const V3 d{xe, prof[k + 1][1], -prof[k + 1][0]};
-                    mb.quad(xf.transform_point(a), xf.transform_point(b), xf.transform_point(cc),
-                            xf.transform_point(d), {0.35f, 0.36f, 0.37f}, mat::Matte);
+                    const Color cap{0.35f, 0.36f, 0.37f};
+                    if (prof[k + 1][0] == 0.0f) {
+                        // At the top both sides share one tip, so the cap is a triangle.
+                        mb.tri_auto(xf.transform_point(a), xf.transform_point(b),
+                                    xf.transform_point(cc), cap, mat::Matte);
+                    } else {
+                        mb.quad(xf.transform_point(a), xf.transform_point(b), xf.transform_point(cc),
+                                xf.transform_point(d), cap, mat::Matte);
+                    }
                 }
             }
         }

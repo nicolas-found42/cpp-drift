@@ -1,10 +1,12 @@
-// Headless test runner. Usage: drift_tests [suite|all]
+// Headless test runner. Usage: drift_tests [suite|suite.case|all]
 #include <cstdio>
-#include <cstring>
 #include <exception>
 #include <string>
+#include <string_view>
 
 #include "testing.hpp"
+
+static_assert(__cplusplus > 202302L, "The test runner requires C++26 mode");
 
 namespace dt {
 
@@ -25,12 +27,14 @@ void record_failure(const char* file, int line, const std::string& message) {
 }  // namespace dt
 
 int main(int argc, char** argv) {
-    const char* filter = argc > 1 ? argv[1] : "all";
-    const bool all = std::strcmp(filter, "all") == 0;
+    const std::string_view filter = argc > 1 ? argv[1] : "all";
+    const auto dot = filter.find('.');
+    const std::string_view suite = filter.substr(0, dot);
     int run = 0;
     int failed = 0;
     for (const dt::TestCase& tc : dt::registry()) {
-        if (!all && std::strcmp(tc.suite, filter) != 0) continue;
+        if (filter != "all" && suite != tc.suite) continue;
+        if (dot != std::string_view::npos && filter.substr(dot + 1) != tc.name) continue;
         ++run;
         dt::g_case_failures = 0;
         std::printf("[ RUN  ] %s.%s\n", tc.suite, tc.name);
@@ -49,7 +53,7 @@ int main(int argc, char** argv) {
         }
     }
     if (run == 0) {
-        std::fprintf(stderr, "no tests matched suite '%s'\n", filter);
+        std::fprintf(stderr, "no tests matched '%s'\n", argv[1]);
         return 2;
     }
     std::printf("%d test(s), %d failed\n", run, failed);

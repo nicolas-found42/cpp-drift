@@ -19,7 +19,7 @@
       "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Darwin" },
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "CMAKE_CXX_FLAGS_RELEASE": "-O3 -mcpu=apple-m1 -flto=thin -DNDEBUG",
+        "CMAKE_CXX_FLAGS_RELEASE": "-O3 -flto=thin -DNDEBUG",
         "CMAKE_EXE_LINKER_FLAGS_RELEASE": "-flto=thin",
         "CMAKE_INTERPROCEDURAL_OPTIMIZATION": "OFF"
       }
@@ -41,6 +41,12 @@
     { "name": "debug", "configurePreset": "debug" }
   ],
   "testPresets": [
+    {
+      "name": "release",
+      "configurePreset": "release",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    },
     {
       "name": "debug",
       "configurePreset": "debug",

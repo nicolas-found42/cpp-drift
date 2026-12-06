@@ -1,41 +1,19 @@
 cmake_minimum_required(VERSION 3.25)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin")
+    set(CMAKE_OSX_ARCHITECTURES arm64 CACHE STRING "macOS target architectures")
+    set(CMAKE_OSX_DEPLOYMENT_TARGET 13.0 CACHE STRING "Minimum macOS version")
+endif()
 
 project(RX7GarageDrift
     VERSION 1.0.0
     DESCRIPTION "Procedural Mazda RX-7 drifting in a Tokyo parking garage (SDL2 + metal-cpp)"
     LANGUAGES CXX)
 
-include(CheckCXXCompilerFlag)
-include(FetchContent)
+include(cmake/RequireCxx26.cmake)
 
-# ---------------------------------------------------------------------------------------------
-# C++26, no extensions. Set *after* project(): if CMake has no C++26 flag for this compiler
-# (e.g. AppleClang with CMake < 3.30), requesting it before project() breaks the compiler ABI
-# check. Older CMake releases know C++26 for upstream Clang but not for AppleClang, so when no
-# flag is known we teach CMake the -std=c++2c spelling the local Clang understands.
-# ---------------------------------------------------------------------------------------------
-if(NOT CMAKE_CXX26_STANDARD_COMPILE_OPTION)
-    # Compile-only probes: sanitizer flags in the debug preset would otherwise make the probe's
-    # link step (which lacks the sanitizer runtime) fail and hide a perfectly good flag.
-    set(_drift_saved_tc_type ${CMAKE_TRY_COMPILE_TARGET_TYPE})
-    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
-    check_cxx_compiler_flag(-std=c++2c DRIFT_HAS_STD_CXX2C)
-    check_cxx_compiler_flag(-std=c++26 DRIFT_HAS_STD_CXX26)
-    set(CMAKE_TRY_COMPILE_TARGET_TYPE ${_drift_saved_tc_type})
-    if(DRIFT_HAS_STD_CXX2C)
-        set(CMAKE_CXX26_STANDARD_COMPILE_OPTION "-std=c++2c")
-        set(CMAKE_CXX26_EXTENSION_COMPILE_OPTION "-std=gnu++2c")
-    elseif(DRIFT_HAS_STD_CXX26)
-        set(CMAKE_CXX26_STANDARD_COMPILE_OPTION "-std=c++26")
-        set(CMAKE_CXX26_EXTENSION_COMPILE_OPTION "-std=gnu++26")
-    else()
-        message(FATAL_ERROR "${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} does not accept "
-                            "-std=c++2c or -std=c++26; a C++26-capable Clang is required.")
-    endif()
-    message(STATUS "C++26 via fallback flag: ${CMAKE_CXX26_STANDARD_COMPILE_OPTION}")
-endif()
 set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -47,7 +25,10 @@ else()
 endif()
 option(DRIFT_BUILD_GAME  "Build the SDL2 + Metal game executable (macOS only)" ${_drift_default_game})
 option(DRIFT_BUILD_TESTS "Build the headless CTest suite" ON)
-option(DRIFT_FETCH_SDL2  "Fetch and statically build SDL2 if find_package(SDL2) fails" ON)
+option(DRIFT_FETCH_DEPENDENCIES "Allow downloads of pinned dependencies" ON)
+option(DRIFT_FETCH_SDL2 "Allow downloading SDL2 when a local static copy is unavailable" ON)
+option(DRIFT_USE_SYSTEM_SDL2 "Prefer an installed static SDL2" OFF)
+set(DRIFT_APPLE_CPU apple-m1 CACHE STRING "Apple Silicon release optimization CPU")
 set(METAL_CPP_DIR "" CACHE PATH "Directory containing metal-cpp (with Metal/Metal.hpp inside)")
 
 # ---------------------------------------------------------------------------------------------
@@ -57,7 +38,10 @@ set(DRIFT_WARNINGS
     -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Werror)
 
 function(drift_strict target)
-    target_compile_options(${target} PRIVATE ${DRIFT_WARNINGS})
+    target_compile_options(${target} PRIVATE ${DRIFT_WARNINGS} -ffp-contract=off)
+    if(APPLE AND CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
+        target_compile_options(${target} PRIVATE "$<$<CONFIG:Release>:-mcpu=${DRIFT_APPLE_CPU}>")
+    endif()
     # Property form (not cxx_std_26 compile features, which older CMake does not list).
     set_target_properties(${target} PROPERTIES
         CXX_STANDARD 26 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
@@ -82,8 +66,7 @@ drift_strict(drift_physics)
 # ---------------------------------------------------------------------------------------------
 if(DRIFT_BUILD_TESTS)
     enable_testing()
-    add_executable(drift_tests
-        tests/test_main.cpp
+    set(DRIFT_CASE_SOURCES
         tests/test_weight_transfer.cpp
         tests/test_tire.cpp
         tests/test_drift.cpp
@@ -94,7 +77,10 @@ if(DRIFT_BUILD_TESTS)
         tests/test_effects.cpp
         tests/test_camera.cpp
         tests/test_audio.cpp
-        tests/test_cli.cpp
+        tests/test_cli.cpp)
+    add_executable(drift_tests
+        tests/test_main.cpp
+        ${DRIFT_CASE_SOURCES}
         game/meshgen.cpp
         game/car_mesh.cpp
         game/hud.cpp
@@ -118,11 +104,21 @@ if(DRIFT_BUILD_TESTS)
     target_link_libraries(car_glb PRIVATE drift_physics)
     drift_strict(car_glb)
 
-    foreach(suite IN ITEMS weight_transfer tire_slip drift collision timestep determinism geometry hud effects camera audio cli)
-        add_test(NAME ${suite} COMMAND drift_tests ${suite})
-        set_tests_properties(${suite} PROPERTIES
-            TIMEOUT 120
-            ENVIRONMENT "ASAN_OPTIONS=abort_on_error=1:halt_on_error=1:detect_stack_use_after_return=1;UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1")
+    # Register the same case IDs the test binary accepts. Track edits to existing
+    # source files so adding or renaming a case updates CTest on the next build.
+    foreach(source IN LISTS DRIFT_CASE_SOURCES)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source}")
+        file(STRINGS "${source}" cases REGEX "^TEST_CASE[(]")
+        foreach(case IN LISTS cases)
+            if(NOT case MATCHES "^TEST_CASE[(]([a-zA-Z0-9_]+), *([a-zA-Z0-9_]+)[)]")
+                message(FATAL_ERROR "Cannot register test declaration in ${source}: ${case}")
+            endif()
+            set(suite "${CMAKE_MATCH_1}")
+            set(id "${suite}.${CMAKE_MATCH_2}")
+            add_test(NAME "${id}" COMMAND drift_tests "${id}")
+            set_tests_properties("${id}" PROPERTIES LABELS "${suite}" TIMEOUT 120
+                ENVIRONMENT "ASAN_OPTIONS=abort_on_error=1:halt_on_error=1:detect_stack_use_after_return=1;UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1")
+        endforeach()
     endforeach()
 
     # The exporter's GLB must open in the scanner and measure what the exporter claims about
@@ -130,7 +126,8 @@ if(DRIFT_BUILD_TESTS)
     add_test(NAME car_glb COMMAND car_glb ${CMAKE_BINARY_DIR}/rx7drift_car.glb)
     add_test(NAME glb_scan COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/glb_scan.py
         ${CMAKE_BINARY_DIR}/rx7drift_car.glb --brief --check)
-    set_tests_properties(glb_scan PROPERTIES DEPENDS car_glb TIMEOUT 300)
+    set_tests_properties(car_glb PROPERTIES LABELS asset FIXTURES_SETUP exported_car TIMEOUT 120)
+    set_tests_properties(glb_scan PROPERTIES LABELS asset FIXTURES_REQUIRED exported_car TIMEOUT 300)
 endif()
 
 # ---------------------------------------------------------------------------------------------
@@ -141,24 +138,12 @@ if(DRIFT_BUILD_GAME)
         message(FATAL_ERROR "DRIFT_BUILD_GAME requires macOS (Metal). Configure with -DDRIFT_BUILD_GAME=OFF.")
     endif()
 
-    # ---- metal-cpp: local path, common install spots, else download ----
-    find_path(METAL_CPP_INCLUDE_DIR
-        NAMES Metal/Metal.hpp
-        HINTS ${METAL_CPP_DIR} $ENV{METAL_CPP_DIR}
-        PATHS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/metal-cpp
-              /opt/homebrew/include/metal-cpp
-              /usr/local/include/metal-cpp
-        NO_CMAKE_SYSTEM_PATH)
-    if(NOT METAL_CPP_INCLUDE_DIR)
-        message(STATUS "metal-cpp not found locally; fetching")
-        FetchContent_Declare(metal_cpp
-            URL https://developer.apple.com/metal/cpp/files/metal-cpp_macOS15_iOS18.zip
-                https://github.com/bkaradzic/metal-cpp/archive/refs/heads/main.zip
-            DOWNLOAD_EXTRACT_TIMESTAMP ON)
-        FetchContent_MakeAvailable(metal_cpp)  # no CMakeLists.txt inside: populate only
-        set(METAL_CPP_INCLUDE_DIR ${metal_cpp_SOURCE_DIR} CACHE PATH "metal-cpp headers" FORCE)
+    if(NOT CMAKE_OSX_ARCHITECTURES STREQUAL "arm64" OR
+       CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS 13.0)
+        message(FATAL_ERROR "The Metal game targets arm64 and macOS 13.0 or newer.")
     endif()
-    message(STATUS "metal-cpp: ${METAL_CPP_INCLUDE_DIR}")
+
+    include(cmake/NativeDependencies.cmake)
 
     find_library(METAL_FRAMEWORK Metal REQUIRED)
     find_library(QUARTZCORE_FRAMEWORK QuartzCore REQUIRED)
@@ -169,32 +154,7 @@ if(DRIFT_BUILD_GAME)
     target_link_libraries(metal_cpp INTERFACE
         ${METAL_FRAMEWORK} ${QUARTZCORE_FRAMEWORK} ${FOUNDATION_FRAMEWORK})
 
-    # ---- SDL2 (>= 2.0.14 for SDL_Metal_GetDrawableSize) ----
-    find_package(SDL2 2.0.14 CONFIG QUIET)
-    if(TARGET SDL2::SDL2)
-        set(DRIFT_SDL_TARGET SDL2::SDL2)
-    elseif(TARGET SDL2::SDL2-static)
-        set(DRIFT_SDL_TARGET SDL2::SDL2-static)
-    elseif(DRIFT_FETCH_SDL2)
-        message(STATUS "SDL2 not found; fetching SDL 2.30 and building it statically")
-        enable_language(C)
-        enable_language(OBJC)
-        set(SDL_SHARED OFF CACHE BOOL "" FORCE)
-        set(SDL_STATIC ON CACHE BOOL "" FORCE)
-        set(SDL_TEST OFF CACHE BOOL "" FORCE)
-        set(SDL2_DISABLE_SDL2MAIN ON CACHE BOOL "" FORCE)
-        FetchContent_Declare(SDL2
-            GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
-            GIT_TAG release-2.30.9
-            GIT_SHALLOW ON
-            SYSTEM)
-        FetchContent_MakeAvailable(SDL2)
-        set(DRIFT_SDL_TARGET SDL2::SDL2-static)
-    else()
-        message(FATAL_ERROR "SDL2 not found. `brew install sdl2` or enable DRIFT_FETCH_SDL2.")
-    endif()
-
-    add_executable(rx7drift
+    add_executable(rx7drift MACOSX_BUNDLE
         game/main.cpp
         game/metal_impl.cpp
         game/renderer.cpp
@@ -215,5 +175,15 @@ if(DRIFT_BUILD_GAME)
     target_link_libraries(rx7drift PRIVATE drift_physics metal_cpp ${DRIFT_SDL_TARGET})
     drift_strict(rx7drift)
     set_target_properties(rx7drift PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/cmake/Info.plist.in"
+        MACOSX_BUNDLE_BUNDLE_NAME "RX-7 Drift"
+        MACOSX_BUNDLE_GUI_IDENTIFIER io.github.nicolas-found42.rx7drift
+        MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}")
+    add_custom_command(TARGET rx7drift POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E create_symlink
+            "rx7drift.app/Contents/MacOS/rx7drift" "$<TARGET_FILE_DIR:rx7drift>/../../../rx7drift"
+        VERBATIM)
+    install(TARGETS rx7drift BUNDLE DESTINATION . RUNTIME DESTINATION bin)
 endif()
