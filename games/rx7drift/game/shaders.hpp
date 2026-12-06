@@ -23,7 +23,7 @@ struct FrameUniforms {
     float4 head_pos;     // xyz headlight origin (nose), w = headlights open/on (0..1)
     float4 head_dir;     // xyz forward, w = tail offset (m)
     float4 params;       // x = light count, y = brake glow (0..1), z = flicker, w = exposure
-    float4 extra;        // x = reverse glow (0..1), y = reserved, z = reserved, w = reserved
+    float4 extra;        // x = reverse glow (0..1), y = open air (0/1), z = reserved, w = reserved
     float4 paint_color;  // rgb linear body paint base, w = base metallic (0..1)
     float4 lights[20];   // xyz position, w = intensity
 };
@@ -136,15 +136,71 @@ void pillar_row(float3 P, float3 R, float zc, float spacing, float origin, float
     t_hit = t;
 }
 
+// The roof deck as a reflection sees it: night sky graded from the city glow at the horizon, the
+// tower ring with its lit windows, the parapet with its red/white band, and the dry deck. Like the
+// room, every feature widens with the pixel's footprint instead of aliasing.
+float3 environment_open(float3 R, float3 P, float fp) {
+    const float3 horizon = float3(0.088, 0.066, 0.092);
+    const float3 zenith = float3(0.007, 0.009, 0.022);
+    float3 col = mix(horizon, zenith, sqrt(saturate(R.y * 1.6)));
+    float t_best = 1e9;
+
+    // Skyline: one tower per 12 degrees of azimuth, 96-134 m out, 18-88 m tall.
+    if (R.y > -0.25) {
+        const float az = atan2(R.z, R.x);
+        const float cell = floor(az * (30.0 / (2.0 * kPi)));
+        const float h = 18.0 + 62.0 * hash21(float2(cell, 3.1)) * hash21(float2(cell, 7.7));
+        const float top = h / (96.0 + 38.0 * hash21(float2(cell, 1.3)));
+        const float edge = max(fp, 0.002);
+        const float m = 1.0 - smoothstep(top - edge, top + edge, R.y / max(length(R.xz), 1e-3));
+        if (m > 0.002) {
+            const float2 g = float2(az * 520.0, R.y * 260.0);
+            const float lit = step(0.66, hash21(floor(g)));
+            const float blur = saturate(fp * 400.0);
+            const float win = mix(lit, 0.34, blur);
+            const float3 c = float3(0.012, 0.013, 0.018) + float3(0.34, 0.27, 0.17) * win * 0.6;
+            col = mix(col, c, m);
+        }
+    }
+
+    // Parapets (x = +-42, z = +-26), 1.1 m high, coping on top, red/white band at 0.44-0.66 m.
+    {
+        const float tx = (42.0 - abs(P.x)) / max(abs(R.x), 1e-4);
+        const float tz = (26.0 - abs(P.z)) / max(abs(R.z), 1e-4);
+        const float t = min(tx, tz);
+        const float hy = P.y + R.y * t;
+        if (hy > 0.0 && hy < 1.2) {
+            const float w = 0.010 + t * fp;
+            const float s = tx < tz ? P.z + R.z * t : P.x + R.x * t;
+            const float k = fract((s + 100.0) * 0.125);
+            const float red = mix(step(0.5, k), 0.5, saturate(t * fp * 2.0));
+            const float band = smoothstep(0.44 - w, 0.44 + w, hy) * (1.0 - smoothstep(0.66 - w, 0.66 + w, hy));
+            float3 c = float3(0.050, 0.052, 0.056);
+            c = mix(c, mix(float3(0.16, 0.16, 0.15), float3(0.12, 0.018, 0.018), red), band);
+            c = mix(c, float3(0.070, 0.072, 0.075), smoothstep(1.1 - w, 1.1 + w, hy));
+            col = c;
+            t_best = t;
+        }
+    }
+
+    // Deck: dry broom-finished concrete under the lamps.
+    if (R.y < -2.5e-3) {
+        const float t = -P.y / R.y;
+        if (t < t_best) col = float3(0.036, 0.037, 0.040);
+    }
+    return col;
+}
+
 // The room as a reflection sees it: concrete floor with its lane paint, the ceiling slab and its
 // beams, the twin-tube troffers at their built coordinates, the dadoed perimeter walls and the
 // pillar grid. Distances are real, so a highlight in the paint lands on the fixture that made it,
 // and every feature is widened by the pixel's footprint at that depth instead of aliasing.
-float3 environment(float3 R, float3 P, float perceptual_roughness) {
+float3 environment(float3 R, float3 P, float perceptual_roughness, bool open_air) {
     // Angular size of one pixel, plus the blur the surface's own lobe adds to the image. A GGX lobe
     // is about alpha = roughness^2 wide, not roughness, and getting that wrong smears every fixture
     // into one continuous ribbon.
     const float fp = 0.5 * length(fwidth(R)) + 1.5 * perceptual_roughness * perceptual_roughness;
+    if (open_air) return environment_open(R, P, fp);
 
     float3 col = float3(0.017, 0.019, 0.023);
     float t_best = 1e9;
@@ -308,10 +364,17 @@ float f_schlick_scalar(float u, float f0) {
 }
 
 // Closed-form analytical crevice AO for the Tokyo B2F garage geometry.
-float garage_ao(float3 P, float3 N) {
+float garage_ao(float3 P, float3 N, bool open_air) {
     // Wall-floor and wall-ceiling junctions.
     const float d_wall = min(min(P.x + 42.0, 42.0 - P.x), min(P.z + 26.0, 26.0 - P.z));
     const float d_floor = max(P.y, 0.0);
+    if (open_air) {
+        // Under the open sky only the parapet foot and the floor round the posts close in.
+        if (abs(P.x) > 43.0 || abs(P.z) > 27.0) return 1.0;  // the city, past the parapets
+        float ao = mix(0.52, 1.0, smoothstep(0.0, 1.0, max(d_wall, d_floor)));
+        if (N.y < 0.65) ao *= mix(0.70, 1.0, smoothstep(0.0, 0.6, d_floor));
+        return ao;
+    }
     const float d_ceil = max(3.2 - P.y, 0.0);
     float ao = 1.0;
     ao *= mix(0.46, 1.0, smoothstep(0.0, 1.25, max(d_wall, d_floor)));
@@ -430,6 +493,7 @@ fragment float4 scene_fs(VOut in [[stage_in]],
     const float3 V = (fu.camera_pos.xyz - P) / max(dist, 1e-4);
     const float time = fu.camera_pos.w;
     const float exposure = fu.params.w;
+    const bool open_air = fu.extra.y > 0.5;
 
     // ---- translucent decals (blend pipeline) -----------------------------------------------
     if (m == 11) {  // multi-lobe car underbody + 4-tire contact shadow (uv in colour.rg)
@@ -502,7 +566,9 @@ fragment float4 scene_fs(VOut in [[stage_in]],
         const float fp = max(length(fwidth(P.xz)), 1e-4);
         const float n1 = fbm_filtered(P.xz * 0.32, fp * 0.32);
         const float n2 = mix(0.5, vnoise(P.xz * 2.8), 1.0 - smoothstep(0.25, 0.85, fp * 2.8));
-        const float puddle = smoothstep(0.50, 0.82, fbm_filtered(P.xz * 0.12 + float2(7.3, 1.9), fp * 0.12));
+        // The roof deck is dry (its grip is uniform in physics too): no damp sheen patches.
+        const float puddle = open_air ? 0.0
+            : smoothstep(0.50, 0.82, fbm_filtered(P.xz * 0.12 + float2(7.3, 1.9), fp * 0.12));
         const float tone = 0.84 + 0.32 * n1 + 0.10 * (n2 - 0.5);
         // Analytic X + Z 6 m x 6 m sawn expansion joints (zero shimmer at grazing angles).
         const float jx = filtered_pulse(P.x / 6.0 + 0.5, 0.007);
@@ -854,13 +920,16 @@ fragment float4 scene_fs(VOut in [[stage_in]],
         const float ndv_s = max(dot(N, V), 1e-4);
 
         // Hemispheric garage bounce ambient + closed-form analytical crevice AO.
-        const float3 hemi = mix(float3(0.095, 0.103, 0.114), float3(0.125, 0.132, 0.142), N.y * 0.5 + 0.5);
-        const float ao = is_garage ? garage_ao(P, N) : (mix(0.68, 1.0, smoothstep(0.08, 0.55, P.y)) * car_ao_mul);
+        const float3 hemi = open_air
+            ? mix(float3(0.060, 0.058, 0.066), float3(0.085, 0.088, 0.108), N.y * 0.5 + 0.5)
+            : mix(float3(0.095, 0.103, 0.114), float3(0.125, 0.132, 0.142), N.y * 0.5 + 0.5);
+        const float ao = is_garage ? garage_ao(P, N, open_air) : (mix(0.68, 1.0, smoothstep(0.08, 0.55, P.y)) * car_ao_mul);
         float3 diff_acc = (c_diff / kPi) * (hemi * ao * 2.9);
         float3 spec_acc = float3(0.0);
 
         // 20 nearest 1.2 m fluorescent tube area lights (cooler ~4600K commercial tint).
-        const float3 tube_color = float3(0.92, 0.98, 1.00);
+        // On the roof deck the post-top LED heads run warmer (~3500K).
+        const float3 tube_color = open_air ? float3(1.00, 0.90, 0.76) : float3(0.92, 0.98, 1.00);
         const int count = clamp(int(fu.params.x + 0.5), 0, 20);
         for (int i = 0; i < count; ++i) {
             eval_tube_light(P, N, V, R_surf, fu.lights[i].xyz, fu.lights[i].w, tube_color,
@@ -913,10 +982,10 @@ fragment float4 scene_fs(VOut in [[stage_in]],
 
         // Dual-lobe environment reflection (roughness-blurred base + crisp clearcoat).
         const float3 f_env = f_schlick(ndv_s, f0);
-        float3 refl = environment(R_surf, P, roughness) * f_env * env_scale;
+        float3 refl = environment(R_surf, P, roughness, open_air) * f_env * env_scale;
         if (clearcoat > 0.001) {
             const float fc_env = f_schlick_scalar(ndv_s, 0.04) * clearcoat;
-            refl = refl * (1.0 - fc_env) + environment(R_surf, P, cc_roughness) * (fc_env * env_scale * 1.15);
+            refl = refl * (1.0 - fc_env) + environment(R_surf, P, cc_roughness, open_air) * (fc_env * env_scale * 1.15);
         }
         color = diff_acc + spec_acc + refl * mix(0.45, 1.0, ao) + emissive;
     }

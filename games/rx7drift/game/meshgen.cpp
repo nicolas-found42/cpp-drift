@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 
 #include "font5x7.hpp"
@@ -147,7 +148,51 @@ float MeshBuilder::text(const char* s, V3 origin, V3 right, V3 up, float px, Col
 // Garage
 // --------------------------------------------------------------------------------------------
 
+namespace {
+
+// Floor paint: each colour on its own layer (1.5 mm apart) so crossings never z-fight.
+void add_floor_paint(MeshBuilder& mb, const drift::Garage& g) {
+    auto layer_height = [](drift::PaintColor c, bool arrow) {
+        if (arrow) return 0.0105f;
+        switch (c) {
+            case drift::PaintColor::White: return 0.006f;
+            case drift::PaintColor::Yellow: return 0.0075f;
+            case drift::PaintColor::Red: return 0.009f;
+        }
+        return 0.006f;
+    };
+    auto paint_color = [](drift::PaintColor c) {
+        switch (c) {
+            case drift::PaintColor::White: return Color{0.80f, 0.80f, 0.77f};
+            case drift::PaintColor::Yellow: return Color{0.82f, 0.58f, 0.06f};
+            case drift::PaintColor::Red: return Color{0.65f, 0.08f, 0.06f};
+        }
+        return Color{1, 1, 1};
+    };
+    for (const drift::Marking& mk : g.markings) {
+        const float y = layer_height(mk.color, mk.arrow);
+        const V3 a = from_plan(mk.a.x, mk.a.y, y);
+        const V3 b = from_plan(mk.b.x, mk.b.y, y);
+        const V3 d = normalize(b - a);
+        const V3 side = cross(d, V3{0, 1, 0});
+        const float w = static_cast<float>(mk.width);
+        const Color col = paint_color(mk.color);
+        if (!mk.arrow) {
+            const V3 s = side * (0.5f * w);
+            mb.quad(a - s, a + s, b + s, b - s, col, mat::FloorPaint);
+        } else {
+            const V3 mid = lerp(a, b, 0.55f);
+            const V3 s = side * (0.17f * w);
+            mb.quad(a - s, a + s, mid + s, mid - s, col, mat::FloorPaint);
+            mb.tri_auto(mid - side * (0.5f * w), mid + side * (0.5f * w), b, col, mat::FloorPaint);
+        }
+    }
+}
+
+}  // namespace
+
 std::vector<Vertex> build_garage(const drift::Garage& g) {
+    if (g.open_air) return build_open_deck(g);
     MeshBuilder mb;
     const float x0 = static_cast<float>(g.min_x), x1 = static_cast<float>(g.max_x);
     const float zN = static_cast<float>(-g.max_y), zS = static_cast<float>(-g.min_y);
@@ -503,42 +548,7 @@ std::vector<Vertex> build_garage(const drift::Garage& g) {
         }
     }
 
-    // Floor paint: each colour on its own layer (1.5 mm apart) so crossings never z-fight.
-    auto layer_height = [](drift::PaintColor c, bool arrow) {
-        if (arrow) return 0.0105f;
-        switch (c) {
-            case drift::PaintColor::White: return 0.006f;
-            case drift::PaintColor::Yellow: return 0.0075f;
-            case drift::PaintColor::Red: return 0.009f;
-        }
-        return 0.006f;
-    };
-    auto paint_color = [](drift::PaintColor c) {
-        switch (c) {
-            case drift::PaintColor::White: return Color{0.80f, 0.80f, 0.77f};
-            case drift::PaintColor::Yellow: return Color{0.82f, 0.58f, 0.06f};
-            case drift::PaintColor::Red: return Color{0.65f, 0.08f, 0.06f};
-        }
-        return Color{1, 1, 1};
-    };
-    for (const drift::Marking& mk : g.markings) {
-        const float y = layer_height(mk.color, mk.arrow);
-        const V3 a = from_plan(mk.a.x, mk.a.y, y);
-        const V3 b = from_plan(mk.b.x, mk.b.y, y);
-        const V3 d = normalize(b - a);
-        const V3 side = cross(d, V3{0, 1, 0});
-        const float w = static_cast<float>(mk.width);
-        const Color col = paint_color(mk.color);
-        if (!mk.arrow) {
-            const V3 s = side * (0.5f * w);
-            mb.quad(a - s, a + s, b + s, b - s, col, mat::FloorPaint);
-        } else {
-            const V3 mid = lerp(a, b, 0.55f);
-            const V3 s = side * (0.17f * w);
-            mb.quad(a - s, a + s, mid + s, mid - s, col, mat::FloorPaint);
-            mb.tri_auto(mid - side * (0.5f * w), mid + side * (0.5f * w), b, col, mat::FloorPaint);
-        }
-    }
+    add_floor_paint(mb, g);
     // Painted STOP legends before the red stop lines.
     // Glyph "up" points along the direction of travel and "right" is the driver's right, so the
     // legend reads upright on approach (cross(right, up) = +Y keeps it un-mirrored from above).
@@ -551,5 +561,281 @@ std::vector<Vertex> build_garage(const drift::Garage& g) {
 }
 
 // --------------------------------------------------------------------------------------------
+// Open roof deck
+// --------------------------------------------------------------------------------------------
+
+namespace {
+
+std::uint32_t deck_hash(std::uint32_t a, std::uint32_t b, std::uint32_t c) {
+    std::uint32_t h = a * 73856093u ^ b * 19349663u ^ c * 83492791u;
+    h ^= h >> 13;
+    h *= 0x5bd1e995u;
+    h ^= h >> 15;
+    return h;
+}
+
+// A lit window grid on one tower face: `o` is the face's lower-left corner, `r` runs along the
+// face and `n` points out of it. Roughly a third of the offices are still lit at night.
+void tower_windows(MeshBuilder& mb, V3 o, V3 r, V3 n, float width, float y0, float y1,
+                   std::uint32_t seed) {
+    const Color warm{0.42f, 0.33f, 0.20f};
+    const Color cool{0.27f, 0.33f, 0.40f};
+    const int cols = std::max(1, static_cast<int>((width - 1.0f) / 2.8f));
+    const float pitch = (width - 1.0f) / static_cast<float>(cols);
+    const V3 up{0, 1, 0};
+    const V3 lift = n * 0.05f;
+    int floor_index = 0;
+    for (float y = y0; y + 2.2f < y1; y += 3.6f, ++floor_index) {
+        for (int c = 0; c < cols; ++c) {
+            const std::uint32_t h = deck_hash(seed, static_cast<std::uint32_t>(floor_index),
+                                              static_cast<std::uint32_t>(c));
+            if (h % 100u >= 34u) continue;
+            const Color col = (h >> 8) % 3u == 0u ? cool : warm;
+            const float dim = 0.55f + 0.45f * static_cast<float>((h >> 12) % 64u) / 63.0f;
+            const Color lit{col.r * dim, col.g * dim, col.b * dim};
+            const V3 a = o + lift + r * (0.5f + pitch * static_cast<float>(c) + 0.6f) + up * (y + 0.9f);
+            const V3 b = a + r * (pitch - 1.2f);
+            mb.quad(a, b, b + up * 1.5f, a + up * 1.5f, lit, mat::Emissive);
+        }
+    }
+}
+
+}  // namespace
+
+std::vector<Vertex> build_open_deck(const drift::Garage& g) {
+    MeshBuilder mb;
+    const float x0 = static_cast<float>(g.min_x), x1 = static_cast<float>(g.max_x);
+    const float zN = static_cast<float>(-g.max_y), zS = static_cast<float>(-g.min_y);
+    const float lamp_h = static_cast<float>(g.light_height);
+    const Color deck{0.145f, 0.152f, 0.162f};
+    const Color parapet{0.30f, 0.31f, 0.32f};
+    const Color coping{0.40f, 0.41f, 0.42f};
+    const Color yellow{0.84f, 0.58f, 0.045f};
+    const Color white{0.84f, 0.85f, 0.82f};
+    const Color stripe_red{0.62f, 0.10f, 0.11f};
+    const Color dark_plate{0.045f, 0.052f, 0.060f};
+    const Color dark_steel{0.18f, 0.19f, 0.21f};
+    const Color galv{0.46f, 0.49f, 0.52f};
+    const Color curb_col{0.19f, 0.20f, 0.21f};
+    constexpr float kParapetH = 1.1f;
+    constexpr float kParapetT = 0.35f;
+
+    // Deck slab out to the parapets' outer faces (joints and grain are shaded in scene_fs).
+    mb.quad({x0 - kParapetT, 0, zS + kParapetT}, {x1 + kParapetT, 0, zS + kParapetT},
+            {x1 + kParapetT, 0, zN - kParapetT}, {x0 - kParapetT, 0, zN - kParapetT}, deck,
+            mat::Concrete);
+
+    // ---- parapets: inner face on the collision wall, coping on top, red/white safety stripes ----
+    struct WallDef { V3 a, b, n; };
+    const WallDef walls[4] = {
+        {{x0, 0, zS}, {x0, 0, zN}, {1, 0, 0}},
+        {{x1, 0, zN}, {x1, 0, zS}, {-1, 0, 0}},
+        {{x0, 0, zN}, {x1, 0, zN}, {0, 0, 1}},
+        {{x1, 0, zS}, {x0, 0, zS}, {0, 0, -1}},
+    };
+    const V3 up{0, 1, 0};
+    for (const WallDef& w : walls) {
+        const V3 out = w.n * -kParapetT;
+        const V3 run = normalize(w.b - w.a);
+        const V3 ext = run * kParapetT;  // overlap the corners so the coping meets cleanly
+        mb.quad(w.a, w.b, w.b + up * kParapetH, w.a + up * kParapetH, parapet, mat::Matte);
+        mb.quad(w.b + out + ext, w.a + out - ext, w.a + out - ext + up * kParapetH,
+                w.b + out + ext + up * kParapetH, parapet, mat::Matte);
+        const V3 c = (w.a + w.b) * 0.5f + out * 0.5f + up * (kParapetH + 0.05f);
+        const float half_run = 0.5f * length(w.b - w.a) + kParapetT + 0.04f;
+        const V3 half = std::abs(run.x) > 0.5f ? V3{half_run, 0.05f, 0.5f * kParapetT + 0.04f}
+                                               : V3{0.5f * kParapetT + 0.04f, 0.05f, half_run};
+        mb.box(c, half, coping, mat::Matte);
+        const V3 o3 = w.n * 0.04f;
+        mb.quad(w.a + o3, w.b + o3, w.b + o3 + up * 0.11f, w.a + o3 + up * 0.11f, curb_col,
+                mat::Matte);
+        mb.quad(w.a + up * 0.11f, w.b + up * 0.11f, w.b + o3 + up * 0.11f, w.a + o3 + up * 0.11f,
+                curb_col, mat::Matte);
+        const float len = length(w.b - w.a);
+        const V3 o1 = w.n * 0.02f;
+        int k = 0;
+        for (float s = 2.0f; s + 3.6f < len - 1.0f; s += 4.0f, ++k) {
+            const V3 a = w.a + o1 + run * s;
+            const V3 b = a + run * 3.6f;
+            mb.quad(a + up * 0.44f, b + up * 0.44f, b + up * 0.66f, a + up * 0.66f,
+                    k % 2 == 0 ? stripe_red : white, mat::Matte);
+        }
+    }
+
+    // ---- lamp posts: hazard-wrapped plinth, galvanised pole, twin LED head over every light ----
+    for (const drift::Obstacle& o : g.obstacles) {
+        if (o.kind != drift::ObstacleKind::Pillar) continue;
+        const V3 c = from_plan(o.box.center.x, o.box.center.y, 0.0f);
+        const float hx = static_cast<float>(o.box.half.x);
+        const float hz = static_cast<float>(o.box.half.y);
+        mb.box({c.x, 0.04f, c.z}, {hx + 0.06f, 0.04f, hz + 0.06f}, curb_col, mat::Matte);
+        mb.box({c.x, 0.45f, c.z}, {hx, 0.45f, hz}, yellow, mat::Hazard);
+        mb.box({c.x, 0.93f, c.z}, {hx + 0.01f, 0.03f, hz + 0.01f}, dark_steel, mat::Metal);
+        const float r = std::min(hx, hz) * 0.42f;
+        mb.tube({c.x, 0.5f * (0.96f + lamp_h + 0.1f), c.z}, {0, 1, 0}, {1, 0, 0}, r,
+                0.5f * (lamp_h + 0.1f - 0.96f), 10, galv, mat::Metal);
+    }
+    const Color led{0.95f, 0.86f, 0.70f};
+    for (std::size_t i = 0; i < g.lights.size(); ++i) {
+        const V3 c = from_plan(g.lights[i].x, g.lights[i].y, 0.0f);
+        mb.box({c.x, lamp_h + 0.16f, c.z}, {0.66f, 0.07f, 0.17f}, dark_steel, mat::Metal);
+        mb.box({c.x, lamp_h + 0.08f, c.z}, {0.56f, 0.012f, 0.11f}, led,
+               i == 13 ? mat::Flicker : mat::Emissive);
+    }
+
+    // ---- median islands: kerbed planters with a yellow coping and clipped hedges ----
+    const Color kerb{0.36f, 0.37f, 0.38f};
+    const Color soil{0.035f, 0.030f, 0.026f};
+    const Color hedge{0.030f, 0.075f, 0.034f};
+    for (const drift::Obstacle& o : g.obstacles) {
+        if (o.kind != drift::ObstacleKind::Barrier) continue;
+        const V3 c = from_plan(o.box.center.x, o.box.center.y, 0.0f);
+        const float hx = static_cast<float>(o.box.half.x);
+        const float hz = static_cast<float>(o.box.half.y);
+        const M4 xf = translate(c) * rotate_y(static_cast<float>(o.box.angle));
+        mb.box({0, 0.16f, 0}, {hx, 0.16f, hz}, kerb, mat::Matte, xf);
+        for (const float sz : {-1.0f, 1.0f}) {
+            mb.box({0, 0.335f, sz * (hz - 0.07f)}, {hx, 0.015f, 0.07f}, yellow, mat::Matte, xf);
+        }
+        for (const float sx : {-1.0f, 1.0f}) {
+            mb.box({sx * (hx - 0.07f), 0.335f, 0}, {0.07f, 0.015f, hz - 0.14f}, yellow, mat::Matte, xf);
+        }
+        mb.box({0, 0.33f, 0}, {hx - 0.14f, 0.01f, hz - 0.14f}, soil, mat::Matte, xf);
+        for (float x = -hx + 0.9f; x < hx - 0.6f; x += 1.5f) {
+            mb.box({x, 0.62f, 0}, {0.55f, 0.28f, hz - 0.30f}, hedge, mat::Matte, xf);
+        }
+    }
+
+    add_floor_paint(mb, g);
+    // Painted legends: DRIFT ZONE inside the ring, read from the south; START in the spawn box,
+    // read along the car's heading.
+    {
+        const float px = 0.16f;
+        const float w = static_cast<float>(font::text_width("DRIFT ZONE")) * px;
+        mb.text("DRIFT ZONE", {-0.5f * w, 0.0105f, -2.4f}, {1, 0, 0}, {0, 0, -1}, px, white,
+                mat::FloorPaint);
+        const float spx = 0.11f;
+        const float sw = static_cast<float>(font::text_width("START")) * spx;
+        const V3 sp = from_plan(g.spawn_pos.x - 2.3, g.spawn_pos.y, 0.0105f);
+        mb.text("START", {sp.x, sp.y, sp.z - 0.5f * sw}, {0, 0, 1}, {1, 0, 0}, spx, white,
+                mat::FloorPaint);
+    }
+    // Level plate above the east parapet, on two legs.
+    {
+        const float sx = x1 + 0.5f * -kParapetT + 0.17f;
+        for (const float lz : {-2.0f, 2.0f}) {
+            mb.box({sx + 0.05f, 1.45f, lz}, {0.03f, 0.30f, 0.03f}, dark_steel, mat::Metal);
+        }
+        mb.box({sx, 2.25f, 0.0f}, {0.025f, 0.52f, 2.35f}, dark_plate, mat::Trim);
+        mb.box({sx - 0.028f, 2.725f, 0.0f}, {0.008f, 0.035f, 2.30f}, yellow, mat::Matte);
+        const float w_rf = static_cast<float>(font::text_width("RF")) * 0.085f;
+        mb.text("RF", {sx - 0.032f, 2.04f, -0.5f * w_rf}, {0, 0, 1}, {0, 1, 0}, 0.085f, yellow,
+                mat::Matte);
+        const float w_sub = static_cast<float>(font::text_width("TOKYO PARKING")) * 0.032f;
+        mb.text("TOKYO PARKING", {sx - 0.032f, 1.775f, -0.5f * w_sub}, {0, 0, 1}, {0, 1, 0},
+                0.032f, white, mat::Matte);
+    }
+
+    // ---- the city: a ring of towers past the parapets, lit windows, neon crowns, billboards ----
+    std::uint32_t lcg = 0x2f6b1d3u;
+    auto rnd = [&lcg]() {
+        lcg = lcg * 1664525u + 1013904223u;
+        return static_cast<float>(lcg >> 8) / 16777216.0f;
+    };
+    const Color facade{0.020f, 0.022f, 0.028f};
+    const Color neon[3] = {{0.46f, 0.11f, 0.19f}, {0.05f, 0.34f, 0.42f}, {0.44f, 0.30f, 0.06f}};
+    constexpr int kTowers = 30;
+    constexpr float kBase = -40.0f;  // street level, well below the deck
+    for (int t = 0; t < kTowers; ++t) {
+        const float ang = 2.0f * kPiF * (static_cast<float>(t) + 0.35f * rnd()) / kTowers;
+        const float radius = 96.0f + 38.0f * rnd();
+        const float w = 12.0f + 12.0f * rnd();
+        const float d = 12.0f + 10.0f * rnd();
+        const float h = 18.0f + 62.0f * rnd() * rnd() + 8.0f * rnd();
+        const V3 c{radius * std::cos(ang), 0.5f * (kBase + h), radius * std::sin(ang)};
+        mb.box(c, {0.5f * w, 0.5f * (h - kBase), 0.5f * d}, facade, mat::Matte);
+        // Windows on the faces turned towards the deck.
+        const V3 faces[4][2] = {{{1, 0, 0}, {0, 0, -1}}, {{-1, 0, 0}, {0, 0, 1}},
+                                {{0, 0, 1}, {1, 0, 0}}, {{0, 0, -1}, {-1, 0, 0}}};
+        const V3 to_deck = normalize(V3{-c.x, 0.0f, -c.z});
+        for (int f = 0; f < 4; ++f) {
+            const V3 n = faces[f][0], r = faces[f][1];
+            if (dot(n, to_deck) < 0.15f) continue;
+            const float face_w = std::abs(n.x) > 0.5f ? d : w;
+            const float off = std::abs(n.x) > 0.5f ? 0.5f * w : 0.5f * d;
+            const V3 o = V3{c.x, 0.0f, c.z} + n * off - r * (0.5f * face_w);
+            tower_windows(mb, o, r, n, face_w, -12.0f, h - 2.0f,
+                          static_cast<std::uint32_t>(t * 4 + f));
+        }
+        // Neon crown band.
+        mb.box({c.x, h - 0.6f, c.z}, {0.5f * w + 0.08f, 0.32f, 0.5f * d + 0.08f}, neon[t % 3],
+               mat::Emissive);
+        if (h > 55.0f) {  // aircraft warning lamp on the tallest
+            mb.box({c.x, h + 0.6f, c.z}, {0.35f, 0.35f, 0.35f}, {0.60f, 0.03f, 0.02f}, mat::Emissive);
+        }
+    }
+    // Rooftop billboards on their own frames, facing the deck from three sides.
+    struct Board { const char* text; float x, z, h; V3 right; Color col; };
+    const Board boards[] = {
+        {"TOKYO", 10.0f, -88.0f, 18.0f, {1, 0, 0}, {0.55f, 0.10f, 0.20f}},
+        {"NIGHT SHIFT", 92.0f, 6.0f, 14.0f, {0, 0, 1}, {0.06f, 0.36f, 0.44f}},
+        {"ROTARY CLUB", -92.0f, -4.0f, 16.0f, {0, 0, -1}, {0.46f, 0.32f, 0.05f}},
+    };
+    for (const Board& b : boards) {
+        const float px = 0.42f;
+        const float tw = static_cast<float>(font::text_width(b.text)) * px;
+        const V3 n = cross(b.right, up);  // faces the deck
+        const V3 centre{b.x, b.h, b.z};
+        const V3 half = std::abs(b.right.x) > 0.5f ? V3{0.5f * tw + 1.2f, 2.2f, 0.25f}
+                                                   : V3{0.25f, 2.2f, 0.5f * tw + 1.2f};
+        mb.box(centre, half, dark_plate, mat::Matte);
+        for (const float s : {-0.35f, 0.35f}) {
+            const V3 leg = centre + b.right * (s * tw);
+            const float top = b.h - 2.2f;
+            mb.box({leg.x, 0.5f * (kBase + top), leg.z}, {0.4f, 0.5f * (top - kBase), 0.4f}, facade,
+                   mat::Matte);
+        }
+        mb.text(b.text, centre + n * 0.3f - b.right * (0.5f * tw) - up * (3.5f * px), b.right, up,
+                px, b.col, mat::Emissive);
+    }
+
+    // ---- night sky: a dome graded from city glow at the horizon to near black overhead ----
+    {
+        constexpr int kSeg = 48;
+        constexpr int kRings = 8;
+        constexpr float kR = 260.0f;
+        const Color horizon{0.040f, 0.030f, 0.042f};
+        const Color zenith{0.003f, 0.004f, 0.010f};
+        for (int ring = 0; ring < kRings; ++ring) {
+            const float e0 = (0.5f * kPiF) * static_cast<float>(ring) / kRings - 0.08f;
+            const float e1 = (0.5f * kPiF) * static_cast<float>(ring + 1) / kRings - 0.08f;
+            const float t0 = std::clamp(e0 / (0.5f * kPiF), 0.0f, 1.0f);
+            const float t1 = std::clamp(e1 / (0.5f * kPiF), 0.0f, 1.0f);
+            auto mix_c = [&](float t) {
+                const float k = std::sqrt(t);
+                return Color{horizon.r + (zenith.r - horizon.r) * k,
+                             horizon.g + (zenith.g - horizon.g) * k,
+                             horizon.b + (zenith.b - horizon.b) * k};
+            };
+            const Color c0 = mix_c(t0), c1 = mix_c(t1);
+            for (int sgi = 0; sgi < kSeg; ++sgi) {
+                const float a0 = 2.0f * kPiF * static_cast<float>(sgi) / kSeg;
+                const float a1 = 2.0f * kPiF * static_cast<float>(sgi + 1) / kSeg;
+                auto P = [&](float a, float e) {
+                    return V3{kR * std::cos(e) * std::cos(a), kR * std::sin(e), kR * std::cos(e) * std::sin(a)};
+                };
+                const V3 p00 = P(a0, e0), p10 = P(a1, e0), p11 = P(a1, e1), p01 = P(a0, e1);
+                const V3 n0 = normalize(p00) * -1.0f;
+                mb.vertex(p00, n0, c0, mat::Emissive);
+                mb.vertex(p10, n0, c0, mat::Emissive);
+                mb.vertex(p11, n0, c1, mat::Emissive);
+                mb.vertex(p00, n0, c0, mat::Emissive);
+                mb.vertex(p11, n0, c1, mat::Emissive);
+                mb.vertex(p01, n0, c1, mat::Emissive);
+            }
+        }
+    }
+    return mb.verts;
+}
 
 }  // namespace gfx

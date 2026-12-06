@@ -68,6 +68,7 @@ struct HudState {
     double accel_lat_g{0};   ///< (+ left)
     double load_ref_n{3500}; ///< static per-wheel load: pads read green here, red at 1.7x
     const char* camera_name{"CHASE"};
+    const char* level_name{"B2 GARAGE"};
     const char* paint_name{"VINTAGE RED"};
     const char* diff_name{"2-WAY LSD"};
     const char* engine_map_name{"STREET 325PS"};
@@ -109,6 +110,7 @@ struct HudLayout {
     std::string banner_title, banner_line;
     Rgba banner_colour{1, 1, 1, 1};
     float banner_scale{1};
+    bool status_compact{false};  ///< level name folded onto the camera line (short windows)
     /// Every element that must not overlap another (the pause panel is a modal overlay).
     std::vector<HudRect> panels() const;
 };

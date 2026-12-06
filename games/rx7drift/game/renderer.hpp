@@ -76,6 +76,10 @@ public:
                         std::string& error);
     void shutdown();
 
+    /// Swaps in the static mesh of another level. On failure the current mesh stays and the
+    /// call returns false. Frames already queued keep the old buffer alive until they finish.
+    bool set_garage(const drift::Garage& garage);
+
     /// Keep the layer's drawable and the depth buffer at the window's pixel size (Retina-aware;
     /// called every frame, cheap when unchanged).
     void set_drawable_size(std::uint32_t width, std::uint32_t height);

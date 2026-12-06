@@ -111,13 +111,20 @@ struct StatusLine {
     Rgba colour;
 };
 
-std::vector<StatusLine> status_lines(const HudState& s) {
+std::vector<StatusLine> status_lines(const HudState& s, bool compact) {
     std::vector<StatusLine> out;
     char buf[64];
     std::snprintf(buf, sizeof buf, "%3.0f FPS  PHYS %dHZ", s.fps, s.physics_hz);
     out.push_back({buf, kDim});
-    std::snprintf(buf, sizeof buf, "CAM %s", s.camera_name);
+    const bool level = s.level_name != nullptr && s.level_name[0] != '\0';
+    // Compact: the level rides on the camera line, one line shorter, for windows too short for both.
+    if (compact && level) {
+        std::snprintf(buf, sizeof buf, "CAM %s  %s", s.camera_name, s.level_name);
+    } else {
+        std::snprintf(buf, sizeof buf, "CAM %s", s.camera_name);
+    }
     out.push_back({buf, kDim});
+    if (level && !compact) out.push_back({s.level_name, kDim});
     for (const char* name : {s.paint_name, s.diff_name, s.engine_map_name}) {
         if (name != nullptr && name[0] != '\0') out.push_back({name, kDim});
     }
@@ -145,7 +152,7 @@ constexpr const char* kHelp[] = {
     "W/UP THROTTLE  S/DOWN BRAKE (AUTO: HOLD TO REVERSE, MANUAL: Q)",
     "A D / LEFT RIGHT STEER  SPACE HANDBRAKE  SHIFT CLUTCH",
     "Q E SHIFT  T AUTO/MANUAL  V DIFF  B ENGINE MAP  X ASSIST",
-    "C CAMERA  L LIGHTS  K PAINT  G TELEMETRY  H HIDE HELP",
+    "C CAMERA  L LIGHTS  K PAINT  N LEVEL  G TELEMETRY  H HIDE HELP",
     "R RESET  M MUTE  P/ESC PAUSE  F FULLSCREEN  CMD+Q QUIT",
 };
 
@@ -217,14 +224,18 @@ HudLayout hud_layout(const HudState& s, std::uint32_t w, std::uint32_t h) {
     if (L.telemetry.visible()) left_right = std::max(left_right, L.telemetry.x + L.telemetry.w);
 
     // ---- right column: status on top, tachometer at the bottom, load/G panel above it ------
-    const std::vector<StatusLine> lines = status_lines(s);
-    float sw = 0.0f;
-    for (const StatusLine& l : lines) sw = std::max(sw, HudBatch::text_width(l.text, u));
-    L.status = {W - m - sw - u, m - u, sw + 2.0f * u,
-                static_cast<float>(lines.size()) * 10.0f * u - 10.0f * u + line_h(u) + 2.0f * u};
     const float R = 40.0f * u;
     const float tach_h = R + 62.0f * u;
     L.tach = {W - m - 2.0f * R - 8.0f * u, H - m - tach_h, 2.0f * R + 8.0f * u, tach_h};
+    for (const bool compact : {false, true}) {
+        const std::vector<StatusLine> lines = status_lines(s, compact);
+        float sw = 0.0f;
+        for (const StatusLine& l : lines) sw = std::max(sw, HudBatch::text_width(l.text, u));
+        L.status = {W - m - sw - u, m - u, sw + 2.0f * u,
+                    static_cast<float>(lines.size()) * 10.0f * u - 10.0f * u + line_h(u) + 2.0f * u};
+        L.status_compact = compact;
+        if (!L.status.overlaps(L.tach)) break;
+    }
     const HudRect chassis{L.tach.x, L.tach.y - 4.0f * u - 46.0f * u, L.tach.w, 46.0f * u};
     if (!chassis.overlaps(L.status) && chassis.y >= m && chassis.x >= left_right + 4.0f * u) {
         L.chassis = chassis;
@@ -410,7 +421,7 @@ HudLayout build_hud(HudBatch& b, const HudState& s, std::uint32_t w, std::uint32
     // ---- status (top-right) ---------------------------------------------------------------
     {
         float y = m;
-        for (const StatusLine& l : status_lines(s)) {
+        for (const StatusLine& l : status_lines(s, L.status_compact)) {
             b.text(l.text, W - m - HudBatch::text_width(l.text, u), y, u, l.colour);
             y += 10.0f * u;
         }

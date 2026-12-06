@@ -175,6 +175,17 @@ void Renderer::shutdown() {
     height_ = 0;
 }
 
+bool Renderer::set_garage(const drift::Garage& garage) {
+    if (device_ == nullptr) return false;
+    NS::UInteger count = 0;
+    MTL::Buffer* buf = upload_static(build_garage(garage), count);
+    if (buf == nullptr) return false;
+    release(garage_buf_);  // queued command buffers hold their own reference
+    garage_buf_ = buf;
+    garage_count_ = count;
+    return true;
+}
+
 MTL::Buffer* Renderer::upload_static(const std::vector<Vertex>& v, NS::UInteger& count) {
     count = static_cast<NS::UInteger>(v.size());
     if (v.empty()) return nullptr;

@@ -372,3 +372,71 @@ TEST_CASE(geometry, garage_overhead_signs_and_grates_respect_clearances) {
         }
     }
 }
+
+TEST_CASE(geometry, the_roof_deck_matches_its_collision_world_and_has_no_ceiling) {
+    const drift::Garage g = drift::make_open_deck();
+    const std::vector<gfx::Vertex> deck = gfx::build_garage(g);
+    CHECK(deck.size() == gfx::build_open_deck(g).size());  // build_garage dispatches on open_air
+    CHECK(deck.size() != gfx::build_garage(drift::make_tokyo_garage()).size());
+    check_mesh_validity(deck, "roof_deck");
+
+    const float lamp_h = static_cast<float>(g.light_height);
+    auto inside_obstacle = [&](float x, float z, float pad) {
+        for (const drift::Obstacle& o : g.obstacles) {
+            const drift::Vec2 local =
+                drift::rotate(drift::Vec2{x, -z} - o.box.center, -o.box.angle);
+            if (std::abs(local.x) <= o.box.half.x + pad && std::abs(local.y) <= o.box.half.y + pad) {
+                return true;
+            }
+        }
+        return false;
+    };
+    int overhead = 0;
+    int floating = 0;
+    int stray_paint = 0;
+    int city_windows = 0;
+    // Probe every vertex and every triangle's centroid, so a big quad spanning the deck with its
+    // corners out at the parapets is caught too.
+    std::vector<gfx::Vertex> probes = deck;
+    for (std::size_t i = 0; i + 2 < deck.size(); i += 3) {
+        gfx::Vertex c = deck[i];
+        c.px = (deck[i].px + deck[i + 1].px + deck[i + 2].px) / 3.0f;
+        c.py = (deck[i].py + deck[i + 1].py + deck[i + 2].py) / 3.0f;
+        c.pz = (deck[i].pz + deck[i + 1].pz + deck[i + 2].pz) / 3.0f;
+        probes.push_back(c);
+    }
+    for (const gfx::Vertex& v : probes) {
+        const int m = static_cast<int>(v.mat + 0.5f);
+        const bool on_deck = std::abs(v.px) < static_cast<float>(g.max_x) - 0.6f &&
+                             std::abs(v.pz) < static_cast<float>(g.max_y) - 0.6f;
+        // Open sky: nothing over the deck between the lamp heads and the sky dome.
+        if (on_deck && v.py > lamp_h + 0.3f && v.py < 200.0f) ++overhead;
+        // Anything standing in the drivable space has a collision box under it.
+        if (on_deck && v.py > 0.02f && v.py < lamp_h && !inside_obstacle(v.px, v.pz, 0.1f)) {
+            ++floating;
+        }
+        if (m == static_cast<int>(gfx::mat::FloorPaint) && (!on_deck || v.py > 0.02f)) ++stray_paint;
+        if (m == static_cast<int>(gfx::mat::Emissive) && std::hypot(v.px, v.pz) > 85.0f &&
+            v.py < 200.0f) {
+            ++city_windows;
+        }
+    }
+    CHECK_MSG(overhead == 0, "%d vertices hang over the open deck", overhead);
+    CHECK_MSG(floating == 0, "%d vertices stand in the drivable space with nothing to hit", floating);
+    CHECK_MSG(stray_paint == 0, "%d paint vertices are off the deck or off the floor", stray_paint);
+    CHECK(city_windows > 1000 * 2);  // vertices and centroids
+
+    // Every light the shader is fed has a lit head drawn at its position and height.
+    for (std::size_t i = 0; i < g.lights.size(); ++i) {
+        const gfx::V3 c = gfx::from_plan(g.lights[i].x, g.lights[i].y, lamp_h);
+        const float want = i == 13 ? gfx::mat::Flicker : gfx::mat::Emissive;
+        int lit = 0;
+        for (const gfx::Vertex& v : deck) {
+            if (v.mat == want && std::abs(v.px - c.x) < 0.7f && std::abs(v.pz - c.z) < 0.2f &&
+                v.py > lamp_h && v.py < lamp_h + 0.12f) {
+                ++lit;
+            }
+        }
+        CHECK_MSG(lit > 0, "light %zu has no lamp head", i);
+    }
+}

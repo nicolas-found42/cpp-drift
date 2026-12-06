@@ -89,7 +89,10 @@ public:
     float text(const char* s, V3 origin, V3 right, V3 up, float px, Color col, float m);
 };
 
+/// The level's static world; dispatches to build_open_deck for an open-air level.
 std::vector<Vertex> build_garage(const drift::Garage& g);
+/// The open roof deck: parapets, lamp posts, median planters, paint, skyline and night sky.
+std::vector<Vertex> build_open_deck(const drift::Garage& g);
 /// The baked RX-7 wireframe (car_mesh_data.hpp): shell, lamps, bumpers,
 /// interior, suspension, everything but glass, the pop-up pods, rims and tyres.
 std::vector<Vertex> build_car_body(const drift::VehicleParams& p);

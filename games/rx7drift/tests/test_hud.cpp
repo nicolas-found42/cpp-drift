@@ -338,6 +338,39 @@ TEST_CASE(hud, no_audio_device_reads_audio_off_not_muted) {
     CHECK(gfx::HudBatch::text_width("UNMUTE", 1.0f) > gfx::HudBatch::text_width("MUTE", 1.0f));
 }
 
+TEST_CASE(hud, the_level_name_shows_and_folds_onto_the_camera_line_when_short) {
+    gfx::HudState s{};
+    s.show_help = false;
+    s.level_name = "";
+    const gfx::HudLayout none = gfx::hud_layout(s, 1280, 720);
+    s.level_name = "ROOF DECK";
+    const gfx::HudLayout deck = gfx::hud_layout(s, 1280, 720);
+    // The busiest status panel only just fits beside the tachometer in a 320x200 window.
+    gfx::HudState busy = busiest_state();
+    busy.level_name = "";
+    const gfx::HudLayout none_tiny = gfx::hud_layout(busy, 320, 200);
+    busy.level_name = "ROOF DECK";
+    const gfx::HudLayout deck_tiny = gfx::hud_layout(busy, 320, 200);
+    // Room to spare: a line of its own.
+    CHECK(!deck.status_compact);
+    CHECK(deck.status.h > none.status.h);
+    // Too short for the extra line beside the tachometer: same height, a wider camera line.
+    CHECK(deck_tiny.status_compact);
+    CHECK(deck_tiny.status.h == none_tiny.status.h);
+    CHECK(deck_tiny.status.w > none_tiny.status.w);
+    CHECK(!deck_tiny.status.overlaps(deck_tiny.tach));
+    // Each level draws different text.
+    gfx::HudBatch b2;
+    gfx::HudBatch bd;
+    for (const auto& [w, h] : {std::pair<std::uint32_t, std::uint32_t>{1280, 720}, {320, 200}}) {
+        busy.level_name = "B2 GARAGE";
+        gfx::build_hud(b2, busy, w, h);
+        busy.level_name = "ROOF DECK";
+        gfx::build_hud(bd, busy, w, h);
+        CHECK_MSG(!same_batch(b2, bd), "%ux%u: level name not drawn", w, h);
+    }
+}
+
 TEST_CASE(hud, slip_gauge_fills_toward_the_tail) {
     constexpr gfx::Rgba kAmber{1.0f, 0.70f, 0.12f, 1.0f};
     auto amber_span = [&](double slip) {

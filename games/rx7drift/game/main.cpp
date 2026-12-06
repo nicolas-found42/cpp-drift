@@ -138,10 +138,23 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
     rf.frame.camera_pos[1] = eye.y;
     rf.frame.camera_pos[2] = eye.z;
     rf.frame.camera_pos[3] = time_s;
-    rf.frame.fog[0] = 0.014f;
-    rf.frame.fog[1] = 0.018f;
-    rf.frame.fog[2] = 0.024f;
-    rf.frame.fog[3] = 0.014f;
+    if (garage.open_air) {
+        // Night haze over the city: thinner than the garage's, tinted by the street glow, and the
+        // same colour as the sky behind it so the skyline fades into the horizon.
+        rf.frame.fog[0] = 0.030f;
+        rf.frame.fog[1] = 0.024f;
+        rf.frame.fog[2] = 0.034f;
+        rf.frame.fog[3] = 0.0045f;
+        rf.clear_rgb[0] = 0.030f;
+        rf.clear_rgb[1] = 0.024f;
+        rf.clear_rgb[2] = 0.034f;
+        rf.frame.extra[1] = 1.0f;
+    } else {
+        rf.frame.fog[0] = 0.014f;
+        rf.frame.fog[1] = 0.018f;
+        rf.frame.fog[2] = 0.024f;
+        rf.frame.fog[3] = 0.014f;
+    }
 
     const V3 car_pos = gfx::from_plan(car.pos.x, car.pos.y, 0.0f);
     const float yaw = static_cast<float>(car.yaw);
@@ -167,21 +180,25 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
     const V3 focus = gfx::lerp(eye, car_pos, 0.5f);
     std::vector<std::pair<float, std::size_t>> order;
     order.reserve(lights.size());
+    const float light_y = static_cast<float>(garage.light_height);
     for (std::size_t i = 0; i < lights.size(); ++i) {
-        const V3 lp = gfx::from_plan(lights[i].x, lights[i].y, 2.70f);
+        const V3 lp = gfx::from_plan(lights[i].x, lights[i].y, light_y);
         order.emplace_back(gfx::length(lp - focus), i);
     }
     std::sort(order.begin(), order.end());
     const std::size_t count = std::min<std::size_t>(order.size(), gfx::kMaxLights);
     for (std::size_t n = 0; n < count; ++n) {
         const std::size_t i = order[n].second;
-        const V3 lp = gfx::from_plan(lights[i].x, lights[i].y, 2.70f);
+        const V3 lp = gfx::from_plan(lights[i].x, lights[i].y, light_y);
         rf.frame.lights[n][0] = lp.x;
         rf.frame.lights[n][1] = lp.y;
         rf.frame.lights[n][2] = lp.z;
         // JIS Z 9110 contrast: brighter over main drive lanes (+/-9.25) than outer stalls (+/-19.0).
-        const float lane_intensity = std::abs(lights[i].y) < 12.0 ? 27.0f : 19.0f;
-        rf.frame.lights[n][3] = lane_intensity * (i == 13 ? flicker : 1.0f);
+        // Up on the deck every post-top head is the same fitting.
+        const float lane_intensity =
+            garage.open_air ? 24.0f : (std::abs(lights[i].y) < 12.0 ? 27.0f : 19.0f);
+        rf.frame.lights[n][3] = lane_intensity * static_cast<float>(garage.light_power) *
+                                (i == 13 ? flicker : 1.0f);
     }
     rf.frame.params[0] = static_cast<float>(count);
     rf.frame.params[1] = static_cast<float>(std::clamp(car.brake, 0.0, 1.0));
@@ -512,6 +529,80 @@ int run_headless_capture(const std::string& out_dir) {
     ok = ok && capture("16_overrun_flames.ppm", 1280, 720, fc, feye, flook, 0.85f, 1.0f, 0, 3.0f,
                        nullptr, &dflames.vertices(), nullptr);
 
+    // The roof deck: the same car and setup moved upstairs under the night sky.
+    sim = drift::Simulation(sim.params(), drift::make_open_deck());
+    {
+        NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+        const bool swapped = renderer.set_garage(sim.garage());
+        pool->release();
+        if (!swapped) {
+            std::fprintf(stderr, "capture: could not build the roof deck mesh\n");
+            ok = false;
+        }
+    }
+    const drift::CarState deck_car = sim.state();
+    const V3 rp = gfx::from_plan(deck_car.pos.x, deck_car.pos.y, 0.0f);
+    ok = ok && capture("17_deck_spawn_chase.ppm", 1280, 720, deck_car, rp + V3{-6.2f, 2.1f, 1.6f},
+                       rp + V3{4.0f, 0.9f, -1.0f}, 1.08f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
+    ok = ok && capture("17b_deck_wide_skyline.ppm", 1280, 720, deck_car, {-38.5f, 2.5f, 22.5f},
+                       {8.0f, 5.0f, -8.0f}, 1.15f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
+    drift::CarState ring_car = deck_car;
+    ring_car.pos = {-2.5, -7.6};
+    ring_car.yaw = 0.3;
+    const V3 ringp = gfx::from_plan(ring_car.pos.x, ring_car.pos.y, 0.0f);
+    ok = ok && capture("17c_deck_drift_ring.ppm", 1280, 720, ring_car, ringp + V3{-3.5f, 1.8f, 6.5f},
+                       {0.0f, 1.4f, 0.0f}, 1.10f, 1.0f, 3, 1.5f, nullptr, nullptr, nullptr);
+    SkidMarks rskids;
+    Smoke rsmoke;
+    const float deck_ceil = static_cast<float>(sim.garage().ceiling_height);
+    for (int step = 0; step < 240 * 3; ++step) {
+        drift::ControlInput in{};
+        if (step < 420) {
+            in.throttle = 1.0;
+        } else if (step < 540) {
+            in.throttle = 1.0;
+            in.steer = 0.85;
+            in.handbrake = step < 455 ? 1.0 : 0.0;
+        } else {
+            in.throttle = 0.85;
+            in.steer = -0.35;
+        }
+        sim.step(in);
+        if (step % 4 == 0) {
+            const WheelSlide ws = analyse_slide(sim.state(), sim.params());
+            rskids.update(ws);
+            rsmoke.update(4.0f / static_cast<float>(drift::Simulation::kHz), ws, sim.state(),
+                          deck_ceil);
+        }
+    }
+    const drift::CarState rc = sim.state();
+    const V3 rcp = gfx::from_plan(rc.pos.x, rc.pos.y, 0.0f);
+    const V3 rfwd{static_cast<float>(std::cos(rc.yaw)), 0.0f, static_cast<float>(-std::sin(rc.yaw))};
+    const V3 rvel = gfx::normalize(V3{static_cast<float>(rc.vel.x), 0.0f,
+                                      static_cast<float>(-rc.vel.y)});
+    const V3 rdir = gfx::normalize(gfx::lerp(rfwd, rvel, 0.6f));
+    const V3 reye = rcp - rdir * 6.0f + V3{0, 2.0f, 0};
+    const V3 rlook = rcp + rfwd * 1.2f + V3{0, 0.8f, 0};
+    const M4 rview = gfx::look_at(reye, rlook, {0, 1, 0});
+    rsmoke.build(reye, {rview.at(0, 0), rview.at(0, 1), rview.at(0, 2)},
+                 {rview.at(1, 0), rview.at(1, 1), rview.at(1, 2)});
+    gfx::HudBatch hud_deck;
+    gfx::HudState hdk = hs;
+    hdk.level_name = drift::level_name(sim.garage().level);
+    hdk.speed_kmh = drift::length(rc.vel) * 3.6;
+    hdk.rpm = rc.engine_rpm;
+    hdk.boost = rc.boost;
+    hdk.gear = rc.gear;
+    hdk.drift_angle = sim.score().angle_deg;
+    hdk.slip_deg = std::copysign(sim.score().angle_deg, drift::body_slip_angle(rc));
+    hdk.drifting = sim.score().drifting;
+    hdk.combo = sim.score().combo;
+    hdk.multiplier = sim.score().multiplier;
+    hdk.best = sim.score().combo;
+    gfx::build_hud(hud_deck, hdk, 1280, 720);
+    ok = ok && capture("17d_deck_drift_hud.ppm", 1280, 720, rc, reye, rlook, 1.14f, 1.0f, 0, 3.0f,
+                       &rskids.vertices(), &rsmoke.vertices(), &hud_deck);
+
     {
         NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
         renderer.shutdown();
@@ -633,7 +724,7 @@ int run_game(const app::Options& options) {
 
     std::printf("RX-7 garage drift — W/S throttle/brake, A/D steer, SPACE handbrake, SHIFT clutch, "
                 "R reset, M mute, C camera, L lights, K paint, V diff, B engine map, X assist, "
-                "Q/E shift, T auto/manual, P/Esc pause, F fullscreen, H help, Cmd+Q quit\n");
+                "Q/E shift, T auto/manual, N level, P/Esc pause, F fullscreen, H help, Cmd+Q quit\n");
 
     auto reset_run = [&] {
         sim.reset();
@@ -643,6 +734,19 @@ int run_game(const app::Options& options) {
         camera.snap();
     };
     auto toggle_assist = [&] { sim.set_stability_assist(sim.params().stability_assist > 0.0 ? 0.0 : 1.0); };
+    // Next level: the car keeps its setup (diff, engine map, assist) and starts in the new
+    // level's spawn box; the session best carries over, the run's score does not.
+    auto switch_level = [&] {
+        drift::Garage next = drift::make_garage(drift::next_level(sim.garage().level));
+        if (!renderer.set_garage(next)) {
+            std::fprintf(stderr, "rx7drift: could not build the %s mesh\n",
+                         drift::level_name(next.level));
+            return;
+        }
+        sim = drift::Simulation(sim.params(), std::move(next));
+        reset_run();
+        clock.reset();
+    };
 
     while (running) {
         // One autorelease pool per frame: drawables, render pass descriptors and command
@@ -708,6 +812,7 @@ int run_game(const app::Options& options) {
                         case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: pending_shift = 1; break;
                         case SDL_CONTROLLER_BUTTON_BACK: audio.toggle_mute(); break;
                         case SDL_CONTROLLER_BUTTON_START: paused = !paused; break;
+                        case SDL_CONTROLLER_BUTTON_DPAD_UP: switch_level(); break;
                         default: break;
                     }
                     break;
@@ -733,6 +838,7 @@ int run_game(const app::Options& options) {
                         case SDLK_g: hud_state.show_telemetry = !hud_state.show_telemetry; break;
                         case SDLK_l: headlights = !headlights; break;
                         case SDLK_k: paint_index = (paint_index + 1) % kFactoryPaints.size(); break;
+                        case SDLK_n: switch_level(); break;
                         case SDLK_b:
                             sim.set_engine_map(sim.params().engine.map == drift::EngineMap::Stock
                                                    ? drift::EngineMap::StreetTune
@@ -874,6 +980,7 @@ int run_game(const app::Options& options) {
             fill_telemetry(hud_state, car);
             hud_state.camera_name = camera.name();
             hud_state.paint_name = kFactoryPaints[paint_index].name;
+            hud_state.level_name = drift::level_name(sim.garage().level);
             hud_state.diff_name = drift::diff_name(vp.diff.type);
             hud_state.engine_map_name = drift::engine_map_name(vp.engine.map);
             hud_layout = gfx::build_hud(hud, hud_state, static_cast<std::uint32_t>(dw), static_cast<std::uint32_t>(dh));
