@@ -180,6 +180,18 @@ float greenhouse_gw(float x, float hw) {
     return std::min(curve(rx, rgw, x), hw * 0.78f);
 }
 
+/// Top-deck height above the belt shoulder at lateral fraction u (0 = shoulder, 1 = centreline).
+/// Over the hood the front fenders crest ~26 mm above a lower centre: the FD3S's M-shaped nose.
+/// Analytic rather than `curve()` knots, whose per-segment easing would ripple the reflections.
+float top_deck_dy(float x0, float u, float front_w) {
+    const float base_crown = 0.024f * std::sin(u * 0.5f * kPiF) * (1.0f - 0.25f * front_w);
+    const float hood_mask = smooth01(0.46f, 0.82f, x0) * (1.0f - smooth01(1.68f, 1.98f, x0));
+    if (hood_mask <= 0.0f) return base_crown;
+    const auto crest = [](float uu) { return std::exp(-std::pow((uu - 0.24f) / 0.15f, 2.0f)); };
+    const float hood = 0.009f * std::sin(u * 0.5f * kPiF) + 0.032f * (crest(u) - crest(0.0f));
+    return mixf(base_crown, hood, hood_mask);
+}
+
 struct StationParam {
     float x_base;
     float w_end;     ///< superelliptical end planform taper (1 in mid-body -> 0 at nose/tail apex)
@@ -307,14 +319,7 @@ V3 eval_lower_shell_pt(const StationParam& sp, int j, float af, float ar) {
         // Cockpit tub opening strictly tucked inside the greenhouse base (-1.58..+0.42).
         const float open = smooth01(-1.58f, -1.42f, x0) * (1.0f - smooth01(0.28f, 0.42f, x0));
 
-        // Taut, continuously smooth FD3S hood: subtle higher front fender arches rolling gently
-        // into a clean smooth arched central hood crown (no concave waviness near the nose).
-        const float hood_mask = smooth01(0.46f, 0.82f, x0) * (1.0f - smooth01(1.68f, 1.98f, x0));
-        const float fender_crest = 0.018f * std::sin(std::min(u * 2.1f, 1.0f) * kPiF) * hood_mask;
-        const float valley = -0.008f * std::exp(-std::pow((u - 0.42f) / 0.24f, 2.0f)) * hood_mask;
-        const float center_dome = 0.010f * smooth01(0.50f, 1.0f, u) * hood_mask;
-        const float base_crown = 0.024f * std::sin(u * 0.5f * kPiF) * (1.0f - 0.25f * sp.front_w);
-        const float y_closed = yh + base_crown + fender_crest + valley + center_dome;
+        const float y_closed = yh + top_deck_dy(x0, u, sp.front_w);
         const float z_closed = z_shoulder * (1.0f - u);
 
         // Recessed dark interior cockpit tub inside the greenhouse footprint.
@@ -567,12 +572,7 @@ float eval_hood_surface_y(float x, float az, float af, float ar) {
 
     if (az <= z_shoulder) {
         const float u = std::clamp(1.0f - az / z_shoulder, 0.0f, 1.0f);
-        const float hood_mask = smooth01(0.32f, 0.76f, x0) * (1.0f - smooth01(1.68f, 1.98f, x0));
-        const float fender_crest = 0.018f * std::sin(std::min(u * 2.1f, 1.0f) * kPiF) * hood_mask;
-        const float valley = -0.008f * std::exp(-std::pow((u - 0.42f) / 0.24f, 2.0f)) * hood_mask;
-        const float center_dome = 0.010f * smooth01(0.50f, 1.0f, u) * hood_mask;
-        const float base_crown = 0.024f * std::sin(u * 0.5f * kPiF) * (1.0f - 0.25f * front_w);
-        return yh + base_crown + fender_crest + valley + center_dome;
+        return yh + top_deck_dy(x0, u, front_w);
     }
 
     // Outside z_shoulder: invert the exact upper bodyside shoulder roll curve (t in [0.45, 1.0])
