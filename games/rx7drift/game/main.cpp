@@ -51,6 +51,16 @@ struct PadState {
     SDL_GameController* pad{nullptr};
 };
 
+/// The first attached game controller, or nullptr.
+SDL_GameController* open_first_controller() {
+    for (int i = 0; i < SDL_NumJoysticks(); ++i) {
+        if (SDL_IsGameController(i) == SDL_TRUE) {
+            if (SDL_GameController* c = SDL_GameControllerOpen(i)) return c;
+        }
+    }
+    return nullptr;
+}
+
 float deadzone(float v, float dz) {
     if (std::abs(v) < dz) return 0.0f;
     return (v - std::copysign(dz, v)) / (1.0f - dz);
@@ -529,6 +539,8 @@ int main(int argc, char** argv) {
 
 int run_game(const app::Options& options) {
     SDL_SetMainReady();
+    // A pad keeps working while the window is behind another app only if asked; don't.
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "0");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMECONTROLLER) != 0) {
         std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return 1;
@@ -672,7 +684,7 @@ int run_game(const app::Options& options) {
                     if (pad.pad != nullptr &&
                         SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad.pad)) == e.cdevice.which) {
                         SDL_GameControllerClose(pad.pad);
-                        pad.pad = nullptr;
+                        pad.pad = open_first_controller();  // fall back to another attached pad
                     }
                     break;
                 case SDL_CONTROLLERBUTTONDOWN:
