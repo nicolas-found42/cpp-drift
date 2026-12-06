@@ -91,6 +91,7 @@ if(DRIFT_BUILD_TESTS)
         tests/test_timestep.cpp
         tests/test_meshgen.cpp
         tests/test_hud.cpp
+        tests/test_effects.cpp
         game/meshgen.cpp
         game/car_mesh.cpp
         game/hud.cpp)
@@ -112,7 +113,7 @@ if(DRIFT_BUILD_TESTS)
     target_link_libraries(car_glb PRIVATE drift_physics)
     drift_strict(car_glb)
 
-    foreach(suite IN ITEMS weight_transfer tire_slip drift collision timestep determinism geometry hud)
+    foreach(suite IN ITEMS weight_transfer tire_slip drift collision timestep determinism geometry hud effects)
         add_test(NAME ${suite} COMMAND drift_tests ${suite})
         set_tests_properties(${suite} PROPERTIES
             TIMEOUT 120
