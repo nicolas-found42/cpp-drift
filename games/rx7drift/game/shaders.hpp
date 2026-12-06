@@ -550,7 +550,7 @@ fragment float4 scene_fs(VOut in [[stage_in]],
         const float fl = fu.params.z;
         emissive = mix(base * float3(1.0, 0.88, 0.72), base, fl) * (2.2 * fl);
         pure_emissive = true;
-    } else if (m == 8) {  // circular red pillow-grid Fresnel tail/brake optics around the measured lamps
+    } else if (m == 8) {  // smoked kouki lamp: round optics under a dark lens, lit only when braking
         const float brk = fu.params.y;
         const float az = abs(in.local_pos.z);
         // Nearest of the round lamps measured from the baked cluster (kTailLampY/Z/R).
@@ -562,24 +562,26 @@ fragment float4 scene_fs(VOut in [[stage_in]],
             }
         }
         const float2 d = float2(az - kTailLampZ[near], in.local_pos.y - kTailLampY[near]);
-        const float r_norm = saturate(length(d) / kTailLampR[near]);
-        // Fine 4.2 mm rectangular pillow-grid micro-lens optics + concentric Fresnel rings (spirit_r_8).
+        const float r_m = length(d) / kTailLampR[near];
+        // Fine 4.2 mm rectangular pillow-grid micro-lens optics inside each disc.
         const float fp_p = max(length(fwidth(d * 235.0)), 1e-3);
         const float grid_w = 1.0 - smoothstep(0.25, 0.85, fp_p);
         const float pillow =
-            mix(0.65, 0.45 + 0.55 * (0.5 + 0.5 * cos(d.x * 1450.0)) * (0.5 + 0.5 * cos(d.y * 1450.0)),
+            mix(0.72, 0.50 + 0.50 * (0.5 + 0.5 * cos(d.x * 1450.0)) * (0.5 + 0.5 * cos(d.y * 1450.0)),
                 grid_w);
-        const float ring = 0.78 + 0.22 * cos(r_norm * 18.0);
-        const float core = exp(-r_norm * r_norm * 2.2);
-        const float rim = 1.0 - 0.48 * smoothstep(0.76, 1.0, r_norm);
-        const float optic = (0.48 + 0.85 * core) * pillow * ring * rim;
-        const float3 crimson = mix(float3(0.78, 0.015, 0.010), float3(1.0, 0.14, 0.03), core * (0.25 + 0.55 * brk));
-        base = float3(0.45, 0.012, 0.008) * pillow;
-        roughness = 0.10;
+        const float disc = 1.0 - smoothstep(0.84, 0.97, r_m);
+        const float rim = smoothstep(0.82, 0.96, r_m) * (1.0 - smoothstep(0.97, 1.08, r_m));
+
+        // The lens field between the optics is smoked almost to black and mirrors the room; only
+        // the discs carry colour, and they stay dark until the brake lights come on.
+        base = mix(float3(0.0075, 0.0052, 0.0055), float3(0.075, 0.0060, 0.0048) * pillow, disc);
+        roughness = mix(0.040, 0.070, disc);
         clearcoat = 1.0;
-        cc_roughness = 0.04;
-        env_scale = 1.15;
-        emissive = crimson * (0.62 + 2.25 * brk) * optic;
+        cc_roughness = 0.032;
+        env_scale = mix(1.95, 1.40, disc);
+        const float3 crimson = mix(float3(0.50, 0.010, 0.006), float3(1.0, 0.11, 0.02),
+                                   0.40 + 0.60 * brk);
+        emissive = crimson * (disc * pillow * (0.045 + 2.45 * brk) + rim * (0.02 + 0.25 * brk));
     } else if (m == 17) {  // center CHMSL brake strip
         const float brk = fu.params.y;
         if (brk > 0.02) {
@@ -637,21 +639,19 @@ fragment float4 scene_fs(VOut in [[stage_in]],
             cc_roughness = 0.04;
             env_scale = 1.50;
         }
-    } else if (m == 24) {  // faceted deep amber turn-signal multi-reflector (Series 8 combo / Kouki)
+    } else if (m == 24) {  // Series 8 bumper combination lamp: amber lens over a faceted reflector
         // The facet grid fades to its mean once a pixel covers much of a cell, as the tail lamps' does.
         const float fp_f = max(length(fwidth(in.local_pos.yz * 440.0)), 1e-3);
         const float facet = mix(0.5, 0.5 + 0.5 * sin(in.local_pos.y * 440.0) * cos(in.local_pos.z * 440.0),
                                 1.0 - smoothstep(0.25, 0.85, fp_f));
-        const float hl = fu.head_pos.w;
-        base = mix(float3(0.76, 0.24, 0.006), float3(1.0, 0.46, 0.016), 0.32 + 0.58 * facet);
-        metallic = 0.56;
-        roughness = 0.12 + 0.08 * (1.0 - facet);
+        // The indicator is not lit with the headlamps: it is an amber lens with a dark edge, and the
+        // reflector cells behind it do the work.
+        base = mix(float3(0.26, 0.062, 0.004), float3(0.84, 0.32, 0.010), 0.22 + 0.62 * facet);
+        metallic = 0.34;
+        roughness = 0.070 + 0.055 * (1.0 - facet);
         clearcoat = 1.0;
-        cc_roughness = 0.04;
-        env_scale = 1.40;
-        if (in.local_pos.x > 1.0 && hl > 0.05) {
-            emissive = float3(1.0, 0.42, 0.015) * (0.42 * hl * (0.65 + 0.55 * facet));
-        }
+        cc_roughness = 0.030;
+        env_scale = 1.55;
     } else if (m == 25) {  // curved acrylic lamp cover (clear front almond vs smoked rear Kouki)
         const bool is_smoked = in.color.r < 0.5;
         base = is_smoked ? float3(0.012, 0.010, 0.014) : float3(0.06, 0.07, 0.08);
