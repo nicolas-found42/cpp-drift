@@ -11,7 +11,6 @@
 namespace gfx {
 
 inline constexpr int kMaxLights = 20;
-inline constexpr float kSceneNearPlane = 0.05f;
 
 /// Matches `struct FrameUniforms` in MSL (816 bytes).
 struct alignas(16) FrameUniforms {

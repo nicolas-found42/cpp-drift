@@ -52,6 +52,7 @@ struct Garage {
     std::vector<LightTone> light_tones;  ///< one per light; a missing entry reads as Cool
     Vec2 spawn_pos{};
     double spawn_yaw{0.0};
+    double combo_crash_speed{4.2};  ///< incoming normal contact speed in m/s
     bool surface_variation{false};  ///< enable B2F epoxy stall & damp sheen grip map
 };
 

@@ -98,16 +98,15 @@ void Simulation::reset() {
     ticks_ = 0;
 }
 
-double Simulation::resolve_contacts(CarState& s, bool& touched) const noexcept {
-    double impact = 0.0;
-    touched = false;
+Simulation::Contacts Simulation::resolve_contacts(CarState& s) const noexcept {
+    Contacts contacts;
     RigidBody2D body{};
     body.inv_mass = 1.0 / params_.mass;
     body.inv_inertia = 1.0 / params_.yaw_inertia;
     for (int iter = 0; iter < 8; ++iter) {
         const Contact c = deepest_contact(garage_, car_box(s));
         if (!c.hit) break;
-        touched = true;
+        contacts.touched = true;
         body.pos = s.pos;
         body.vel = s.vel;
         body.yaw_rate = s.yaw_rate;
@@ -115,9 +114,10 @@ double Simulation::resolve_contacts(CarState& s, bool& touched) const noexcept {
         s.vel = body.vel;
         s.yaw_rate = body.yaw_rate;
         s.pos += c.normal * (c.depth + 1e-4);  // MTV separation (+ tiny slop)
-        impact = std::max(impact, r.normal_impulse);
+        contacts.max_impulse = std::max(contacts.max_impulse, r.normal_impulse);
+        contacts.max_speed = std::max(contacts.max_speed, r.normal_speed);
     }
-    return impact;
+    return contacts;
 }
 
 void Simulation::step_dt(const ControlInput& raw, double dt) {
@@ -157,12 +157,12 @@ void Simulation::step_dt(const ControlInput& raw, double dt) {
         }
     }
 
-    bool touched = false;
-    last_impact_ = resolve_contacts(next, touched);
+    const Contacts contacts = resolve_contacts(next);
+    last_impact_ = contacts.max_impulse;
     current_ = next;
-    const bool impact = last_impact_ > 1.0 * params_.mass;  // >= ~1 m/s velocity change
-    update_drift_score(score_, current_, dt, impact, pillar_clearance(garage_, car_box(current_)),
-                       touched);
+    const bool combo_crash = contacts.max_speed > garage_.combo_crash_speed;
+    update_drift_score(score_, current_, dt, combo_crash, pillar_clearance(garage_, car_box(current_)),
+                       contacts.touched);
     ++ticks_;
 }
 

@@ -510,3 +510,44 @@ TEST_CASE(collision, random_driving_on_the_roof_deck_never_escapes) {
     }
     CHECK(impacts > 0);
 }
+
+TEST_CASE(collision, wall_stops_a_120_mps_entry_and_recovers_each_outside_spawn) {
+    Garage g = scen::skidpad();
+    g.walls = {{{1, 0}, -10}, {{-1, 0}, -10}, {{0, 1}, -10}, {{0, -1}, -10}};
+    Simulation sim(VehicleParams{}, g);
+    CarState car = sim.state();
+    car.pos = {2, 0};
+    car.vel = {120, 0};
+    sim.set_state(car);
+    sim.step_dt({}, 0.10);
+    CHECK(sim.state().vel.x < 0.0);
+    CHECK(sim.last_impact_impulse() > 0.0);
+    CHECK(is_clear(g, sim.car_box(sim.state())));
+    for (const auto& wall : g.walls) {
+        sim.reset();
+        car = sim.state();
+        car.pos = wall.normal * -10.15;
+        sim.set_state(car);
+        sim.step({});
+        CHECK(is_clear(g, sim.car_box(sim.state())));
+    }
+}
+
+TEST_CASE(collision, sweep_tests_the_rotating_car_corner_between_clear_poses) {
+    Garage g = scen::skidpad();
+    g.obstacles.push_back({{{1.40, 1.40}, {0.12, 0.12}, 0.0}, ObstacleKind::Pillar});
+    Simulation swept(VehicleParams{}, g);
+    Simulation unswept(VehicleParams{}, g);
+    unswept.set_sweep_enabled(false);
+    CarState car = swept.state();
+    car.yaw_rate = 16.0;
+    REQUIRE(is_clear(g, swept.car_box(car)));
+    swept.set_state(car);
+    unswept.set_state(car);
+    swept.step_dt({}, 0.10);
+    unswept.step_dt({}, 0.10);
+    CHECK(unswept.last_impact_impulse() == 0.0);
+    CHECK(swept.last_impact_impulse() > 0.0);
+    CHECK(std::abs(swept.state().yaw_rate) < std::abs(unswept.state().yaw_rate));
+    CHECK(is_clear(g, swept.car_box(swept.state())));
+}

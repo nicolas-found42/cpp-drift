@@ -153,7 +153,8 @@ constexpr const char* kHelp[] = {
     "A D / LEFT RIGHT STEER  SPACE HANDBRAKE  SHIFT CLUTCH",
     "Q E SHIFT  T AUTO/MANUAL  V DIFF  B ENGINE MAP  X ASSIST",
     "C CAMERA  L LIGHTS  K PAINT  N LEVEL  G TELEMETRY  H HIDE HELP",
-    "R RESET  M MUTE  P/ESC PAUSE  F FULLSCREEN  CMD+Q QUIT",
+    "R RESET  M MUTE  P/ESC PAUSE  F FULLSCREEN  CMD+Q/CTRL+Q QUIT",
+    "BRAKE. TURN. FEED THROTTLE.",
 };
 
 /// Height of one text line at `scale`, shadow included.

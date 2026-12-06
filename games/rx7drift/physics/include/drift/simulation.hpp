@@ -94,7 +94,12 @@ public:
     }
 
 private:
-    double resolve_contacts(CarState& s, bool& touched) const noexcept;
+    struct Contacts {
+        double max_impulse{0.0};
+        double max_speed{0.0};
+        bool touched{false};
+    };
+    Contacts resolve_contacts(CarState& s) const noexcept;
 
     VehicleParams params_;
     Garage garage_;

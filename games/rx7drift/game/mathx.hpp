@@ -1,6 +1,7 @@
 // mathx.hpp — float vector/matrix helpers for rendering (column-major, matches MSL float4x4).
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 
 namespace gfx {
@@ -110,6 +111,17 @@ inline M4 perspective_reverse_z(float fovy, float aspect, float znear) {
     r.at(3, 2) = -1.0f;  // w_clip = -z_view
     r.at(3, 3) = 0.0f;
     return r;
+}
+
+inline constexpr float kSceneNearPlane = 0.05f;
+
+/// Keep a wide enough view in portrait and make room for instruments in short windows.
+/// Use logical height for the upward shift so moving a window between displays does not reframe it.
+inline M4 scene_projection(float fov, float aspect, float logical_height) {
+    const float portrait_fov = 2.0f * std::atan(std::tan(0.55f) / aspect);
+    M4 projection = perspective_reverse_z(std::max(fov, portrait_fov), aspect, kSceneNearPlane);
+    projection.at(1, 2) -= 0.24f * std::clamp((500.0f - logical_height) / 140.0f, 0.0f, 1.0f);
+    return projection;
 }
 
 /// Physics plane (x, y) with z up  ->  render space (X, Y, Z) = (x, height, -y), Y up.

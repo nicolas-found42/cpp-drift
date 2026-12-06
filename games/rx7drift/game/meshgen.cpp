@@ -804,8 +804,8 @@ std::vector<Vertex> build_covered_course(const drift::Garage& g) {
     for (float side : {-1.0f, 1.0f}) {
         const float z = side * (hz - 0.28f);
         mb.box({0, sign_y, z}, {0.5f * sign_w + 0.3f, 0.58f, 0.12f}, steel, mat::Metal);
-        mb.text(name, {-side * 0.5f * sign_w, sign_y - 0.4f, z - side * 0.125f},
-                {side, 0, 0}, {0, 1, 0}, sign_px, white, mat::Emissive);
+        mb.text(name, {side * 0.5f * sign_w, sign_y - 0.4f, z - side * 0.125f},
+                {-side, 0, 0}, {0, 1, 0}, sign_px, white, mat::Emissive);
     }
     if (g.parapet_height > 0.0) add_night_skyline(mb, std::max(96.0f, 1.6f * std::hypot(hx, hz)));
     return mb.verts;

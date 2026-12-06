@@ -95,6 +95,7 @@ Garage practice() {
 Garage plaza() {
     // Tokyo RX-7 Drift: two inner slalom rows and an unobstructed gymkhana ring.
     Garage g = covered_course(Level::Plaza, 42.0, 56.0, 5.2, 0.0, {0.0, -28.0});
+    g.combo_crash_speed = 3.2;
     pillars(g, {-30.0, -16.0, 16.0, 30.0}, {-38.0, -18.0, 18.0, 38.0}, 0.85);
     lights(g, {-31.0, -15.5, 0.0, 15.5, 31.0}, {-42.0, -21.0, 0.0, 21.0, 42.0});
     ring(g, 9.85, 0.50, 32, PaintColor::Yellow, PaintColor::Red);

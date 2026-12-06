@@ -17,6 +17,7 @@
 #include "audio.hpp"
 #include "camera.hpp"
 #include "cli.hpp"
+#include "controller.hpp"
 #include "drift/simulation.hpp"
 #include "effects.hpp"
 #include "drift/timestep.hpp"
@@ -49,31 +50,16 @@ float frand_hash(float x) {
 // --------------------------------------------------------------------------------------------
 // Input
 // --------------------------------------------------------------------------------------------
-struct PadState {
-    SDL_GameController* pad{nullptr};
-    ~PadState() { if (pad != nullptr) SDL_GameControllerClose(pad); }
-};
-
 struct SdlSession {
     ~SdlSession() { SDL_Quit(); }
 };
-
-/// The first attached game controller, or nullptr.
-SDL_GameController* open_first_controller() {
-    for (int i = 0; i < SDL_NumJoysticks(); ++i) {
-        if (SDL_IsGameController(i) == SDL_TRUE) {
-            if (SDL_GameController* c = SDL_GameControllerOpen(i)) return c;
-        }
-    }
-    return nullptr;
-}
 
 float deadzone(float v, float dz) {
     if (std::abs(v) < dz) return 0.0f;
     return (v - std::copysign(dz, v)) / (1.0f - dz);
 }
 
-drift::ControlInput sample_input(const PadState& pad) {
+drift::ControlInput sample_input(SDL_GameController* pad) {
     const Uint8* k = SDL_GetKeyboardState(nullptr);
     drift::ControlInput in{};
     in.throttle = (k[SDL_SCANCODE_W] || k[SDL_SCANCODE_UP]) ? 1.0 : 0.0;
@@ -83,9 +69,9 @@ drift::ControlInput sample_input(const PadState& pad) {
     in.steer = left - right;
     in.handbrake = k[SDL_SCANCODE_SPACE] ? 1.0 : 0.0;
     in.clutch = (k[SDL_SCANCODE_LSHIFT] || k[SDL_SCANCODE_RSHIFT]) ? 1.0 : 0.0;
-    if (pad.pad != nullptr) {
+    if (pad != nullptr) {
         auto axis = [&](SDL_GameControllerAxis a) {
-            return static_cast<float>(SDL_GameControllerGetAxis(pad.pad, a)) / 32767.0f;
+            return static_cast<float>(SDL_GameControllerGetAxis(pad, a)) / 32767.0f;
         };
         const float sx = deadzone(axis(SDL_CONTROLLER_AXIS_LEFTX), 0.12f);
         if (std::abs(sx) > 0.0f) {
@@ -94,8 +80,8 @@ drift::ControlInput sample_input(const PadState& pad) {
         }
         in.throttle = std::max(in.throttle, static_cast<double>(deadzone(axis(SDL_CONTROLLER_AXIS_TRIGGERRIGHT), 0.05f)));
         in.brake = std::max(in.brake, static_cast<double>(deadzone(axis(SDL_CONTROLLER_AXIS_TRIGGERLEFT), 0.05f)));
-        if (SDL_GameControllerGetButton(pad.pad, SDL_CONTROLLER_BUTTON_A) != 0) in.handbrake = 1.0;
-        if (SDL_GameControllerGetButton(pad.pad, SDL_CONTROLLER_BUTTON_X) != 0) in.clutch = 1.0;
+        if (SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_A) != 0) in.handbrake = 1.0;
+        if (SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_X) != 0) in.clutch = 1.0;
     }
     return in;
 }
@@ -135,11 +121,13 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
                                        float headlight_open, std::size_t paint_index,
                                        const std::vector<gfx::Vertex>* skids,
                                        const std::vector<gfx::Vertex>* smoke,
-                                       const gfx::HudBatch* hud, float hit_flash = 0.0f) {
+                                       const gfx::HudBatch* hud, float hit_flash = 0.0f,
+                                       std::uint32_t logical_height = 0) {
     gfx::RenderFrame rf{};
     const float aspect = static_cast<float>(dw) / static_cast<float>(dh);
     const M4 viewm = gfx::look_at(eye, look, {0, 1, 0});
-    const M4 proj = gfx::perspective_reverse_z(fov, aspect, gfx::kSceneNearPlane);
+    const float screen_height = static_cast<float>(logical_height == 0 ? dh : logical_height);
+    const M4 proj = gfx::scene_projection(fov, aspect, screen_height);
     copy_matrix(rf.frame.view_proj, proj * viewm);
     rf.frame.camera_pos[0] = eye.x;
     rf.frame.camera_pos[1] = eye.y;
@@ -636,6 +624,11 @@ int run_headless_capture(const std::string& out_dir) {
         CameraRig course_camera;
         course_camera.update(0.01f, sim.state(), sim.garage());
         gfx::HudState state;
+        state.rpm = sim.state().engine_rpm;
+        state.redline = sim.params().engine.redline_rpm;
+        state.gear = sim.state().gear;
+        state.physics_hz = static_cast<int>(drift::Simulation::kHz);
+        fill_telemetry(state, sim.state());
         state.level_name = drift::level_name(level);
         state.camera_name = course_camera.name();
         gfx::HudBatch overlay;
@@ -720,7 +713,8 @@ int run_game(const app::Options& options) {
     audio.set_muted(options.mute);
     if (audio_ok) audio.open();
 
-    PadState pad{};
+    app::Controller pad;
+    pad.find_first();
     CameraRig camera;
     SkidMarks skids;
     Smoke smoke;
@@ -762,6 +756,13 @@ int run_game(const app::Options& options) {
         smoke.clear();
         flames.clear();
         camera.snap();
+        clock.reset();
+        pending_shift = 0;
+        pending_toggle_auto = false;
+        impact_flash = 0.0f;
+        last_total = 0.0;
+        banked_points = 0.0;
+        banked_at = -1e9;
     };
     auto toggle_assist = [&] { sim.set_stability_assist(sim.params().stability_assist > 0.0 ? 0.0 : 1.0); };
     // Next level: the car keeps its setup (diff, engine map, assist) and starts in the new
@@ -775,7 +776,6 @@ int run_game(const app::Options& options) {
         }
         sim = drift::Simulation(sim.params(), std::move(next));
         reset_run();
-        clock.reset();
     };
 
     while (running) {
@@ -825,16 +825,13 @@ int run_game(const app::Options& options) {
                     break;
                 }
                 case SDL_CONTROLLERDEVICEADDED:
-                    if (pad.pad == nullptr) pad.pad = SDL_GameControllerOpen(e.cdevice.which);
+                    pad.added(e.cdevice.which);
                     break;
                 case SDL_CONTROLLERDEVICEREMOVED:
-                    if (pad.pad != nullptr &&
-                        SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad.pad)) == e.cdevice.which) {
-                        SDL_GameControllerClose(pad.pad);
-                        pad.pad = open_first_controller();  // fall back to another attached pad
-                    }
+                    pad.removed(e.cdevice.which);
                     break;
                 case SDL_CONTROLLERBUTTONDOWN:
+                    if (!pad.owns(e.cbutton.which)) break;
                     switch (e.cbutton.button) {
                         case SDL_CONTROLLER_BUTTON_Y: camera.cycle(); break;
                         case SDL_CONTROLLER_BUTTON_B: reset_run(); break;
@@ -916,10 +913,18 @@ int run_game(const app::Options& options) {
             if (window_smoke.complete()) break;
         }
 
+        if (minimised) {
+            audio.set_suspended(true);
+            pending_shift = 0;
+            pending_toggle_auto = false;
+            SDL_Delay(16);
+            continue;
+        }
+
         // ---- fixed-step physics -------------------------------------------------------------
         double max_impact = 0.0;
-        if (!paused && !minimised) {
-            const drift::ControlInput sampled = window_smoke.enabled() ? window_smoke.controls() : sample_input(pad);
+        if (!paused) {
+            const drift::ControlInput sampled = window_smoke.enabled() ? window_smoke.controls() : sample_input(pad.get());
             const std::uint32_t steps = clock.advance(frame_ns);
             for (std::uint32_t i = 0; i < steps; ++i) {
                 drift::ControlInput in = sampled;
@@ -968,7 +973,7 @@ int run_game(const app::Options& options) {
                          on_limiter, static_cast<float>(car.boost));
         audio.set_tires(paused ? 0.0f : slide.screech, slide.pitch);
         audio.set_motion(static_cast<float>(drift::length(car.vel)), static_cast<float>(car.yaw_rate));
-        audio.set_suspended(paused || minimised);
+        audio.set_suspended(paused);
 
         // ---- camera & frame uniforms ------------------------------------------------------
         int dw = 0;
@@ -978,7 +983,7 @@ int run_game(const app::Options& options) {
                                    static_cast<std::uint32_t>(std::max(dh, 0)));
         camera.update(std::max(fx_dt, 1e-4f), car, sim.garage());
 
-        if (dw > 0 && dh > 0 && !minimised) {
+        if (dw > 0 && dh > 0) {
             const V3 eye = camera.eye();
             const M4 viewm = gfx::look_at(eye, camera.look(), {0, 1, 0});
             const V3 cam_right{viewm.at(0, 0), viewm.at(0, 1), viewm.at(0, 2)};
@@ -1024,7 +1029,7 @@ int run_game(const app::Options& options) {
             hud_state.muted = audio.muted();
             hud_state.audio_available = audio.is_open();
             hud_state.paused = paused;
-            hud_state.controller = pad.pad != nullptr;
+            hud_state.controller = pad.get() != nullptr;
             hud_state.impact_flash = impact_flash;
             hud_state.time_s = elapsed;
             fill_telemetry(hud_state, car);
@@ -1036,10 +1041,13 @@ int run_game(const app::Options& options) {
             hud_layout = gfx::build_hud(hud, hud_state, static_cast<std::uint32_t>(dw), static_cast<std::uint32_t>(dh));
 
             const float time_s = static_cast<float>(std::fmod(elapsed, 3600.0));
+            int logical_height = 0;
+            SDL_GetWindowSize(window, nullptr, &logical_height);
             const gfx::RenderFrame rf = populate_render_frame(
                 sim.garage(), vp, car, eye, camera.look(), camera.fov(),
                 static_cast<std::uint32_t>(dw), static_cast<std::uint32_t>(dh), time_s,
-                headlight_open, paint_index, &skids.vertices(), &fx_verts, &hud, impact_flash);
+                headlight_open, paint_index, &skids.vertices(), &fx_verts, &hud, impact_flash,
+                static_cast<std::uint32_t>(std::max(0, logical_height)));
             if (window_smoke.enabled() && window_smoke.capture_due(window)) {
                 std::string error;
                 if (!renderer.render_window_to_ppm(rf, window_smoke.capture_path(), error)) {
@@ -1050,7 +1058,7 @@ int run_game(const app::Options& options) {
                 SDL_Delay(4);  // no drawable: don't spin
             }
         } else {
-            SDL_Delay(16);  // minimised: no drawable to present
+            SDL_Delay(16);  // the window has no drawable area yet
         }
 
     }

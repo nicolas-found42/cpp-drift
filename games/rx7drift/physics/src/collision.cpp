@@ -198,6 +198,7 @@ ImpulseResult apply_contact_impulse(RigidBody2D& body, const Contact& c, double 
     body.vel += n * (jn * body.inv_mass);
     body.yaw_rate += rn * jn * body.inv_inertia;
     out.normal_impulse = jn;
+    out.normal_speed = -vn;
 
     // Coulomb friction along the tangent, limited by mu * jn.
     const Vec2 t = perp(n);

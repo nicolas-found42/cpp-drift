@@ -167,3 +167,31 @@ TEST_CASE(camera, the_nearest_pillar_on_the_sight_line_wins_in_any_order) {
                    drift::Obstacle{drift::OBB{{-4.0, 0.0}, {1.0, 0.3}, 0.0}, drift::ObstacleKind::Barrier}};
     CHECK_NEAR(CameraRig::sight_fraction(g, car, eye, 0.35), 1.0, 1e-7);
 }
+
+TEST_CASE(camera, portrait_holds_horizontal_fov_and_short_windows_lift_the_vanishing_point) {
+    const auto portrait = gfx::scene_projection(1.08f, 420.0f / 760.0f, 760.0f);
+    const auto short_window = gfx::scene_projection(1.08f, 16.0f / 9.0f, 360.0f);
+    CHECK_NEAR(2.0f * std::atan(1.0f / portrait.at(0, 0)), 1.10f, 1e-6f);
+    CHECK_NEAR(portrait.at(1, 2), 0.0f, 1e-6f);
+    CHECK_NEAR(short_window.at(1, 2), -0.24f, 1e-6f);
+    const auto near = short_window.transform_point({0, 0, -gfx::kSceneNearPlane});
+    const auto distant = short_window.transform_point({0, 0, -200.0f});
+    CHECK_NEAR(near.z / gfx::kSceneNearPlane, 1.0f, 1e-6f);
+    CHECK(distant.z / 200.0f < near.z / gfx::kSceneNearPlane);
+}
+
+TEST_CASE(camera, chase_keeps_the_spawn_visible_on_every_course_in_portrait) {
+    for (auto level = drift::Level::TokyoB2; level != drift::Level::Count;
+         level = static_cast<drift::Level>(static_cast<unsigned>(level) + 1)) {
+        const auto g = drift::make_garage(level);
+        const drift::Simulation sim(drift::VehicleParams{}, g);
+        CameraRig camera;
+        camera.update(kFrame, sim.state(), g);
+        const V3 center = gfx::from_plan(g.spawn_pos.x, g.spawn_pos.y, 0.65f);
+        const auto view = gfx::look_at(camera.eye(), camera.look(), {0, 1, 0}).transform_point(center);
+        const auto projected = gfx::scene_projection(camera.fov(), 420.0f / 760.0f, 760.0f).transform_point(view);
+        REQUIRE(view.z < -gfx::kSceneNearPlane);
+        CHECK(std::abs(projected.x / view.z) < 0.9f);
+        CHECK(std::abs(projected.y / view.z) < 0.9f);
+    }
+}

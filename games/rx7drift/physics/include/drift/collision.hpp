@@ -51,6 +51,7 @@ struct RigidBody2D {
 struct ImpulseResult {
     double normal_impulse{0.0};   ///< N s (>= 0)
     double tangent_impulse{0.0};  ///< N s (signed)
+    double normal_speed{0.0};     ///< positive incoming contact speed, m/s
 };
 
 /// Restitution + Coulomb-friction impulse at a contact against a static obstacle. Only applied

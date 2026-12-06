@@ -768,3 +768,43 @@ TEST_CASE(drift, a_combo_counts_the_drifts_linked_into_it) {
     update_drift_score(sc, right, Simulation::kDt, true);  // an impact clears the chain
     CHECK(sc.links == 0);
 }
+
+TEST_CASE(drift, moderate_contact_pauses_the_default_combo_but_cancels_the_gymkhana_combo) {
+    for (const auto level : {Level::TokyoB2, Level::Plaza}) {
+        Garage arena = scen::skidpad();
+        arena.combo_crash_speed = make_garage(level).combo_crash_speed;
+        arena.walls.push_back({{-1.0, 0.0}, -20.0});
+        Simulation sim(VehicleParams{}, arena);
+        auto car = drifting_state(3.7, 8.0);
+        sim.set_state(car);
+        sim.step({});
+        const double earned = sim.score().combo;
+        REQUIRE(earned > 0.0);
+        car.pos.x = 20.0 - sim.params().half_length - sim.params().box_center_x + 0.002;
+        sim.set_state(car);
+        sim.step({});
+        CHECK(sim.score().scraping);
+        CHECK(sim.last_impact_impulse() > sim.params().mass);
+        CHECK_NEAR(sim.score().combo, level == Level::Plaza ? 0.0 : earned, 1e-10);
+    }
+}
+
+TEST_CASE(drift, opposite_steering_mirrors_the_trajectory) {
+    const auto g = scen::skidpad();
+    Simulation left(VehicleParams{}, g);
+    Simulation right(VehicleParams{}, g);
+    auto car = left.state();
+    car.vel = {10.0, 0.0};
+    car.wheel_omega.fill(10.0 / left.params().wheel_radius);
+    left.set_state(car);
+    right.set_state(car);
+    for (int i = 0; i < 120; ++i) {
+        left.step({.throttle = 0.2, .steer = 0.16});
+        right.step({.throttle = 0.2, .steer = -0.16});
+    }
+    CHECK(left.state().yaw > 0.1);
+    CHECK(right.state().yaw < -0.1);
+    CHECK_NEAR(left.state().yaw, -right.state().yaw, 1e-8);
+    CHECK_NEAR(left.state().pos.y, -right.state().pos.y, 1e-8);
+    CHECK_NEAR(left.state().pos.x, right.state().pos.x, 1e-8);
+}

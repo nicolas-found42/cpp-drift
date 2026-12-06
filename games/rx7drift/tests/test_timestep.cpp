@@ -138,3 +138,23 @@ TEST_CASE(determinism, physics_is_independent_of_display_refresh_rate) {
         CHECK_NEAR(wrap_angle(p.yaw - q.yaw), 0.0, 1e-9);
     }
 }
+
+TEST_CASE(determinism, jittered_display_frames_match_a_regular_timeline) {
+    Simulation regular;
+    Simulation jittered;
+    run_display(120, 8.0, regular);
+    FixedStepClock clock(Simulation::kHz);
+    constexpr std::uint64_t total = 8'000'000'000ULL;
+    std::uint64_t elapsed = 0;
+    scen::Lcg rng{};
+    while (elapsed < total) {
+        const auto delta = 4'000'000ULL + static_cast<std::uint64_t>(rng.next01() * 24'000'000.0);
+        const std::uint64_t actual = std::min<std::uint64_t>(delta, total - elapsed);
+        const auto steps = clock.advance(actual);
+        elapsed += actual;
+        for (std::uint32_t i = 0; i < steps; ++i) jittered.step(script(jittered.ticks()));
+    }
+    CHECK(regular == jittered);
+    CHECK(jittered.ticks() == 1920);
+    CHECK_NEAR(clock.alpha(), 0.0, 1e-12);
+}
