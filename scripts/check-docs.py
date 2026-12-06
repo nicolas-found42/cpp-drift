@@ -5,6 +5,7 @@ import json
 import re
 import subprocess
 from collections import Counter
+from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
@@ -35,16 +36,61 @@ def headings(path):
     return result
 
 
-def check_links(document):
+class HomePage(HTMLParser):
+    def __init__(self, document):
+        super().__init__()
+        self.ids = set()
+        self.links = []
+        self.examples = []
+        self.example = None
+        self.in_pre = False
+        self.feed(document.read_text(encoding="utf8"))
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        if identifier := values.get("id"):
+            require(identifier not in self.ids, f"index.html: duplicate anchor {identifier}")
+            self.ids.add(identifier)
+        for name in ("href", "src"):
+            if url := values.get(name):
+                self.links.append(url)
+        if tag == "pre":
+            self.in_pre = True
+        if tag == "code" and self.in_pre:
+            self.example = []
+
+    def handle_data(self, data):
+        if self.example is not None:
+            self.example.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "code" and self.example is not None:
+            self.examples.append("".join(self.example))
+            self.example = None
+        if tag == "pre":
+            self.in_pre = False
+
+
+def check_link(document, href, home):
+    parts = urlsplit(href)
+    if parts.scheme or parts.netloc:
+        return None
+    target = (document.parent / unquote(parts.path)).resolve() if parts.path else document
+    require(target.is_relative_to(ROOT) and target.exists(), f"{document.name}: broken link {href}")
+    if parts.fragment:
+        anchor = unquote(parts.fragment)
+        if target.suffix == ".md":
+            require(anchor in headings(target), f"{document.name}: missing anchor {href}")
+        if target == ROOT / "index.html":
+            require(anchor in home.ids, f"{document.name}: missing anchor {href}")
+    return target
+
+
+def check_links(document, home):
     for label, href in re.findall(r"(!?\[[^\]\n]*\])\(([^)\s]+)\)", document.read_text()):
-        parts = urlsplit(href)
-        if parts.scheme or parts.netloc:
-            continue
-        target = (document.parent / unquote(parts.path)).resolve() if parts.path else document
-        require(target.is_relative_to(ROOT) and target.exists(), f"{document.name}: broken link {href}")
-        if parts.fragment and target.suffix == ".md":
-            require(unquote(parts.fragment) in headings(target), f"{document.name}: missing anchor {href}")
-        if label.startswith("!") and target.suffix in MEDIA_SIGNATURES:
+        target = check_link(document, href, home)
+        if target and label.startswith("!") and target.suffix in MEDIA_SIGNATURES:
             require(target.stat().st_size <= 2_000_000, f"Oversized README media {href}")
             require(target.read_bytes().startswith(MEDIA_SIGNATURES[target.suffix]), f"Invalid media {href}")
 
@@ -71,30 +117,32 @@ def main():
     require(source.startswith(ASSIGNMENT) and source.endswith(";"), "Unexpected catalog wrapper")
     catalog = json.loads(source[len(ASSIGNMENT):-1])
     require(isinstance(catalog, list) and catalog, "The catalog has no games")
+    require(len(catalog) == 1 and catalog[0]["id"] == "rx7drift", "Expected the single RX-7 Drift entry")
+    (game,) = catalog
+    check_entry(game)
+    require((ROOT / "CMakeLists.txt").is_file(), "The CMake project must be at the root")
+    require(not (ROOT / "games").exists(), "Standalone projects still exist")
     readme = README.read_text()
-    release_rows = re.findall(r"^\| .+? \| `(\./games/[^\s`]+|open games/[^\s`]+)` \|$", readme, re.M)
-    expected_rows = set()
-    for game in catalog:
-        check_entry(game)
-        folder = ROOT / "games" / game["id"]
-        require((folder / "CMakeLists.txt").is_file(), f"No CMake project for {game['id']}")
-        require((folder / "README.md").is_file(), f"No project README for {game['id']}")
-        executable = f"games/{game['id']}/{game['launch']}"
-        expected_rows.add(f"open {executable}" if executable.endswith(".app") else f"./{executable}")
-    require(len(expected_rows) == len({game["id"] for game in catalog}) == len(catalog), "Duplicate catalog entries")
-    require(Counter(release_rows) == Counter(expected_rows), "README release commands differ from the catalog")
-    for field in sorted(REQUIRED | OPTIONAL):
-        require(readme.count(f"### {field}\n") == 1, f"Expected one reference entry for {field}")
-    for body in re.findall(r"```json\n(.*?)\n```", readme, re.S):
-        example = json.loads(body)
-        check_entry(example)
-        require(example in catalog, "README catalog example differs from the actual entry")
-    for body in re.findall(r"```bash\n(.*?)\n```", readme, re.S):
-        subprocess.run(["bash", "-n"], input=body, text=True, check=True)
-    documents = [README, *ROOT.glob("docs/*.md"), *ROOT.glob("games/*/README.md")]
+    launch = f"open {game['launch']}"
+    require(launch in readme, "README launch command differs from the catalog")
+    index = ROOT / "index.html"
+    require(index.is_file() and (ROOT / "setup-hub.command").is_file(), "Missing offline launcher entry point")
+    home = HomePage(index)
+    launch_links = [url for url in home.links if urlsplit(url).scheme == "cpp-drift-garage"]
+    require(launch_links == [f"cpp-drift-garage://play/{game['id']}"], "Home page launch link differs from the catalog")
+    require({"quick-start", "learn", "guides", "reference", "games", "status"} <= home.ids,
+            "Home page is missing a docs section or a legacy launcher anchor")
+    for href in home.links:
+        check_link(index, href, home)
+    for example in home.examples:
+        subprocess.run(["bash", "-n"], input=example, text=True, check=True)
+
+    documents = [README, *sorted(ROOT.glob("docs/*.md"))]
     for document in documents:
-        check_links(document)
-    print(f"{len(catalog)} catalog entries and release commands checked. Links in {len(documents)} documents resolve.")
+        check_links(document, home)
+        for body in re.findall(r"```bash\n(.*?)\n```", document.read_text(), re.S):
+            subprocess.run(["bash", "-n"], input=body, text=True, check=True)
+    print(f"Offline launch, {len(home.examples)} quick starts, and links in {len(documents)} Markdown documents verified.")
 
 
 if __name__ == "__main__":

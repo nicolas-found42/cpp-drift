@@ -1,0 +1,312 @@
+// effects.hpp — render-side effects driven by the simulation: per-wheel slide analysis, skid
+// marks, tyre smoke and exhaust flames. No SDL or Metal, so the test suite can drive them.
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+#include "drift/vehicle.hpp"
+#include "mathx.hpp"
+#include "meshgen.hpp"
+
+namespace fx {
+
+using gfx::M4;
+using gfx::V3;
+
+/// Body paint after a hit: blends toward a hot red-orange as `flash` (0..1, decaying after the
+/// impact) rises, so a crash reads on the car as well as on the HUD (drift-game's hit flash).
+/// Linear RGB; light taps below 0.05 leave the paint alone and the blend tops out at 80 %.
+struct Paint {
+    float r, g, b;
+};
+inline Paint impact_tint(Paint base, float flash) {
+    constexpr Paint kHot{0.913f, 0.107f, 0.058f};  // sRGB (245, 92, 68)
+    if (!std::isfinite(flash)) return base;
+    const float t = std::clamp((flash - 0.05f) / 0.45f, 0.0f, 1.0f);
+    const float k = 0.8f * t * t * (3.0f - 2.0f * t);
+    return {base.r + (kHot.r - base.r) * k, base.g + (kHot.g - base.g) * k,
+            base.b + (kHot.b - base.b) * k};
+}
+
+// --------------------------------------------------------------------------------------------
+// Small cosmetic RNG (render-side effects only; physics never uses it).
+// --------------------------------------------------------------------------------------------
+struct FxRng {
+    std::uint32_t s{0xC0FFEEu};
+    float next01() {
+        s = s * 1664525u + 1013904223u;
+        return static_cast<float>(s >> 8) / 16777216.0f;
+    }
+    float range(float a, float b) { return a + (b - a) * next01(); }
+};
+
+// --------------------------------------------------------------------------------------------
+// Per-wheel sliding analysis shared by skids, smoke and screech.
+// --------------------------------------------------------------------------------------------
+struct WheelSlide {
+    std::array<float, 4> intensity{};  ///< 0..1
+    std::array<V3, 4> contact{};       ///< render-space contact points
+    float screech{0.0f};
+    float pitch{0.5f};
+};
+
+inline WheelSlide analyse_slide(const drift::CarState& c, const drift::VehicleParams& p) {
+    WheelSlide out{};
+    const drift::Vec2 vl = drift::local_velocity(c);
+    float rear = 0.0f;
+    float front = 0.0f;
+    for (std::size_t w = 0; w < 4; ++w) {
+        const drift::Vec2 r = p.wheel_offset(w);
+        drift::Vec2 vw = vl + drift::cross(c.yaw_rate, r);
+        if (w < 2) {
+            const double fs = (std::abs(c.front_steer[0]) > 1e-9 || std::abs(c.front_steer[1]) > 1e-9)
+                                  ? c.front_steer[w]
+                                  : c.steer_angle;
+            vw = drift::rotate(vw, -fs);
+        }
+        const double slide = std::hypot(c.wheel_omega[w] * p.wheel_radius - vw.x, vw.y);
+        // Combined slip grows monotonically past peak grip (1.0), unlike utilization which falls
+        // toward sliding_ratio, so deep slides keep proportional smoke, skids, and screech.
+        const float comb = static_cast<float>(c.combined_slip[w]);
+        const float k = std::clamp((comb - 1.05f) / 1.25f, 0.0f, 1.0f) *
+                        std::clamp(static_cast<float>(slide - 1.5) / 5.5f, 0.0f, 1.0f);
+        out.intensity[w] = k;
+        const drift::Vec2 wp = c.pos + drift::rotate(r, c.yaw);
+        out.contact[w] = gfx::from_plan(wp.x, wp.y, 0.0f);
+        if (w < 2) front = std::max(front, k); else rear = std::max(rear, k);
+    }
+    out.screech = std::max(rear, 0.75f * front);
+    out.pitch = std::clamp(static_cast<float>(drift::length(c.vel)) / 30.0f, 0.0f, 1.0f);
+    return out;
+}
+
+// --------------------------------------------------------------------------------------------
+// Skid marks: persistent ring buffer of quads laid at the contact patches.
+// --------------------------------------------------------------------------------------------
+class SkidMarks {
+public:
+    static constexpr std::size_t kMaxSegments = 8192;  // rx7-garage's ring depth
+    void update(const WheelSlide& ws) {
+        for (std::size_t w = 0; w < 4; ++w) {
+            const float k = ws.intensity[w];
+            const V3 p{ws.contact[w].x, gfx::layer::kSkid, ws.contact[w].z};
+            if (k > 0.10f) {
+                if (!active_[w]) {
+                    active_[w] = true;
+                    last_[w] = p;
+                } else if (gfx::length(p - last_[w]) > 0.18f) {
+                    add(last_[w], p, 0.55f * k + 0.15f);
+                    last_[w] = p;
+                }
+            } else if (k < 0.05f) {
+                active_[w] = false;
+            }
+        }
+    }
+    void reset_tracking() { active_.fill(false); }
+    /// Wipes every mark (a reset puts the car back on a clean floor).
+    void clear() {
+        verts_.clear();
+        head_ = 0;
+        active_.fill(false);
+    }
+    const std::vector<gfx::Vertex>& vertices() const { return verts_; }
+
+private:
+    void add(V3 a, V3 b, float alpha) {
+        const V3 d = gfx::normalize(b - a);
+        const V3 side = gfx::cross(d, V3{0, 1, 0}) * 0.11f;
+        const V3 n{0, 1, 0};
+        const float m = gfx::mat::Skid;
+        const gfx::Vertex q[6] = {
+            {a.x - side.x, a.y, a.z - side.z, n.x, n.y, n.z, -1, 0, alpha, m},
+            {a.x + side.x, a.y, a.z + side.z, n.x, n.y, n.z, 1, 0, alpha, m},
+            {b.x + side.x, b.y, b.z + side.z, n.x, n.y, n.z, 1, 0, alpha, m},
+            {a.x - side.x, a.y, a.z - side.z, n.x, n.y, n.z, -1, 0, alpha, m},
+            {b.x + side.x, b.y, b.z + side.z, n.x, n.y, n.z, 1, 0, alpha, m},
+            {b.x - side.x, b.y, b.z - side.z, n.x, n.y, n.z, -1, 0, alpha, m},
+        };
+        if (verts_.size() < kMaxSegments * 6) {
+            verts_.insert(verts_.end(), q, q + 6);
+        } else {
+            std::copy(q, q + 6, verts_.begin() + static_cast<std::ptrdiff_t>(head_ * 6));
+            head_ = (head_ + 1) % kMaxSegments;
+        }
+    }
+    std::vector<gfx::Vertex> verts_;
+    std::size_t head_{0};
+    std::array<bool, 4> active_{};
+    std::array<V3, 4> last_{};
+};
+
+// --------------------------------------------------------------------------------------------
+// Tyre smoke: camera-facing soft puffs, sorted back to front.
+// --------------------------------------------------------------------------------------------
+class Smoke {
+public:
+    void update(float dt, const WheelSlide& ws, const drift::CarState& c, float ceiling) {
+        const V3 car_vel{static_cast<float>(c.vel.x), 0.0f, static_cast<float>(-c.vel.y)};
+        for (std::size_t w = 2; w < 4; ++w) {  // driven (rear) wheels
+            spawn_acc_[w] += dt * 28.0f * ws.intensity[w] * ws.intensity[w];
+            while (spawn_acc_[w] >= 1.0f) {
+                spawn_acc_[w] -= 1.0f;
+                if (puffs_.size() >= kMax) puffs_.erase(puffs_.begin());
+                Puff p{};
+                p.pos = ws.contact[w] + V3{rng_.range(-0.14f, 0.14f), 0.16f, rng_.range(-0.14f, 0.14f)};
+                p.vel = car_vel * 0.20f + V3{rng_.range(-0.45f, 0.45f), rng_.range(0.14f, 0.42f),
+                                             rng_.range(-0.45f, 0.45f)};
+                p.life = rng_.range(1.05f, 1.65f);
+                p.size0 = rng_.range(0.24f, 0.38f);
+                p.alpha = 0.09f + 0.16f * ws.intensity[w];
+                puffs_.push_back(p);
+            }
+        }
+        const float drag = std::exp(-2.0f * dt);
+        for (Puff& p : puffs_) {
+            p.age += dt;
+            p.vel = p.vel * drag + V3{0, 0.08f * dt, 0};
+            p.pos += p.vel * dt;
+            p.pos.y = std::min(p.pos.y, ceiling - 0.4f);
+        }
+        puffs_.erase(std::remove_if(puffs_.begin(), puffs_.end(),
+                                    [](const Puff& p) { return p.age >= p.life; }),
+                     puffs_.end());
+    }
+
+    void build(V3 cam_pos, V3 right, V3 up) {
+        verts_.clear();
+        std::sort(puffs_.begin(), puffs_.end(), [&](const Puff& a, const Puff& b) {
+            return gfx::length(a.pos - cam_pos) > gfx::length(b.pos - cam_pos);
+        });
+        for (const Puff& p : puffs_) {
+            const float t = p.age / p.life;
+            const float size = p.size0 + 1.15f * std::sqrt(t);
+            const float dist = gfx::length(p.pos - cam_pos);
+            const float cam_fade = std::clamp((dist - 1.2f) / 1.8f, 0.0f, 1.0f);
+            const float fade = (1.0f - t) * (1.0f - t);
+            const float a = p.alpha * std::min(1.0f, t * 7.0f) * fade * cam_fade;
+            if (a < 0.003f) continue;
+            const V3 r = right * size;
+            const V3 u = up * size;
+            const V3 c0 = p.pos - r - u, c1 = p.pos + r - u, c2 = p.pos + r + u, c3 = p.pos - r + u;
+            const float m = gfx::mat::Smoke;
+            const gfx::Vertex q[6] = {
+                {c0.x, c0.y, c0.z, 0, 1, 0, -1, -1, a, m}, {c1.x, c1.y, c1.z, 0, 1, 0, 1, -1, a, m},
+                {c2.x, c2.y, c2.z, 0, 1, 0, 1, 1, a, m},   {c0.x, c0.y, c0.z, 0, 1, 0, -1, -1, a, m},
+                {c2.x, c2.y, c2.z, 0, 1, 0, 1, 1, a, m},   {c3.x, c3.y, c3.z, 0, 1, 0, -1, 1, a, m},
+            };
+            verts_.insert(verts_.end(), q, q + 6);
+        }
+    }
+    void clear() { puffs_.clear(); }
+    const std::vector<gfx::Vertex>& vertices() const { return verts_; }
+
+private:
+    struct Puff {
+        V3 pos, vel;
+        float age{0}, life{1.3f}, size0{0.25f}, alpha{0.12f};
+    };
+    static constexpr std::size_t kMax = 260;
+    std::vector<Puff> puffs_;
+    std::vector<gfx::Vertex> verts_;
+    std::array<float, 4> spawn_acc_{};
+    FxRng rng_{};
+};
+
+// --------------------------------------------------------------------------------------------
+// Exhaust flames: short pops at the twin tips on a high-rpm lift, on overrun and at each limiter
+// cut, the visual half of the audio overrun crackle. Kept in car space so they stay on the tips.
+// --------------------------------------------------------------------------------------------
+class ExhaustFlames {
+public:
+    void update(float dt, const drift::CarState& c) {
+        const float rpm = static_cast<float>(c.engine_rpm);
+        const float thr = static_cast<float>(c.throttle);
+        if (thr > 0.6f && rpm > 4500.0f) armed_ = true;
+        if (thr < 0.08f) {
+            if (armed_) {
+                burst_ = 0.35f;
+                pop(1.0f);
+            }
+            armed_ = false;
+        }
+        const bool cut = c.limiter_cut_timer > 0.0;
+        if (cut && !was_cut_) pop(0.8f);
+        was_cut_ = cut;
+
+        float rate = 0.0f;
+        if (thr < 0.08f && rpm > 3200.0f) {
+            rate = burst_ > 0.0f ? 16.0f : 2.0f * std::clamp((rpm - 3200.0f) / 3000.0f, 0.0f, 1.0f);
+        }
+        burst_ = std::max(0.0f, burst_ - dt);
+        pop_acc_ += dt * rate;
+        while (pop_acc_ >= 1.0f) {
+            pop_acc_ -= 1.0f;
+            pop(rng_.range(0.45f, 0.9f));
+        }
+        for (Flame& f : flames_) f.age += dt;
+        flames_.erase(std::remove_if(flames_.begin(), flames_.end(),
+                                     [](const Flame& f) { return f.age >= f.life; }),
+                      flames_.end());
+    }
+
+    void build(const M4& body, V3 right, V3 up) {
+        verts_.clear();
+        for (const Flame& f : flames_) {
+            const float t = f.age / f.life;
+            for (const float s : {0.15f, 0.5f, 0.85f}) {
+                const V3 p = body.transform_point({f.x - s * f.len, f.y, f.z});
+                const float size = (0.035f + 0.075f * s) * (1.0f - 0.4f * t);
+                const float heat = f.heat * (1.0f - t) * (1.0f - 0.5f * s);
+                const V3 r = right * size;
+                const V3 u = up * size;
+                const V3 c0 = p - r - u, c1 = p + r - u, c2 = p + r + u, c3 = p - r + u;
+                const float m = gfx::mat::Flame;
+                const gfx::Vertex q[6] = {
+                    {c0.x, c0.y, c0.z, 0, 1, 0, -1, -1, heat, m},
+                    {c1.x, c1.y, c1.z, 0, 1, 0, 1, -1, heat, m},
+                    {c2.x, c2.y, c2.z, 0, 1, 0, 1, 1, heat, m},
+                    {c0.x, c0.y, c0.z, 0, 1, 0, -1, -1, heat, m},
+                    {c2.x, c2.y, c2.z, 0, 1, 0, 1, 1, heat, m},
+                    {c3.x, c3.y, c3.z, 0, 1, 0, -1, 1, heat, m},
+                };
+                verts_.insert(verts_.end(), q, q + 6);
+            }
+        }
+    }
+    void clear() {
+        flames_.clear();
+        armed_ = false;
+        burst_ = 0.0f;
+        pop_acc_ = 0.0f;
+    }
+    bool active() const { return !flames_.empty(); }
+    const std::vector<gfx::Vertex>& vertices() const { return verts_; }
+
+private:
+    struct Flame {
+        float x{0}, y{0}, z{0}, age{0}, life{0.07f}, len{0.3f}, heat{1};
+    };
+    void pop(float heat) {
+        // One flame per pop from each baked exhaust mouth (both on the right-hand side).
+        for (const auto& tip : gfx::kExhaustTips) {
+            if (flames_.size() >= kMax) flames_.erase(flames_.begin());
+            flames_.push_back({tip[0], tip[1], tip[2], 0.0f, rng_.range(0.05f, 0.09f),
+                               rng_.range(0.18f, 0.38f) * heat, heat});
+        }
+    }
+    static constexpr std::size_t kMax = 48;
+    std::vector<Flame> flames_;
+    std::vector<gfx::Vertex> verts_;
+    bool armed_{false};
+    bool was_cut_{false};
+    float burst_{0.0f};
+    float pop_acc_{0.0f};
+    FxRng rng_{};
+};
+
+}  // namespace fx

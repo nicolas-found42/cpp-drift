@@ -56,12 +56,10 @@ private final class Launcher: NSObject, NSApplicationDelegate {
     private func launch(_ url: URL) {
         guard let id = gameID(from: url) else { return }
         let hub = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
-        let games = hub.deletingLastPathComponent().appendingPathComponent("games")
-            .resolvingSymlinksInPath()
+        let project = hub.deletingLastPathComponent().resolvingSymlinksInPath()
 
         do {
             guard let game = try loadGames(from: hub).first(where: { $0.id == id }) else { return }
-            let project = games.appendingPathComponent(id)
             let executable = project.appendingPathComponent(game.launch)
                 .standardizedFileURL.resolvingSymlinksInPath()
             guard executable.path.hasPrefix(project.path + "/") else {
@@ -81,7 +79,7 @@ private final class Launcher: NSObject, NSApplicationDelegate {
                 return
             }
 
-            showError("Build \(game.name) first. See games/\(id)/README.md.")
+            showError("Build \(game.name) first. See README.md in the repository root.")
         } catch {
             showError("Check the game's build and catalog entry. \(error.localizedDescription)")
         }

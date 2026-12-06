@@ -1,0 +1,68 @@
+name: Portable game builds
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install compiler and OpenGL dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang ninja-build libgl1-mesa-dev libegl1-mesa-dev libgl1-mesa-dri libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxinerama-dev xvfb xauth
+      - name: Build and test
+        run: |
+          cmake --preset portable -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          cmake --build --preset portable --parallel 4
+          ctest --preset portable --parallel 4
+      - name: Exercise the portable renderer in a virtual window
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          SDL_AUDIODRIVER: dummy
+        run: |
+          xvfb-run -a ./build/portable/bin/rx7drift --mute --smoke-test "$RUNNER_TEMP/window"
+          python3 scripts/verify-captures.py "$RUNNER_TEMP/window"
+      - name: Compare the headless handling benchmark
+        run: |
+          ./build/portable/handling_bench --out "$RUNNER_TEMP/handling"
+          python3 scripts/handling-feedback.py compare tools/handling_baseline_v1.csv \
+            "$RUNNER_TEMP/handling/summary.csv" --out "$RUNNER_TEMP/handling-comparison" --gate
+      - name: Preserve the handling comparison
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: rx7drift-handling-comparison
+          path: ${{ runner.temp }}/handling-comparison/
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          install: >-
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-python
+      - name: Build and test with clang
+        run: |
+          cmake --preset portable -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          cmake --build --preset portable --parallel 4
+          ctest --preset portable --parallel 4
+          llvm-objdump -p ./build/portable/bin/rx7drift.exe | grep 'DLL Name:' > imports.txt
+          cat imports.txt
+          if grep -Ei 'SDL2|libgcc|libstdc|libc\+\+|libunwind|libwinpthread' imports.txt; then
+            exit 1
+          fi
+          ./build/portable/bin/rx7drift.exe --help

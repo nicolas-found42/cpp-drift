@@ -1,4 +1,0 @@
-Final verification: 24/24 CTest cases passed with zero ASan/UBSan diagnostics.
-Clang19 C++26 strict warnings as errors. ASAN_OPTIONS=detect_leaks=0 due to traced Linux host.
-Both debug and release headless builds pass. Main/audio C++ syntax and native script shell syntax pass.
-Native macOS build, Metal runtime and interactive display/audio verification remain unrun.
