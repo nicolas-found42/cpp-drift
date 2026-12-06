@@ -102,6 +102,14 @@ if(DRIFT_BUILD_TESTS)
     target_link_libraries(drift_bench PRIVATE drift_physics)
     drift_strict(drift_bench)
 
+    add_executable(handling_bench tools/handling_bench.cpp)
+    target_include_directories(handling_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_link_libraries(handling_bench PRIVATE drift_physics)
+    drift_strict(handling_bench)
+    add_test(NAME handling.feedback_gate COMMAND Python3::Interpreter
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_handling_feedback.py $<TARGET_FILE:handling_bench>)
+    set_tests_properties(handling.feedback_gate PROPERTIES LABELS handling TIMEOUT 120)
+
     # Car exporter (not a test): the procedural RX-7 as a GLB, for tools/glb_scan.py --compare.
     add_executable(car_glb tools/car_glb.cpp game/meshgen.cpp game/car_mesh.cpp)
     target_include_directories(car_glb PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/game)

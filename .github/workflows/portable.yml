@@ -29,6 +29,17 @@ jobs:
         run: |
           xvfb-run -a ./build/portable/bin/rx7drift --mute --smoke-test "$RUNNER_TEMP/window"
           python3 scripts/verify-captures.py "$RUNNER_TEMP/window"
+      - name: Compare the headless handling benchmark
+        run: |
+          ./build/portable/handling_bench --out "$RUNNER_TEMP/handling"
+          python3 scripts/handling-feedback.py compare tools/handling_baseline_v1.csv \
+            "$RUNNER_TEMP/handling/summary.csv" --out "$RUNNER_TEMP/handling-comparison" --gate
+      - name: Preserve the handling comparison
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: rx7drift-handling-comparison
+          path: ${{ runner.temp }}/handling-comparison/
   windows:
     runs-on: windows-latest
     defaults:
