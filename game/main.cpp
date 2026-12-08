@@ -765,7 +765,8 @@ int run_game(const app::Options& options) {
         smoke.clear();
         flames.clear();
         camera.snap();
-        clock.reset();
+        // Scripted course changes can happen inside a batch. Keep the smoke clock's remainder.
+        if (!window_smoke.enabled()) clock.reset();
         pending_shift = 0;
         pending_toggle_auto = false;
         impact_flash = 0.0f;
@@ -787,18 +788,7 @@ int run_game(const app::Options& options) {
         reset_run();
     };
 
-    while (running) {
-#if defined(__EMSCRIPTEN__)
-        wait_for_browser_frame();
-#endif
-        // One autorelease pool per frame: drawables, render pass descriptors and command
-        // buffers handed out autoreleased by Metal are drained here every iteration.
-        [[maybe_unused]] gfx::FrameScope frame_scope;
-
-        const Uint64 now = SDL_GetPerformanceCounter();
-        const double wall_seconds = static_cast<double>(now - started) / static_cast<double>(freq);
-        if (window_smoke.enabled()) window_smoke.queue_controls(window);
-
+    auto poll_events = [&] {
         SDL_Event e;
         while (SDL_PollEvent(&e) != 0) {
             switch (e.type) {
@@ -902,9 +892,25 @@ int run_game(const app::Options& options) {
                 default: break;
             }
         }
+    };
 
+    while (running) {
+#if defined(__EMSCRIPTEN__)
+        wait_for_browser_frame();
+#endif
+        // One autorelease pool per frame: drawables, render pass descriptors and command
+        // buffers handed out autoreleased by Metal are drained here every iteration.
+        [[maybe_unused]] gfx::FrameScope frame_scope;
+
+        const Uint64 now = SDL_GetPerformanceCounter();
+        const double wall_seconds = static_cast<double>(now - started) / static_cast<double>(freq);
+        if (window_smoke.enabled()) {
+            window_smoke.finish_if_due(renderer.gpu_errors(), wall_seconds);
+            if (window_smoke.complete()) break;
+        }
+
+        poll_events();
         if (!running) break;
-        if (window_smoke.enabled()) window_smoke.check_course_change(sim);
 
         // ---- frame timing (integer ns, clamped inside the fixed-step clock) ----------------
         const Uint64 ticks = now - last;
@@ -912,12 +918,6 @@ int run_game(const app::Options& options) {
         const std::uint64_t frame_ns = ticks / freq * 1'000'000'000ULL + (ticks % freq) * 1'000'000'000ULL / freq;
         const float frame_dt = std::min(static_cast<float>(frame_ns) * 1e-9f, 0.1f);
         if (frame_dt > 0.0f) fps_avg += (1.0 / static_cast<double>(frame_dt) - fps_avg) * 0.05;
-
-        if (window_smoke.enabled()) {
-            window_smoke.tick(window);
-            window_smoke.finish_if_due(renderer.gpu_errors(), wall_seconds);
-            if (window_smoke.complete()) break;
-        }
 
         if (minimised) {
             audio.set_suspended(true);
@@ -933,6 +933,16 @@ int run_game(const app::Options& options) {
             const drift::ControlInput sampled = window_smoke.enabled() ? drift::ControlInput{} : sample_input(pad.get());
             const std::uint32_t steps = clock.advance(frame_ns);
             for (std::uint32_t i = 0; i < steps; ++i) {
+                if (window_smoke.enabled()) {
+                    if (window_smoke.physics_complete()) break;
+                    // Dispatch these keys before the next tick, even in the middle of a frame.
+                    if (window_smoke.queue_controls(window)) {
+                        poll_events();
+                        if (!running) break;
+                        window_smoke.check_course_change(sim, camera);
+                        if (paused || minimised) break;
+                    }
+                }
                 drift::ControlInput in = window_smoke.enabled() ? window_smoke.controls() : sampled;
                 if (i == 0) {  // edge-triggered events apply to exactly one step
                     in.shift = pending_shift;
@@ -951,6 +961,7 @@ int run_game(const app::Options& options) {
             pending_shift = 0;
             pending_toggle_auto = false;
         }
+        if (!running) break;
         const drift::CarState car = sim.interpolated(paused ? 1.0 : clock.alpha());
         const drift::VehicleParams& vp = sim.params();
 
@@ -982,6 +993,7 @@ int run_game(const app::Options& options) {
         audio.set_suspended(paused);
 
         // ---- camera & frame uniforms ------------------------------------------------------
+        if (window_smoke.enabled()) window_smoke.resize_if_due(window);
         int dw = 0;
         int dh = 0;
         gfx::Renderer::drawable_size(window, &dw, &dh);  // pixels (Retina-aware)

@@ -11,6 +11,7 @@
 
 #include <SDL.h>
 
+#include "camera.hpp"
 #include "drift/simulation.hpp"
 
 namespace app {
@@ -26,34 +27,40 @@ public:
 
     bool enabled() const { return !directory_.empty(); }
     bool complete() const { return complete_; }
-    void queue_controls(SDL_Window* window) {
-        if (course_index_ == course_swaps_.size() || seconds() < course_swaps_[course_index_].time) return;
+    bool physics_complete() const { return physics_ticks_ >= tick_at(19'000); }
+
+    bool queue_controls(SDL_Window* window) const {
+        if (course_index_ == course_swaps_.size() ||
+            physics_ticks_ < tick_at(course_swaps_[course_index_].time_ms)) return false;
         push_key(window, SDLK_n);
         if (course_index_ == 0) push_key(window, SDLK_c);
-        awaiting_course_ = true;
+        return true;
     }
 
-    void check_course_change(const drift::Simulation& sim) {
-        if (!awaiting_course_) return;
+    void check_course_change(const drift::Simulation& sim, const gfx::CameraRig& camera) {
         const auto expected = course_swaps_[course_index_].level;
         if (sim.garage().level != expected || sim.state().vel != drift::Vec2{} || sim.ticks() != 0) {
             throw std::runtime_error("course key did not open the expected fresh run");
         }
-        log_ << "Course key verified: " << drift::level_name(expected) << '\n';
+        log_ << "Course key verified: " << drift::level_name(expected) << " tick=" << physics_ticks_ << '\n';
+        if (course_index_ == 0) {
+            if (camera.mode() != gfx::CameraRig::Low) {
+                throw std::runtime_error("camera key did not select the low camera");
+            }
+            log_ << "Camera key verified: " << camera.name() << '\n';
+        }
         ++course_index_;
-        awaiting_course_ = false;
     }
 
     drift::ControlInput controls() const {
-        const double time = seconds();
         drift::ControlInput input{};
-        if (time >= 0.8 && time < 9.5) input.throttle = 1.0;
-        if (time >= 10.5 && time < 16.0) {
+        if (physics_ticks_ >= tick_at(800) && physics_ticks_ < tick_at(9'500)) input.throttle = 1.0;
+        if (physics_ticks_ >= tick_at(10'500) && physics_ticks_ < tick_at(16'000)) {
             input.throttle = 0.8;
-            input.steer = time < 13.5 ? 0.32 : -0.40;
-            input.handbrake = time >= 13.0 && time < 13.4 ? 1.0 : 0.0;
+            input.steer = physics_ticks_ < tick_at(13'500) ? 0.32 : -0.40;
+            input.handbrake = physics_ticks_ >= tick_at(13'000) && physics_ticks_ < tick_at(13'400) ? 1.0 : 0.0;
         }
-        if (time >= 16.0) input.brake = 1.0;
+        if (physics_ticks_ >= tick_at(16'000)) input.brake = 1.0;
         return input;
     }
 
@@ -67,16 +74,16 @@ public:
         ++physics_ticks_;
     }
 
-    void tick(SDL_Window* window) {
-        const double time = seconds();
-        if (index_ >= schedule_.size() || time < schedule_[index_].time || resize_at_ != 0.0) return;
+    void resize_if_due(SDL_Window* window) {
+        if (index_ >= schedule_.size() || physics_ticks_ < tick_at(schedule_[index_].time_ms) ||
+            resize_tick_ != 0) return;
         const auto& shot = schedule_[index_];
         SDL_SetWindowSize(window, shot.width, shot.height);
-        resize_at_ = time;
+        resize_tick_ = physics_ticks_;
     }
 
     bool capture_due(SDL_Window* window) const {
-        if (resize_at_ == 0.0 || seconds() - resize_at_ < 0.25) return false;
+        if (resize_tick_ == 0 || physics_ticks_ - resize_tick_ < tick_at(250)) return false;
         int w = 0;
         int h = 0;
         SDL_GetWindowSize(window, &w, &h);
@@ -89,15 +96,17 @@ public:
     void captured(int width, int height, drift::Level level) {
         const auto& shot = schedule_[index_];
         log_ << shot.name << " logical=" << shot.width << 'x' << shot.height
-             << " drawable=" << width << 'x' << height << " level=" << drift::level_name(level) << '\n';
+             << " drawable=" << width << 'x' << height << " level=" << drift::level_name(level)
+             << " resize_tick=" << resize_tick_ << " capture_tick=" << physics_ticks_ << '\n';
         ++index_;
-        resize_at_ = 0.0;
+        resize_tick_ = 0;
     }
 
     void finish_if_due(std::uint64_t gpu_errors, double wall_seconds) {
         const bool timed_out = wall_seconds >= 120.0;
-        if (seconds() < 19.0 && !timed_out) return;
-        log_ << "Impact steps: " << impact_steps_ << "\nGPU errors: " << gpu_errors << '\n';
+        if (!physics_complete() && !timed_out) return;
+        log_ << "Physics ticks: " << physics_ticks_ << "\nImpact steps: " << impact_steps_
+             << "\nGPU errors: " << gpu_errors << '\n';
         if (timed_out || index_ != schedule_.size() || course_index_ != course_swaps_.size()
             || impact_steps_ == 0 || gpu_errors != 0) {
             log_.flush();
@@ -114,8 +123,9 @@ public:
     }
 
 private:
-    // Slow frames can discard real time when the game's fixed-step clock caps catch-up work.
-    double seconds() const { return static_cast<double>(physics_ticks_) * drift::Simulation::kDt; }
+    static constexpr std::uint64_t tick_at(std::uint64_t milliseconds) {
+        return milliseconds * drift::Simulation::kHz / 1'000;
+    }
 
     static void push_key(SDL_Window* window, SDL_Keycode key) {
         SDL_Event event{};
@@ -129,39 +139,38 @@ private:
     }
 
     struct CourseSwap {
-        double time;
+        std::uint64_t time_ms;
         drift::Level level;
     };
     static constexpr std::array<CourseSwap, 7> course_swaps_{{
-        {10.2, drift::Level::OpenDeck},
-        {16.2, drift::Level::Practice},
-        {16.4, drift::Level::Plaza},
-        {16.6, drift::Level::FigureEight},
-        {16.8, drift::Level::NightShift},
-        {17.0, drift::Level::Slalom},
-        {17.2, drift::Level::TokyoB2},
+        {10'200, drift::Level::OpenDeck},
+        {16'200, drift::Level::Practice},
+        {16'400, drift::Level::Plaza},
+        {16'600, drift::Level::FigureEight},
+        {16'800, drift::Level::NightShift},
+        {17'000, drift::Level::Slalom},
+        {17'200, drift::Level::TokyoB2},
     }};
     struct Shot {
-        double time;
+        std::uint64_t time_ms;
         int width;
         int height;
         const char* name;
     };
     static constexpr std::array<Shot, 5> schedule_{{
-        {0.2, 1280, 720, "01-wide.ppm"},
-        {2.0, 420, 760, "02-narrow.ppm"},
-        {4.0, 960, 540, "03-resized.ppm"},
-        {10.2, 960, 540, "04-roof-reset.ppm"},
-        {15.0, 1280, 800, "05-roof-driving.ppm"},
+        {200, 1280, 720, "01-wide.ppm"},
+        {2'000, 420, 760, "02-narrow.ppm"},
+        {4'000, 960, 540, "03-resized.ppm"},
+        {10'200, 960, 540, "04-roof-reset.ppm"},
+        {15'000, 1280, 800, "05-roof-driving.ppm"},
     }};
     std::filesystem::path directory_;
     std::ofstream log_;
-    double resize_at_{0.0};
+    std::uint64_t resize_tick_{0};
     std::size_t index_{0};
     std::size_t course_index_{0};
     std::uint64_t impact_steps_{0};
     std::uint64_t physics_ticks_{0};
-    bool awaiting_course_{false};
     bool complete_{false};
 };
 
