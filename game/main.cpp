@@ -1087,6 +1087,9 @@ int run_game(const app::Options& options) {
             hud_state.accel_long_g = car.accel_long / 9.81;
             hud_state.accel_lat_g = car.accel_lat / 9.81;
             hud_state.load_ref_n = vp.mass * 9.81 / 4.0;
+            for (std::size_t i = 0; i < drift::kWheelCount; ++i) {
+                hud_state.wheels[i].load_n = car.load[i];
+            }
             hud_state.fps = fps_avg;
             hud_state.physics_hz = static_cast<int>(drift::Simulation::kHz);
             hud_state.muted = audio.muted();
