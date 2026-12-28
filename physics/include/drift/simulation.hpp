@@ -99,7 +99,7 @@ private:
         double max_speed{0.0};
         bool touched{false};
     };
-    Contacts resolve_contacts(CarState& s) const noexcept;
+    Contacts resolve_contacts(CarState& s, const Contact* initial_contact = nullptr) const noexcept;
 
     VehicleParams params_;
     Garage garage_;

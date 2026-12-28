@@ -4,7 +4,9 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <string_view>
 
 namespace font {
 
@@ -92,8 +94,58 @@ constexpr bool pixel(const Glyph& g, int col, int row) {
     return ((g.rows[static_cast<std::size_t>(row)] >> (g.width - 1 - col)) & 1) != 0;
 }
 
+/// A horizontal run of lit pixels.
+struct Run {
+    std::uint8_t row{0};
+    std::uint8_t col{0};
+    std::uint8_t length{0};
+};
+
+/// A glyph as the runs that draw it, top row first and left to right.
+struct GlyphRuns {
+    std::uint8_t width{5};
+    std::uint8_t count{0};
+    std::array<Run, kRows * 4> runs{};  // a 7-pixel row holds at most four runs
+};
+
+constexpr GlyphRuns glyph_runs(char ch) {
+    const Glyph g = glyph(ch);
+    GlyphRuns out{};
+    out.width = g.width;
+    for (int row = 0; row < kRows; ++row) {
+        int start = -1;
+        for (int col = 0; col <= g.width; ++col) {
+            const bool on = col < g.width && pixel(g, col, row);
+            if (on && start < 0) start = col;
+            if (!on && start >= 0) {
+                out.runs[out.count++] = {static_cast<std::uint8_t>(row), static_cast<std::uint8_t>(start),
+                                         static_cast<std::uint8_t>(col - start)};
+                start = -1;
+            }
+        }
+    }
+    return out;
+}
+
+/// Every glyph decoded at compile time: the HUD draws hundreds of characters a frame.
+inline constexpr auto kGlyphRuns = [] {
+    std::array<GlyphRuns, 256> table{};
+    for (std::size_t i = 0; i < table.size(); ++i) {
+        table[i] = glyph_runs(static_cast<char>(static_cast<unsigned char>(i)));
+    }
+    return table;
+}();
+
+constexpr const GlyphRuns& runs(char ch) { return kGlyphRuns[static_cast<unsigned char>(ch)]; }
+
 /// Advance in font pixels (glyph width + 1 px spacing).
-constexpr int advance(char ch) { return glyph(ch).width + 1; }
+constexpr int advance(char ch) { return runs(ch).width + 1; }
+
+inline int text_width(std::string_view s) {
+    int w = 0;
+    for (const char ch : s) w += advance(ch);
+    return w > 0 ? w - 1 : 0;
+}
 
 inline int text_width(const char* s) {
     int w = 0;

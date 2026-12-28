@@ -25,10 +25,13 @@ bool EngineAudio::open() {
     if (static_cast<float>(have.freq) != synth_->sample_rate()) {
         // The callback is not running yet (the device opens paused), so swapping is safe.
         const bool was_muted = synth_->muted();
+        const bool was_suspended = synth_->suspended();
         synth_ = std::make_unique<Synth>(static_cast<float>(have.freq));
         synth_->set_muted(was_muted);
+        synth_->set_suspended(was_suspended);
     }
-    started_ = false;
+    has_engine_ = false;
+    device_paused_ = true;
     return true;
 }
 
@@ -37,15 +40,38 @@ void EngineAudio::close() {
         SDL_CloseAudioDevice(device_);
         device_ = 0;
     }
-    started_ = false;
+    has_engine_ = false;
+    device_paused_ = true;
+}
+
+void EngineAudio::sync_device_state() {
+    if (device_ == 0 || !has_engine_) return;
+    const bool want_silent = synth_->muted() || synth_->suspended();
+    if (want_silent) {
+        if (!device_paused_ && synth_->is_silent()) {
+            SDL_PauseAudioDevice(device_, 1);
+            device_paused_ = true;
+        }
+    } else if (device_paused_) {
+        SDL_PauseAudioDevice(device_, 0);
+        device_paused_ = false;
+    }
 }
 
 void EngineAudio::set_engine(float rpm, float throttle, bool limiter, float boost) {
     synth_->set_engine(rpm, throttle, limiter, boost);
-    if (device_ != 0 && !started_) {
-        started_ = true;
-        SDL_PauseAudioDevice(device_, 0);
-    }
+    has_engine_ = true;
+    sync_device_state();
+}
+
+void EngineAudio::set_muted(bool muted) {
+    synth_->set_muted(muted);
+    sync_device_state();
+}
+
+void EngineAudio::set_suspended(bool s) {
+    synth_->set_suspended(s);
+    sync_device_state();
 }
 
 void SDLCALL EngineAudio::callback(void* user, Uint8* stream, int len) {

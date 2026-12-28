@@ -67,4 +67,9 @@ struct TireForce {
 TireForce compute_tire_force(const Slip& slip, double fz, const TireParams& p,
                              double grip_scale = 1.0) noexcept;
 
+/// Longitudinal secant stiffness kx_secant alone (skips pneumatic trail & force projection for
+/// the implicit wheel-spin predictor step). Matches compute_tire_force().kx_secant identically.
+double compute_tire_kx_secant(const Slip& slip, double fz, const TireParams& p,
+                              double grip_scale = 1.0) noexcept;
+
 }  // namespace drift

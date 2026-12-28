@@ -160,11 +160,28 @@ public:
     static float sight_fraction(const drift::Garage& g, V3 from, V3 to, double pad) {
         const drift::Vec2 a{from.x, -from.z};
         const drift::Vec2 b{to.x, -to.z};
+        const double seg_min_x = std::min(a.x, b.x);
+        const double seg_max_x = std::max(a.x, b.x);
+        const double seg_min_y = std::min(a.y, b.y);
+        const double seg_max_y = std::max(a.y, b.y);
         double best = 1.0;
         for (const drift::Obstacle& o : g.obstacles) {
             if (o.kind != drift::ObstacleKind::Pillar) continue;
-            const drift::Vec2 la = drift::rotate(a - o.box.center, -o.box.angle);
-            const drift::Vec2 d = drift::rotate(b - o.box.center, -o.box.angle) - la;
+            const double reach = o.box.half.x + o.box.half.y + pad;
+            if (o.box.center.x + reach < seg_min_x || o.box.center.x - reach > seg_max_x ||
+                o.box.center.y + reach < seg_min_y || o.box.center.y - reach > seg_max_y) {
+                continue;
+            }
+            const drift::Vec2 raw_a = a - o.box.center;
+            const drift::Vec2 raw_d = b - a;
+            drift::Vec2 la = raw_a;
+            drift::Vec2 d = raw_d;
+            if (o.box.angle != 0.0) {
+                const double c = std::cos(-o.box.angle);
+                const double s = std::sin(-o.box.angle);
+                la = {c * raw_a.x - s * raw_a.y, s * raw_a.x + c * raw_a.y};
+                d = {c * raw_d.x - s * raw_d.y, s * raw_d.x + c * raw_d.y};
+            }
             double t0 = 0.0;
             double t1 = 1.0;
             bool hit = true;
@@ -175,8 +192,9 @@ public:
                 if (std::abs(v[k]) < 1e-12) {
                     hit = std::abs(p[k]) < h[k];
                 } else {
-                    double ta = (-h[k] - p[k]) / v[k];
-                    double tb = (h[k] - p[k]) / v[k];
+                    const double inv_v = 1.0 / v[k];
+                    double ta = (-h[k] - p[k]) * inv_v;
+                    double tb = (h[k] - p[k]) * inv_v;
                     if (ta > tb) std::swap(ta, tb);
                     t0 = std::max(t0, ta);
                     t1 = std::min(t1, tb);

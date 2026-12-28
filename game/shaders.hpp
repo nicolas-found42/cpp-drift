@@ -421,6 +421,9 @@ void eval_tube_light(float3 P, float3 N, float3 V, float3 R,
                      float3 light_center, float intensity, float3 light_color,
                      float3 c_diff, float3 f0, float alpha, float clearcoat, float cc_alpha,
                      RX7_REF(float3, accum_diff), RX7_REF(float3, accum_spec)) {
+    RX7_LOCAL float3 L_center = light_center - P;
+    // Triangle inequality: 0.5 * (|L0| + |L1|) >= |L_center|, so > 24.5^2 always early-outs.
+    if (dot(L_center, L_center) > 600.25) return;
     RX7_LOCAL float3 L0 = light_center + float3(-0.60, 0.0, 0.0) - P;
     RX7_LOCAL float3 L1 = light_center + float3(0.60, 0.0, 0.0) - P;
     RX7_LOCAL float d0 = length(L0);
@@ -964,10 +967,10 @@ float4 shade_scene(VOut surface, RX7_FRAME(fu)) {
             RX7_LOCAL float fwd_len = max(length(fwd_xz), 1e-4);
             RX7_LOCAL float3 fwd_h = float3(fwd_xz.x / fwd_len, 0.0, fwd_xz.y / fwd_len);
             RX7_LOCAL float3 tail = fu.head_pos.xyz - fwd_h * fu.head_dir.w + float3(0.0, 0.08, 0.0);
-            RX7_LOCAL float3 rear_aim = normalize(-fwd_h + float3(0.0, -0.22, 0.0));
             RX7_LOCAL float3 Lv = tail - P;
             RX7_LOCAL float d2 = dot(Lv, Lv);
             if (d2 < 36.0) {
+                RX7_LOCAL float3 rear_aim = normalize(-fwd_h + float3(0.0, -0.22, 0.0));
                 RX7_LOCAL float3 L = Lv * rsqrt(max(d2, 1e-5));
                 RX7_LOCAL float rear_cone = smoothstep(0.05, 0.70, dot(-L, rear_aim));
                 RX7_LOCAL float ndl = saturate(dot(N, L));

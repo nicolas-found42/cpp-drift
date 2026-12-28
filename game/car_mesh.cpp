@@ -46,6 +46,30 @@ constexpr bool exhaust_tips_match() {
 }
 static_assert(exhaust_tips_match());
 
+template <std::size_t N, std::size_t M>
+IndexedMesh unpack_indexed(const baked::Vertex (&verts)[N], const std::uint32_t (&indices)[M],
+                           bool mirror_z) {
+    IndexedMesh out;
+    out.vertices.reserve(N);
+    const float s = mirror_z ? -1.0f : 1.0f;
+    for (const baked::Vertex& b : verts) {
+        out.vertices.push_back({0.001f * static_cast<float>(b.x), 0.001f * static_cast<float>(b.y),
+                                s * 0.001f * static_cast<float>(b.z), b.nx, b.ny, s * b.nz,
+                                b.r / 255.0f, b.g / 255.0f, b.b / 255.0f, static_cast<float>(b.mat)});
+    }
+    out.indices.reserve(M);
+    if (!mirror_z) {
+        out.indices.assign(indices, indices + M);
+    } else {
+        for (std::size_t i = 0; i < M; i += 3) {
+            out.indices.push_back(indices[i]);
+            out.indices.push_back(indices[i + 2]);
+            out.indices.push_back(indices[i + 1]);
+        }
+    }
+    return out;
+}
+
 /// Baked millimetres and normals -> the renderer's triangle soup. `mirror_z` reflects the
 /// mesh across the centre plane (the right-hand pod becomes the left one) and flips winding.
 template <std::size_t N, std::size_t M>
@@ -242,6 +266,30 @@ void add_front_plate(MeshBuilder& mb) {
 }
 
 }  // namespace
+
+IndexedMesh build_car_body_indexed(const drift::VehicleParams& /*p*/) {
+    IndexedMesh out = unpack_indexed(baked::kBody, baked::kBodyIndices, false);
+    MeshBuilder details;
+    add_spirit_r_badge(details, -1.0f);
+    add_spirit_r_badge(details, 1.0f);
+    add_mazda_emblem(details);
+    add_front_plate(details);
+    const auto base = static_cast<std::uint32_t>(out.vertices.size());
+    out.vertices.insert(out.vertices.end(), details.verts.begin(), details.verts.end());
+    out.indices.reserve(out.indices.size() + details.verts.size());
+    for (std::size_t i = 0; i < details.verts.size(); ++i) {
+        out.indices.push_back(base + static_cast<std::uint32_t>(i));
+    }
+    return out;
+}
+
+IndexedMesh build_car_glass_indexed(const drift::VehicleParams& /*p*/) {
+    return unpack_indexed(baked::kGlass, baked::kGlassIndices, false);
+}
+
+IndexedMesh build_headlight_pod_indexed(bool right_side) {
+    return unpack_indexed(baked::kPod, baked::kPodIndices, !right_side);
+}
 
 std::vector<Vertex> build_car_body(const drift::VehicleParams& /*p*/) {
     std::vector<Vertex> out = unpack(baked::kBody, baked::kBodyIndices, false);

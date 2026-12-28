@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <vector>
@@ -56,31 +57,33 @@ struct WheelSlide {
 
 inline WheelSlide analyse_slide(const drift::CarState& c, const drift::VehicleParams& p) {
     WheelSlide out{};
-    const drift::Vec2 vl = drift::local_velocity(c);
+    const double cy = std::cos(c.yaw);
+    const double sy = std::sin(c.yaw);
+    const drift::Vec2 vl{cy * c.vel.x + sy * c.vel.y, -sy * c.vel.x + cy * c.vel.y};
+    const bool has_ack = std::abs(c.front_steer[0]) > 1e-9 || std::abs(c.front_steer[1]) > 1e-9;
     float rear = 0.0f;
     float front = 0.0f;
     for (std::size_t w = 0; w < 4; ++w) {
         const drift::Vec2 r = p.wheel_offset(w);
         drift::Vec2 vw = vl + drift::cross(c.yaw_rate, r);
         if (w < 2) {
-            const double fs = (std::abs(c.front_steer[0]) > 1e-9 || std::abs(c.front_steer[1]) > 1e-9)
-                                  ? c.front_steer[w]
-                                  : c.steer_angle;
+            const double fs = has_ack ? c.front_steer[w] : c.steer_angle;
             vw = drift::rotate(vw, -fs);
         }
-        const double slide = std::hypot(c.wheel_omega[w] * p.wheel_radius - vw.x, vw.y);
+        const double dvx = c.wheel_omega[w] * p.wheel_radius - vw.x;
+        const double slide = std::sqrt(dvx * dvx + vw.y * vw.y);
         // Combined slip grows monotonically past peak grip (1.0), unlike utilization which falls
         // toward sliding_ratio, so deep slides keep proportional smoke, skids, and screech.
         const float comb = static_cast<float>(c.combined_slip[w]);
         const float k = std::clamp((comb - 1.05f) / 1.25f, 0.0f, 1.0f) *
                         std::clamp(static_cast<float>(slide - 1.5) / 5.5f, 0.0f, 1.0f);
         out.intensity[w] = k;
-        const drift::Vec2 wp = c.pos + drift::rotate(r, c.yaw);
+        const drift::Vec2 wp{c.pos.x + cy * r.x - sy * r.y, c.pos.y + sy * r.x + cy * r.y};
         out.contact[w] = gfx::from_plan(wp.x, wp.y, 0.0f);
         if (w < 2) front = std::max(front, k); else rear = std::max(rear, k);
     }
     out.screech = std::max(rear, 0.75f * front);
-    out.pitch = std::clamp(static_cast<float>(drift::length(c.vel)) / 30.0f, 0.0f, 1.0f);
+    out.pitch = std::clamp(static_cast<float>(std::sqrt(c.vel.x * c.vel.x + c.vel.y * c.vel.y)) / 30.0f, 0.0f, 1.0f);
     return out;
 }
 
@@ -98,9 +101,12 @@ public:
                 if (!active_[w]) {
                     active_[w] = true;
                     last_[w] = p;
-                } else if (gfx::length(p - last_[w]) > 0.18f) {
-                    add(last_[w], p, 0.55f * k + 0.15f);
-                    last_[w] = p;
+                } else {
+                    const V3 diff = p - last_[w];
+                    if (gfx::dot(diff, diff) > 0.18f * 0.18f) {
+                        add(last_[w], p, 0.55f * k + 0.15f);
+                        last_[w] = p;
+                    }
                 }
             } else if (k < 0.05f) {
                 active_[w] = false;
@@ -112,33 +118,45 @@ public:
     void clear() {
         verts_.clear();
         head_ = 0;
+        writes_ = 0;
+        epoch_ = next_epoch();
         active_.fill(false);
     }
     const std::vector<gfx::Vertex>& vertices() const { return verts_; }
+    std::uint64_t epoch() const noexcept { return epoch_; }
+    std::uint64_t write_count() const noexcept { return writes_; }
 
 private:
+    static std::uint64_t next_epoch() noexcept {
+        static std::atomic<std::uint64_t> counter{1};
+        return counter.fetch_add(1, std::memory_order_relaxed);
+    }
     void add(V3 a, V3 b, float alpha) {
         const V3 d = gfx::normalize(b - a);
         const V3 side = gfx::cross(d, V3{0, 1, 0}) * 0.11f;
         const V3 n{0, 1, 0};
         const float m = gfx::mat::Skid;
-        const gfx::Vertex q[6] = {
-            {a.x - side.x, a.y, a.z - side.z, n.x, n.y, n.z, -1, 0, alpha, m},
-            {a.x + side.x, a.y, a.z + side.z, n.x, n.y, n.z, 1, 0, alpha, m},
-            {b.x + side.x, b.y, b.z + side.z, n.x, n.y, n.z, 1, 0, alpha, m},
-            {a.x - side.x, a.y, a.z - side.z, n.x, n.y, n.z, -1, 0, alpha, m},
-            {b.x + side.x, b.y, b.z + side.z, n.x, n.y, n.z, 1, 0, alpha, m},
-            {b.x - side.x, b.y, b.z - side.z, n.x, n.y, n.z, -1, 0, alpha, m},
-        };
+        gfx::Vertex* dst = nullptr;
         if (verts_.size() < kMaxSegments * 6) {
-            verts_.insert(verts_.end(), q, q + 6);
+            const std::size_t at = verts_.size();
+            verts_.resize(at + 6);
+            dst = verts_.data() + at;
         } else {
-            std::copy(q, q + 6, verts_.begin() + static_cast<std::ptrdiff_t>(head_ * 6));
+            dst = verts_.data() + head_ * 6;
             head_ = (head_ + 1) % kMaxSegments;
         }
+        dst[0] = {a.x - side.x, a.y, a.z - side.z, n.x, n.y, n.z, -1, 0, alpha, m};
+        dst[1] = {a.x + side.x, a.y, a.z + side.z, n.x, n.y, n.z, 1, 0, alpha, m};
+        dst[2] = {b.x + side.x, b.y, b.z + side.z, n.x, n.y, n.z, 1, 0, alpha, m};
+        dst[3] = dst[0];
+        dst[4] = dst[2];
+        dst[5] = {b.x - side.x, b.y, b.z - side.z, n.x, n.y, n.z, -1, 0, alpha, m};
+        ++writes_;
     }
     std::vector<gfx::Vertex> verts_;
     std::size_t head_{0};
+    std::uint64_t epoch_{next_epoch()};
+    std::uint64_t writes_{0};
     std::array<bool, 4> active_{};
     std::array<V3, 4> last_{};
 };
@@ -178,29 +196,39 @@ public:
     }
 
     void build(V3 cam_pos, V3 right, V3 up) {
-        verts_.clear();
-        std::sort(puffs_.begin(), puffs_.end(), [&](const Puff& a, const Puff& b) {
-            return gfx::length(a.pos - cam_pos) > gfx::length(b.pos - cam_pos);
-        });
+        if (puffs_.empty()) {
+            verts_.clear();
+            return;
+        }
+        for (Puff& p : puffs_) {
+            const V3 d = p.pos - cam_pos;
+            p.dist_sq = gfx::dot(d, d);
+        }
+        std::sort(puffs_.begin(), puffs_.end(),
+                  [](const Puff& a, const Puff& b) { return a.dist_sq > b.dist_sq; });
+        verts_.resize(puffs_.size() * 6);
+        gfx::Vertex* dst = verts_.data();
+        const float m = gfx::mat::Smoke;
         for (const Puff& p : puffs_) {
             const float t = p.age / p.life;
-            const float size = p.size0 + 1.15f * std::sqrt(t);
-            const float dist = gfx::length(p.pos - cam_pos);
+            const float dist = std::sqrt(p.dist_sq);
             const float cam_fade = std::clamp((dist - 1.2f) / 1.8f, 0.0f, 1.0f);
             const float fade = (1.0f - t) * (1.0f - t);
             const float a = p.alpha * std::min(1.0f, t * 7.0f) * fade * cam_fade;
             if (a < 0.003f) continue;
+            const float size = p.size0 + 1.15f * std::sqrt(t);
             const V3 r = right * size;
             const V3 u = up * size;
             const V3 c0 = p.pos - r - u, c1 = p.pos + r - u, c2 = p.pos + r + u, c3 = p.pos - r + u;
-            const float m = gfx::mat::Smoke;
-            const gfx::Vertex q[6] = {
-                {c0.x, c0.y, c0.z, 0, 1, 0, -1, -1, a, m}, {c1.x, c1.y, c1.z, 0, 1, 0, 1, -1, a, m},
-                {c2.x, c2.y, c2.z, 0, 1, 0, 1, 1, a, m},   {c0.x, c0.y, c0.z, 0, 1, 0, -1, -1, a, m},
-                {c2.x, c2.y, c2.z, 0, 1, 0, 1, 1, a, m},   {c3.x, c3.y, c3.z, 0, 1, 0, -1, 1, a, m},
-            };
-            verts_.insert(verts_.end(), q, q + 6);
+            dst[0] = {c0.x, c0.y, c0.z, 0, 1, 0, -1, -1, a, m};
+            dst[1] = {c1.x, c1.y, c1.z, 0, 1, 0, 1, -1, a, m};
+            dst[2] = {c2.x, c2.y, c2.z, 0, 1, 0, 1, 1, a, m};
+            dst[3] = dst[0];
+            dst[4] = dst[2];
+            dst[5] = {c3.x, c3.y, c3.z, 0, 1, 0, -1, 1, a, m};
+            dst += 6;
         }
+        verts_.resize(static_cast<std::size_t>(dst - verts_.data()));
     }
     void clear() { puffs_.clear(); }
     const std::vector<gfx::Vertex>& vertices() const { return verts_; }
@@ -208,7 +236,7 @@ public:
 private:
     struct Puff {
         V3 pos, vel;
-        float age{0}, life{1.3f}, size0{0.25f}, alpha{0.12f};
+        float age{0}, life{1.3f}, size0{0.25f}, alpha{0.12f}, dist_sq{0};
     };
     static constexpr std::size_t kMax = 260;
     std::vector<Puff> puffs_;
@@ -255,7 +283,13 @@ public:
     }
 
     void build(const M4& body, V3 right, V3 up) {
-        verts_.clear();
+        if (flames_.empty()) {
+            verts_.clear();
+            return;
+        }
+        verts_.resize(flames_.size() * 18);
+        gfx::Vertex* dst = verts_.data();
+        const float m = gfx::mat::Flame;
         for (const Flame& f : flames_) {
             const float t = f.age / f.life;
             for (const float s : {0.15f, 0.5f, 0.85f}) {
@@ -265,16 +299,13 @@ public:
                 const V3 r = right * size;
                 const V3 u = up * size;
                 const V3 c0 = p - r - u, c1 = p + r - u, c2 = p + r + u, c3 = p - r + u;
-                const float m = gfx::mat::Flame;
-                const gfx::Vertex q[6] = {
-                    {c0.x, c0.y, c0.z, 0, 1, 0, -1, -1, heat, m},
-                    {c1.x, c1.y, c1.z, 0, 1, 0, 1, -1, heat, m},
-                    {c2.x, c2.y, c2.z, 0, 1, 0, 1, 1, heat, m},
-                    {c0.x, c0.y, c0.z, 0, 1, 0, -1, -1, heat, m},
-                    {c2.x, c2.y, c2.z, 0, 1, 0, 1, 1, heat, m},
-                    {c3.x, c3.y, c3.z, 0, 1, 0, -1, 1, heat, m},
-                };
-                verts_.insert(verts_.end(), q, q + 6);
+                dst[0] = {c0.x, c0.y, c0.z, 0, 1, 0, -1, -1, heat, m};
+                dst[1] = {c1.x, c1.y, c1.z, 0, 1, 0, 1, -1, heat, m};
+                dst[2] = {c2.x, c2.y, c2.z, 0, 1, 0, 1, 1, heat, m};
+                dst[3] = dst[0];
+                dst[4] = dst[2];
+                dst[5] = {c3.x, c3.y, c3.z, 0, 1, 0, -1, 1, heat, m};
+                dst += 6;
             }
         }
     }

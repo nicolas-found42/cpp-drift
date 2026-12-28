@@ -36,7 +36,10 @@ struct RenderFrame {
     std::array<M4, 4> calipers{};         ///< non-spinning brake caliper transforms (steer only)
     std::array<M4, 2> headlight_pods{};   ///< articulated left/right pop-up headlight pods
     const std::vector<Vertex>* skids{nullptr};
+    std::uint64_t skid_epoch{0};
+    std::uint64_t skid_writes{0};
     const std::vector<Vertex>* smoke{nullptr};
+    const std::vector<Vertex>* flames{nullptr};
     const HudBatch* hud{nullptr};
     float clear_rgb[3]{0.014f, 0.018f, 0.024f};
 };

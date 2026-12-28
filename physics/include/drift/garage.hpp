@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "drift/collision.hpp"
@@ -83,8 +84,10 @@ double surface_grip_at(const Garage& g, Vec2 world_pt) noexcept;
 Contact deepest_contact(const Garage& g, const OBB& car) noexcept;
 
 /// Gap in metres between the car box and the nearest pillar (0 when touching or overlapping;
-/// +infinity in a garage without pillars). Jersey barriers and walls do not count.
-double pillar_clearance(const Garage& g, const OBB& car) noexcept;
+/// +infinity in a garage without pillars). Jersey barriers and walls do not count. Pass `within`
+/// when only gaps up to that size matter: anything larger may then read as +infinity.
+double pillar_clearance(const Garage& g, const OBB& car,
+                        double within = std::numeric_limits<double>::infinity()) noexcept;
 
 /// True when the box overlaps nothing and lies inside the perimeter.
 inline bool is_clear(const Garage& g, const OBB& car) noexcept {

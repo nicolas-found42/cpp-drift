@@ -84,6 +84,7 @@ private:
 
     bool init_device_and_resources(const drift::Garage& garage, const drift::VehicleParams& car,
                                    std::string& error);
+    void drain_in_flight();
     void allocate_targets(std::uint32_t width, std::uint32_t height);
     bool encode_frame(MTL::CommandBuffer* cmd, MTL::Texture* resolve_target, const RenderFrame& f,
                       int slot);
@@ -91,11 +92,10 @@ private:
     bool commit_capture(MTL::CommandBuffer* cmd, MTL::Texture* source, CA::MetalDrawable* drawable,
                         const std::string& path, std::string& error);
     MTL::Buffer* upload_static(const std::vector<Vertex>& v, NS::UInteger& count);
+    MTL::Buffer* upload_indexed(const IndexedMesh& mesh, MTL::Buffer*& idx_buf, NS::UInteger& idx_count);
     MTL::RenderPipelineState* make_pipeline(MTL::Library* lib, const char* vs, const char* fs,
                                             bool blend, std::string& error);
     bool ensure_dynamic_capacity(int slot, std::size_t bytes);
-    void draw_mesh(MTL::RenderCommandEncoder* enc, MTL::Buffer* buf, NS::UInteger offset,
-                   NS::UInteger count, const M4& model, float alpha = 1.0f);
 
     MTL::Device* device_{nullptr};
     MTL::CommandQueue* queue_{nullptr};
@@ -107,6 +107,7 @@ private:
     MTL::DepthStencilState* depth_write_{nullptr};
     MTL::DepthStencilState* depth_test_only_{nullptr};
     MTL::DepthStencilState* depth_off_{nullptr};
+    MTL::RenderPassDescriptor* rpd_{nullptr};
     MTL::Texture* msaa_color_{nullptr};
     MTL::Texture* depth_{nullptr};
     MTL::Texture* offscreen_color_{nullptr};
@@ -115,8 +116,11 @@ private:
 
     MTL::Buffer* garage_buf_{nullptr};
     MTL::Buffer* body_buf_{nullptr};
+    MTL::Buffer* body_idx_{nullptr};
     MTL::Buffer* glass_buf_{nullptr};
+    MTL::Buffer* glass_idx_{nullptr};
     std::array<MTL::Buffer*, 2> pod_buf_{};
+    std::array<MTL::Buffer*, 2> pod_idx_{};
     std::array<MTL::Buffer*, 4> wheel_buf_{};
     std::array<MTL::Buffer*, 4> caliper_buf_{};
     MTL::Buffer* shadow_buf_{nullptr};
@@ -127,7 +131,15 @@ private:
 
     std::array<MTL::Buffer*, kFramesInFlight> dynamic_{};
     std::array<std::size_t, kFramesInFlight> dynamic_capacity_{};
+    std::array<MTL::Buffer*, kFramesInFlight> skid_buf_{};
+    std::array<std::size_t, kFramesInFlight> skid_capacity_{};
+    std::array<std::uint64_t, kFramesInFlight> skid_epoch_{};
+    std::array<std::uint64_t, kFramesInFlight> skid_writes_{};
+    std::array<MTL::Buffer*, kFramesInFlight> hud_static_{};
+    std::array<std::size_t, kFramesInFlight> hud_static_capacity_{};
+    std::array<std::uint64_t, kFramesInFlight> hud_static_rev_{};
     std::array<MTL::CommandBuffer*, kFramesInFlight> in_flight_{};
+    std::array<CA::MetalDrawable*, kFramesInFlight> in_flight_drawable_{};
     int slot_{0};
     std::uint64_t gpu_errors_{0};
     std::uint32_t width_{0};
