@@ -1,13 +1,14 @@
 #include "drift/tire.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 namespace drift {
 
-double magic_b(const TireParams& p) noexcept {
-    const double c = std::clamp(p.shape_c, 1.01, 1.99);
-    const double e = std::min(p.shape_e, 0.99);
+namespace {
+
+double solve_magic_b(double c, double e) noexcept {
     const double y_star = std::tan(kPi / (2.0 * c));
     if (std::abs(e) < 1e-12) return y_star;
     // Solve g(B) = B - E * (B - atan(B)) = y_star; g'(B) = (1 - E) + E/(1 + B^2) > 0 for all B >= 0.
@@ -17,6 +18,28 @@ double magic_b(const TireParams& p) noexcept {
         const double dg = (1.0 - e) + e / (1.0 + b * b);
         b = std::max(0.0, b - (g - y_star) / dg);
     }
+    return b;
+}
+
+}  // namespace
+
+double magic_b(const TireParams& p) noexcept {
+    const double c = std::clamp(p.shape_c, 1.01, 1.99);
+    const double e = std::min(p.shape_e, 0.99);
+    // Keep a small 4-entry cache so alternating front and rear tire params hit every step.
+    struct Solved {
+        double c{0.0};
+        double e{0.0};
+        double b{0.0};
+    };
+    thread_local std::array<Solved, 4> cache{};
+    thread_local std::size_t next_slot{0};
+    for (const Solved& entry : cache) {
+        if (entry.c == c && entry.e == e) return entry.b;
+    }
+    const double b = solve_magic_b(c, e);
+    cache[next_slot] = {c, e, b};
+    next_slot = (next_slot + 1) & 3u;
     return b;
 }
 
@@ -74,9 +97,11 @@ TireForce compute_tire_force(const Slip& slip, double fz, const TireParams& p,
     const double ta_peak = effective_tan_alpha_peak(fz, p);
     const double sx = slip.kappa / p.kappa_peak;
     const double sy = slip.tan_alpha / ta_peak;
-    const double s = std::hypot(sx, sy);
+    const double s = length(Vec2{sx, sy});
     const double c = std::clamp(p.shape_c, 1.01, 1.99);
-    const double slope0 = c * magic_b(p);  // d(MF)/ds at s = 0 (independent of E)
+    const double e = std::min(p.shape_e, 0.99);
+    const double b = magic_b(p);
+    const double slope0 = c * b;  // d(MF)/ds at s = 0 (independent of E)
 
     // MF(s)/s evaluated without dividing by ~0 near the origin.
     double mf_over_s = 0.0;
@@ -85,7 +110,9 @@ TireForce compute_tire_force(const Slip& slip, double fz, const TireParams& p,
         mf_over_s = slope0;
         mf = slope0 * s;
     } else {
-        mf = magic_formula(s, p);
+        const double bs = b * s;
+        const double shaped = bs - e * (bs - std::atan(bs));
+        mf = std::sin(c * std::atan(shaped));
         mf_over_s = mf / s;
     }
     f.fx = max_fx * mf_over_s * sx;
@@ -100,6 +127,31 @@ TireForce compute_tire_force(const Slip& slip, double fz, const TireParams& p,
     f.utilization = std::clamp(mf, 0.0, 1.0);
     f.kx_secant = std::max(max_fx * mf_over_s / p.kappa_peak, 1e-6);
     return f;
+}
+
+double compute_tire_kx_secant(const Slip& slip, double fz, const TireParams& p,
+                              double grip_scale) noexcept {
+    if (!(fz > 0.0) || !std::isfinite(fz) || !std::isfinite(slip.kappa) ||
+        !std::isfinite(slip.tan_alpha) || !std::isfinite(grip_scale)) {
+        return 0.0;
+    }
+    const double mu_lat = effective_mu(fz, p) * std::max(0.0, grip_scale);
+    const double mu_long = mu_lat * std::max(p.mu_long_scale, 0.1);
+    const double max_fx = mu_long * fz;
+    const double ta_peak = effective_tan_alpha_peak(fz, p);
+    const double sx = slip.kappa / p.kappa_peak;
+    const double sy = slip.tan_alpha / ta_peak;
+    const double s = length(Vec2{sx, sy});
+    const double c = std::clamp(p.shape_c, 1.01, 1.99);
+    const double e = std::min(p.shape_e, 0.99);
+    const double b = magic_b(p);
+    double mf_over_s = c * b;
+    if (s >= 1e-6) {
+        const double bs = b * s;
+        const double shaped = bs - e * (bs - std::atan(bs));
+        mf_over_s = std::sin(c * std::atan(shaped)) / s;
+    }
+    return std::max(max_fx * mf_over_s / p.kappa_peak, 1e-6);
 }
 
 }  // namespace drift

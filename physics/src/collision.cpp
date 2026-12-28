@@ -121,13 +121,22 @@ Vec2 clipped_contact_point(const OBB& ref_box, Vec2 ref_normal, const OBB& inc_b
 Contact collide_obb_obb(const OBB& car, const OBB& obstacle) noexcept {
     Contact c{};
     const Vec2 d = car.center - obstacle.center;
+    // half.x + half.y bounds the bounding radius, so this rejects only pairs the radius test would.
+    const double reach = car.half.x + car.half.y + obstacle.half.x + obstacle.half.y;
+    if (std::abs(d.x) > reach || std::abs(d.y) > reach) return c;
     const double r = car.bounding_radius() + obstacle.bounding_radius();
     if (length_sq(d) > r * r) return c;  // broad phase
 
-    const auto car_pts = car.corners();
-    const auto obs_pts = obstacle.corners();
     const auto car_axes = car.axes();
     const auto obs_axes = obstacle.axes();
+    const Vec2 car_ex = car_axes[0] * car.half.x;
+    const Vec2 car_ey = car_axes[1] * car.half.y;
+    const std::array<Vec2, 4> car_pts{car.center + car_ex + car_ey, car.center - car_ex + car_ey,
+                                      car.center - car_ex - car_ey, car.center + car_ex - car_ey};
+    const Vec2 obs_ex = obs_axes[0] * obstacle.half.x;
+    const Vec2 obs_ey = obs_axes[1] * obstacle.half.y;
+    const std::array<Vec2, 4> obs_pts{obstacle.center + obs_ex + obs_ey, obstacle.center - obs_ex + obs_ey,
+                                      obstacle.center - obs_ex - obs_ey, obstacle.center + obs_ex - obs_ey};
     const std::array<Vec2, 4> axes{obs_axes[0], obs_axes[1], car_axes[0], car_axes[1]};
 
     double best_depth = std::numeric_limits<double>::max();
@@ -166,6 +175,8 @@ Contact collide_obb_obb(const OBB& car, const OBB& obstacle) noexcept {
 
 Contact collide_obb_wall(const OBB& car, const Wall& wall) noexcept {
     Contact c{};
+    // No corner is further than half.x + half.y from the centre, so a car this far in is clear.
+    if (dot(wall.normal, car.center) - wall.offset > car.half.x + car.half.y) return c;
     const auto pts = car.corners();
     double min_d = std::numeric_limits<double>::max();
     for (const Vec2& p : pts) min_d = std::min(min_d, dot(wall.normal, p) - wall.offset);

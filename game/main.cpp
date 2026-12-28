@@ -117,11 +117,15 @@ M4 car_ground_matrix(const drift::CarState& car) {
 }
 
 // Ground frame plus the cosmetic pitch and roll the body shell is drawn with.
-M4 car_body_matrix(const drift::CarState& car) {
+M4 car_body_matrix(const drift::CarState& car, const M4& ground) {
     const float pitch = std::clamp(static_cast<float>(car.accel_long) * 0.0045f, -0.05f, 0.05f);
     const float roll = std::clamp(static_cast<float>(car.accel_lat) * 0.0065f, -0.07f, 0.07f);
-    return car_ground_matrix(car) * gfx::translate({0, 0.45f, 0}) * gfx::rotate_x(roll) *
+    return ground * gfx::translate({0, 0.45f, 0}) * gfx::rotate_x(roll) *
            gfx::rotate_z(pitch) * gfx::translate({0, -0.45f, 0});
+}
+
+M4 car_body_matrix(const drift::CarState& car) {
+    return car_body_matrix(car, car_ground_matrix(car));
 }
 
 gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift::VehicleParams& vp,
@@ -131,10 +135,16 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
                                        const std::vector<gfx::Vertex>* skids,
                                        const std::vector<gfx::Vertex>* smoke,
                                        const gfx::HudBatch* hud, float hit_flash = 0.0f,
-                                       std::uint32_t logical_height = 0) {
+                                       std::uint32_t logical_height = 0,
+                                       const std::vector<gfx::Vertex>* flames = nullptr,
+                                       std::uint64_t skid_epoch = 0,
+                                       std::uint64_t skid_writes = 0,
+                                       const M4* precomputed_view = nullptr,
+                                       const M4* precomputed_car_ground = nullptr,
+                                       const M4* precomputed_car_body = nullptr) {
     gfx::RenderFrame rf{};
     const float aspect = static_cast<float>(dw) / static_cast<float>(dh);
-    const M4 viewm = gfx::look_at(eye, look, {0, 1, 0});
+    const M4 viewm = precomputed_view ? *precomputed_view : gfx::look_at(eye, look, {0, 1, 0});
     const float screen_height = static_cast<float>(logical_height == 0 ? dh : logical_height);
     const M4 proj = gfx::scene_projection(fov, aspect, screen_height);
     copy_matrix(rf.frame.view_proj, proj * viewm);
@@ -182,15 +192,22 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
     }
     const auto& lights = garage.lights;
     const V3 focus = gfx::lerp(eye, car_pos, 0.5f);
-    std::vector<std::pair<float, std::size_t>> order;
-    order.reserve(lights.size());
-    const float light_y = static_cast<float>(garage.light_height);
-    for (std::size_t i = 0; i < lights.size(); ++i) {
-        const V3 lp = gfx::from_plan(lights[i].x, lights[i].y, light_y);
-        order.emplace_back(gfx::length(lp - focus), i);
+    const std::size_t n_lights = lights.size();
+    const std::size_t count = std::min<std::size_t>(n_lights, gfx::kMaxLights);
+    std::array<std::pair<float, std::size_t>, 64> stack_order{};
+    std::vector<std::pair<float, std::size_t>> heap_order;
+    std::pair<float, std::size_t>* order = stack_order.data();
+    if (n_lights > stack_order.size()) {
+        heap_order.resize(n_lights);
+        order = heap_order.data();
     }
-    std::sort(order.begin(), order.end());
-    const std::size_t count = std::min<std::size_t>(order.size(), gfx::kMaxLights);
+    const float light_y = static_cast<float>(garage.light_height);
+    for (std::size_t i = 0; i < n_lights; ++i) {
+        const V3 d = gfx::from_plan(lights[i].x, lights[i].y, light_y) - focus;
+        order[i] = {gfx::dot(d, d), i};
+    }
+    std::partial_sort(order, order + static_cast<std::ptrdiff_t>(count),
+                      order + static_cast<std::ptrdiff_t>(n_lights));
     for (std::size_t n = 0; n < count; ++n) {
         const std::size_t i = order[n].second;
         const V3 lp = gfx::from_plan(lights[i].x, lights[i].y, light_y);
@@ -222,8 +239,8 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
     rf.frame.paint_color[2] = paint.b;
     rf.frame.paint_color[3] = pp.metallic;
 
-    rf.car_ground = car_ground_matrix(car);
-    rf.car_body = car_body_matrix(car);
+    rf.car_ground = precomputed_car_ground ? *precomputed_car_ground : car_ground_matrix(car);
+    rf.car_body = precomputed_car_body ? *precomputed_car_body : car_body_matrix(car, rf.car_ground);
     // Articulated pop-up headlight pods hinged flush on the sloping front fenders.
     const float pod_angle = std::clamp(headlight_open, 0.0f, 1.0f) * gfx::kHeadlightOpenRad;
     rf.headlight_pods[0] =
@@ -234,20 +251,22 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
         rf.car_body *
         gfx::translate({gfx::kHeadlightHingeX, gfx::kHeadlightHingeY, gfx::kHeadlightHingeZ}) *
         gfx::rotate_z(pod_angle);
+    const bool has_ack = std::abs(car.front_steer[0]) > 1e-9 || std::abs(car.front_steer[1]) > 1e-9;
     for (std::size_t w = 0; w < 4; ++w) {
         const drift::Vec2 o = vp.wheel_offset(w);
         const V3 wp{static_cast<float>(o.x), static_cast<float>(vp.wheel_radius),
                     static_cast<float>(-o.y)};
-        const double fs = (std::abs(car.front_steer[0]) > 1e-9 || std::abs(car.front_steer[1]) > 1e-9)
-                              ? car.front_steer[w]
-                              : car.steer_angle;
+        const double fs = has_ack ? car.front_steer[w] : car.steer_angle;
         const float steer = w < 2 ? static_cast<float>(fs) : 0.0f;
         const M4 hub = rf.car_ground * gfx::translate(wp) * gfx::rotate_y(steer);
         rf.calipers[w] = hub;
         rf.wheels[w] = hub * gfx::rotate_z(-static_cast<float>(car.wheel_angle[w]));
     }
     rf.skids = skids;
+    rf.skid_epoch = skid_epoch;
+    rf.skid_writes = skid_writes;
     rf.smoke = smoke;
+    rf.flames = flames;
     rf.hud = hud;
     return rf;
 }
@@ -728,12 +747,15 @@ int run_game(const app::Options& options) {
     SkidMarks skids;
     Smoke smoke;
     ExhaustFlames flames;
-    std::vector<gfx::Vertex> fx_verts;
     gfx::HudBatch hud;
     gfx::HudState hud_state{};
     bool running = true;
     bool paused = false;
     bool minimised = (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) != 0;
+    int cached_dw = 0;
+    int cached_dh = 0;
+    int cached_logical_h = 0;
+    bool size_dirty = true;
     bool headlights = true;
     float headlight_open = 1.0f;
     std::size_t paint_index = 0;
@@ -748,7 +770,7 @@ int run_game(const app::Options& options) {
     double banked_points = 0.0;
     double banked_at = -1e9;
     double last_total = 0.0;
-    gfx::HudLayout hud_layout{};
+    const gfx::HudLayout* hud_layout = nullptr;
     double fps_avg = 60.0;
     double elapsed = 0.0;
     const Uint64 freq = SDL_GetPerformanceFrequency();
@@ -800,6 +822,14 @@ int run_game(const app::Options& options) {
                                e.window.event == SDL_WINDOWEVENT_SHOWN) {
                         if (minimised) clock.reset();  // forget the time spent minimised
                         minimised = false;
+                        size_dirty = true;
+                    } else if (e.window.event == SDL_WINDOWEVENT_RESIZED ||
+                               e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
+                               e.window.event == SDL_WINDOWEVENT_EXPOSED ||
+                               e.window.event == SDL_WINDOWEVENT_MAXIMIZED ||
+                               e.window.event == SDL_WINDOWEVENT_MOVED ||
+                               e.window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED) {
+                        size_dirty = true;
                     }
                     if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
                         // Keys held while focus leaves never send their key-up: drop them, and
@@ -821,12 +851,14 @@ int run_game(const app::Options& options) {
                     // Clicks arrive in window points; the HUD is laid out in drawable pixels.
                     const float px = static_cast<float>(e.button.x) * static_cast<float>(pw) / static_cast<float>(ww);
                     const float py = static_cast<float>(e.button.y) * static_cast<float>(ph) / static_cast<float>(wh);
-                    switch (gfx::hud_hit(hud_layout, px, py)) {
-                        case gfx::HudButton::Mute: audio.toggle_mute(); break;
-                        case gfx::HudButton::Reset: reset_run(); break;
-                        case gfx::HudButton::Pause: paused = !paused; break;
-                        case gfx::HudButton::Camera: camera.cycle(); break;
-                        default: break;
+                    if (hud_layout != nullptr) {
+                        switch (gfx::hud_hit(*hud_layout, px, py)) {
+                            case gfx::HudButton::Mute: audio.toggle_mute(); break;
+                            case gfx::HudButton::Reset: reset_run(); break;
+                            case gfx::HudButton::Pause: paused = !paused; break;
+                            case gfx::HudButton::Camera: camera.cycle(); break;
+                            default: break;
+                        }
                     }
                     break;
                 }
@@ -884,6 +916,7 @@ int run_game(const app::Options& options) {
                         case SDLK_f: {
                             const bool fs = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0;
                             SDL_SetWindowFullscreen(window, fs ? 0u : static_cast<Uint32>(SDL_WINDOW_FULLSCREEN_DESKTOP));
+                            size_dirty = true;
                             break;
                         }
                         default: break;
@@ -981,24 +1014,36 @@ int run_game(const app::Options& options) {
             impact_flash = std::max(impact_flash, strength);
         }
         impact_flash *= std::exp(-3.0f * frame_dt);
+        if (impact_flash < 1e-3f) impact_flash = 0.0f;
 
         // ---- audio --------------------------------------------------------------------------
+        const double speed_ms = drift::length(car.vel);
         const bool on_limiter =
             (car.limiter_cut_timer > 0.0 || car.engine_rpm >= vp.engine.limiter_rpm - 60.0) &&
             car.throttle > 0.1;
         audio.set_engine(static_cast<float>(car.engine_rpm), static_cast<float>(car.throttle),
                          on_limiter, static_cast<float>(car.boost));
         audio.set_tires(paused ? 0.0f : slide.screech, slide.pitch);
-        audio.set_motion(static_cast<float>(drift::length(car.vel)), static_cast<float>(car.yaw_rate));
+        audio.set_motion(static_cast<float>(speed_ms), static_cast<float>(car.yaw_rate));
         audio.set_suspended(paused);
 
         // ---- camera & frame uniforms ------------------------------------------------------
-        if (window_smoke.enabled()) window_smoke.resize_if_due(window);
-        int dw = 0;
-        int dh = 0;
-        gfx::Renderer::drawable_size(window, &dw, &dh);  // pixels (Retina-aware)
-        renderer.set_drawable_size(static_cast<std::uint32_t>(std::max(dw, 0)),
-                                   static_cast<std::uint32_t>(std::max(dh, 0)));
+        if (window_smoke.enabled()) {
+            window_smoke.resize_if_due(window);
+            size_dirty = true;
+        }
+#if defined(__EMSCRIPTEN__)
+        size_dirty = true;
+#endif
+        if (size_dirty) {
+            gfx::Renderer::drawable_size(window, &cached_dw, &cached_dh);  // pixels (Retina-aware)
+            SDL_GetWindowSize(window, nullptr, &cached_logical_h);
+            renderer.set_drawable_size(static_cast<std::uint32_t>(std::max(cached_dw, 0)),
+                                       static_cast<std::uint32_t>(std::max(cached_dh, 0)));
+            size_dirty = false;
+        }
+        const int dw = cached_dw;
+        const int dh = cached_dh;
         camera.update(std::max(fx_dt, 1e-4f), car, sim.garage());
 
         if (dw > 0 && dh > 0) {
@@ -1006,14 +1051,14 @@ int run_game(const app::Options& options) {
             const M4 viewm = gfx::look_at(eye, camera.look(), {0, 1, 0});
             const V3 cam_right{viewm.at(0, 0), viewm.at(0, 1), viewm.at(0, 2)};
             const V3 cam_up{viewm.at(1, 0), viewm.at(1, 1), viewm.at(1, 2)};
+            const M4 car_ground = car_ground_matrix(car);
+            const M4 car_body = car_body_matrix(car, car_ground);
             smoke.build(eye, cam_right, cam_up);
-            flames.build(car_body_matrix(car), cam_right, cam_up);
-            fx_verts = smoke.vertices();
-            fx_verts.insert(fx_verts.end(), flames.vertices().begin(), flames.vertices().end());
+            flames.build(car_body, cam_right, cam_up);
 
             // HUD.
             const drift::DriftScore& sc = sim.score();
-            hud_state.speed_kmh = drift::length(car.vel) * 3.6;
+            hud_state.speed_kmh = speed_ms * 3.6;
             hud_state.rpm = car.engine_rpm;
             hud_state.boost = car.boost;
             hud_state.redline = vp.engine.redline_rpm;
@@ -1050,22 +1095,21 @@ int run_game(const app::Options& options) {
             hud_state.controller = pad.get() != nullptr;
             hud_state.impact_flash = impact_flash;
             hud_state.time_s = elapsed;
-            fill_telemetry(hud_state, car);
+            if (hud_state.show_telemetry) fill_telemetry(hud_state, car);
             hud_state.camera_name = camera.name();
             hud_state.paint_name = kFactoryPaints[paint_index].name;
             hud_state.level_name = drift::level_name(sim.garage().level);
             hud_state.diff_name = drift::diff_name(vp.diff.type);
             hud_state.engine_map_name = drift::engine_map_name(vp.engine.map);
-            hud_layout = gfx::build_hud(hud, hud_state, static_cast<std::uint32_t>(dw), static_cast<std::uint32_t>(dh));
+            hud_layout = &gfx::build_hud_cached(hud, hud_state, static_cast<std::uint32_t>(dw), static_cast<std::uint32_t>(dh));
 
             const float time_s = static_cast<float>(std::fmod(elapsed, 3600.0));
-            int logical_height = 0;
-            SDL_GetWindowSize(window, nullptr, &logical_height);
             const gfx::RenderFrame rf = populate_render_frame(
                 sim.garage(), vp, car, eye, camera.look(), camera.fov(),
                 static_cast<std::uint32_t>(dw), static_cast<std::uint32_t>(dh), time_s,
-                headlight_open, paint_index, &skids.vertices(), &fx_verts, &hud, impact_flash,
-                static_cast<std::uint32_t>(std::max(0, logical_height)));
+                headlight_open, paint_index, &skids.vertices(), &smoke.vertices(), &hud, impact_flash,
+                static_cast<std::uint32_t>(std::max(0, cached_logical_h)), &flames.vertices(),
+                skids.epoch(), skids.write_count(), &viewm, &car_ground, &car_body);
             if (window_smoke.enabled() && window_smoke.capture_due(window)) {
                 std::string error;
                 if (!renderer.render_window_to_ppm(rf, window_smoke.capture_path(), error)) {

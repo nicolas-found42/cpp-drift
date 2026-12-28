@@ -32,6 +32,8 @@ public:
     /// Paused or minimised: ramps to exact silence like mute, without touching the mute key.
     void set_suspended(bool s) { suspended_.store(s, std::memory_order_relaxed); }
     bool suspended() const { return suspended_.load(std::memory_order_relaxed); }
+    /// True once mute/suspend has ramped all the way to exact zero output.
+    bool is_silent() const { return at_silence_.load(std::memory_order_acquire); }
 
     /// Interleaved float output; channels 1 or 2 (more are filled with the mono mix).
     void render(float* out, int frames, int channels);
@@ -53,13 +55,27 @@ private:
     std::atomic<float> impact_strength_{0.0f};
     std::atomic<bool> muted_{false};
     std::atomic<bool> suspended_{false};
+    std::atomic<bool> at_silence_{true};
+
+    // Precomputed sample-rate constants (per-sample and per-64-sample control block).
+    static constexpr int kBlock = 64;
+    float dt_{0.0f};
+    float k_rpm_b_{0.0f}, k_thr_b_{0.0f}, k_scr_up_b_{0.0f}, k_scr_dn_b_{0.0f};
+    float k_gain_b_{0.0f}, k_boost_b_{0.0f}, k_slow_b_{0.0f};
+    float pop_decay_{0.0f}, bov_decay_{0.0f}, thud_decay_{0.0f}, attack_decay_{0.0f};
+    float dc_r_{0.0f};
 
     // ---- audio-thread state ----
-    std::uint32_t rng_{0x12345678u};
+    std::array<std::uint32_t, 4> rng_{0x12345678u, 0x9E3779B9u, 0x7F4A7C15u, 0xD1B54A32u};
+    std::array<std::uint32_t, 4> tire_rng_{0x243F6A88u, 0x85A308D3u, 0x13198A2Eu, 0x03707344u};
+    std::uint32_t aux_rng_{0xA5A5A5A5u};
     float rpm_s_{950.0f}, thr_s_{0.0f}, scr_s_{0.0f}, pitch_s_{0.5f}, speed_s_{0.0f}, pan_s_{0.0f};
+    float pan_l_{1.0f}, pan_r_{1.0f};
     float gain_{0.0f};
     float phase_{0.0f};       ///< firing phase 0..1
-    float since_fire_{0.0f};  ///< seconds since the last rotor face fired
+    float pulse_env_{1.0f};   ///< exp(-since_fire / tau)
+    float attack_env_{1.0f};  ///< exp(-since_fire / 0.00025)
+    float pulse_decay_{0.99f};
     float pulse_amp_{1.0f};
     int rotor_{0};
     float pop_env_{0.0f};
@@ -76,7 +92,6 @@ private:
     float thud_phase_{0.0f};
     float hiss_lp_{0.0f};
     std::uint32_t seen_impact_{0};
-    int coef_counter_{0};
     Svf body_, pipe_, tone_lp_, rasp_hp_, tire_l_, tire_r_, bov_bp_, thud_lp_, road_hp_;
     // Garage echo: cross-fed taps at 47 ms (left) and 73 ms (right).
     static constexpr std::size_t kDelay = 16384;

@@ -36,7 +36,11 @@ constexpr Vec2 perp(Vec2 v) noexcept { return {-v.y, v.x}; }
 /// omega (scalar, about +z) x r
 constexpr Vec2 cross(double w, Vec2 r) noexcept { return {-w * r.y, w * r.x}; }
 
-inline double length(Vec2 v) noexcept { return std::hypot(v.x, v.y); }
+inline double length(Vec2 v) noexcept {
+    const double sq = v.x * v.x + v.y * v.y;
+    if (sq > 1e-290 && sq < 1e290) return std::sqrt(sq);
+    return sq == 0.0 ? 0.0 : std::hypot(v.x, v.y);
+}
 constexpr double length_sq(Vec2 v) noexcept { return dot(v, v); }
 
 inline Vec2 normalize_or(Vec2 v, Vec2 fallback) noexcept {
@@ -56,7 +60,10 @@ inline Vec2 rotate(Vec2 v, double angle) noexcept {
 
 /// Wrap an angle to (-pi, pi].
 inline double wrap_angle(double a) noexcept {
+    if (a > -kPi && a <= kPi) return a;
     if (!std::isfinite(a)) return 0.0;
+    if (a > kPi && a <= kPi + kTau) return a - kTau;
+    if (a <= -kPi && a > -kPi - kTau) return a + kTau;
     a = std::remainder(a, kTau);  // result in [-pi, pi]
     if (a <= -kPi) a += kTau;
     return a;

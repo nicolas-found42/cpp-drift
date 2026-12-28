@@ -197,14 +197,9 @@ double smoothstep_d(double e0, double e1, double x) noexcept {
     return t * t * (3.0 - 2.0 * t);
 }
 
-// Mirrors game/shaders.hpp:64-94 floor sheen field so glossy damp concrete patches match physics.
-double floor_hash21(double px, double py) noexcept {
-    px = fract_d(px * 123.34);
-    py = fract_d(py * 456.21);
+double floor_hash_from_fract(double px, double py) noexcept {
     const double d = px * (px + 45.32) + py * (py + 45.32);
-    px += d;
-    py += d;
-    return fract_d(px * py);
+    return fract_d((px + d) * (py + d));
 }
 
 double floor_vnoise(double px, double py) noexcept {
@@ -212,10 +207,14 @@ double floor_vnoise(double px, double py) noexcept {
     const double iy = std::floor(py);
     const double fx = px - ix;
     const double fy = py - iy;
-    const double a = floor_hash21(ix, iy);
-    const double b = floor_hash21(ix + 1.0, iy);
-    const double c = floor_hash21(ix, iy + 1.0);
-    const double d = floor_hash21(ix + 1.0, iy + 1.0);
+    const double px0 = fract_d(ix * 123.34);
+    const double px1 = fract_d((ix + 1.0) * 123.34);
+    const double py0 = fract_d(iy * 456.21);
+    const double py1 = fract_d((iy + 1.0) * 456.21);
+    const double a = floor_hash_from_fract(px0, py0);
+    const double b = floor_hash_from_fract(px1, py0);
+    const double c = floor_hash_from_fract(px0, py1);
+    const double d = floor_hash_from_fract(px1, py1);
     const double ux = fx * fx * (3.0 - 2.0 * fx);
     const double uy = fy * fy * (3.0 - 2.0 * fy);
     return lerp(lerp(a, b, ux), lerp(c, d, ux), uy);
@@ -254,11 +253,16 @@ double surface_grip_at(const Garage& g, Vec2 world_pt) noexcept {
 
 Contact deepest_contact(const Garage& g, const OBB& car) noexcept {
     Contact best{};
+    const double car_reach = car.half.x + car.half.y;
     for (const Wall& w : g.walls) {
+        if (dot(w.normal, car.center) - w.offset > car_reach) continue;
         const Contact c = collide_obb_wall(car, w);
         if (c.hit && (!best.hit || c.depth > best.depth)) best = c;
     }
     for (const Obstacle& o : g.obstacles) {
+        const Vec2 d = car.center - o.box.center;
+        const double reach = car_reach + o.box.half.x + o.box.half.y;
+        if (std::abs(d.x) > reach || std::abs(d.y) > reach) continue;
         const Contact c = collide_obb_obb(car, o.box);
         if (c.hit && (!best.hit || c.depth > best.depth)) best = c;
     }
@@ -268,21 +272,46 @@ Contact deepest_contact(const Garage& g, const OBB& car) noexcept {
 namespace {
 
 double point_box_distance(Vec2 p, const OBB& b) noexcept {
-    const Vec2 local = rotate(p - b.center, -b.angle);
-    return std::hypot(std::max(std::abs(local.x) - b.half.x, 0.0),
-                      std::max(std::abs(local.y) - b.half.y, 0.0));
+    const Vec2 d = p - b.center;
+    const Vec2 local = (b.angle == 0.0) ? d : rotate(d, -b.angle);
+    const double dx = std::max(std::abs(local.x) - b.half.x, 0.0);
+    const double dy = std::max(std::abs(local.y) - b.half.y, 0.0);
+    return std::sqrt(dx * dx + dy * dy);
 }
 
 }  // namespace
 
-double pillar_clearance(const Garage& g, const OBB& car) noexcept {
+double pillar_clearance(const Garage& g, const OBB& car, double within) noexcept {
     double best = std::numeric_limits<double>::infinity();
+    const double car_reach = car.half.x + car.half.y + within;
+    bool have_car_pts = false;
+    std::array<Vec2, 4> car_pts{};
+    double c_car = 1.0, s_car = 0.0;
     for (const Obstacle& o : g.obstacles) {
         if (o.kind != ObstacleKind::Pillar) continue;
+        const Vec2 d = car.center - o.box.center;
+        const double reach = car_reach + o.box.half.x + o.box.half.y;
+        if (std::abs(d.x) > reach || std::abs(d.y) > reach) continue;
         if (collide_obb_obb(car, o.box).hit) return 0.0;
+        if (!have_car_pts) {
+            c_car = std::cos(car.angle);
+            s_car = std::sin(car.angle);
+            const Vec2 ex{c_car * car.half.x, s_car * car.half.x};
+            const Vec2 ey{-s_car * car.half.y, c_car * car.half.y};
+            car_pts = {car.center + ex + ey, car.center - ex + ey,
+                       car.center - ex - ey, car.center + ex - ey};
+            have_car_pts = true;
+        }
         // Two disjoint convex boxes are closest at a corner of one of them.
-        for (const Vec2& c : car.corners()) best = std::min(best, point_box_distance(c, o.box));
-        for (const Vec2& c : o.box.corners()) best = std::min(best, point_box_distance(c, car));
+        for (const Vec2& c : car_pts) best = std::min(best, point_box_distance(c, o.box));
+        for (const Vec2& c : o.box.corners()) {
+            const Vec2 dd = c - car.center;
+            const double lx = c_car * dd.x + s_car * dd.y;
+            const double ly = -s_car * dd.x + c_car * dd.y;
+            const double dx = std::max(std::abs(lx) - car.half.x, 0.0);
+            const double dy = std::max(std::abs(ly) - car.half.y, 0.0);
+            best = std::min(best, std::sqrt(dx * dx + dy * dy));
+        }
     }
     return best;
 }

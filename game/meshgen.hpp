@@ -1,6 +1,7 @@
 // meshgen.hpp — geometry: the baked RX-7 wireframe, procedural wheels, the garage, decals.
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -121,6 +122,17 @@ public:
     /// Returns the width in metres.
     float text(const char* s, V3 origin, V3 right, V3 up, float px, Color col, float m);
 };
+
+struct IndexedMesh {
+    std::vector<Vertex> vertices;
+    std::vector<std::uint32_t> indices;
+};
+
+/// Indexed variants of the baked car meshes: identical triangles and winding to the flat builders
+/// below, keeping the baked vertex sharing (~4.3x fewer vertex shader invocations and GPU bytes).
+IndexedMesh build_car_body_indexed(const drift::VehicleParams& p);
+IndexedMesh build_car_glass_indexed(const drift::VehicleParams& p);
+IndexedMesh build_headlight_pod_indexed(bool right_side);
 
 /// The level's static world; dispatches to build_open_deck for an open-air level.
 std::vector<Vertex> build_garage(const drift::Garage& g);

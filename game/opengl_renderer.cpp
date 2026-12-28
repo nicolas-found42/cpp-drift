@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <vector>
 
+#include "effects.hpp"
 #include "opengl_shaders.hpp"
 #include "ppm.hpp"
 #include "shaders.hpp"
@@ -28,11 +29,11 @@ namespace {
 // SDL loads these from the current context, including post-1.1 entry points on Windows.
 #define DRIFT_GL_FUNCTIONS(X) \
     X(AttachShader) X(BindBuffer) X(BindBufferBase) X(BindFramebuffer) X(BindRenderbuffer) \
-    X(BindVertexArray) X(BlendFuncSeparate) X(BlitFramebuffer) X(BufferData) \
+    X(BindVertexArray) X(BlendFuncSeparate) X(BlitFramebuffer) X(BufferData) X(BufferSubData) \
     X(CheckFramebufferStatus) X(Clear) X(ClearColor) DRIFT_CLEAR_DEPTH(X) X(CompileShader) \
     X(CreateProgram) X(CreateShader) X(DeleteBuffers) X(DeleteProgram) X(DeleteShader) \
     X(DeleteFramebuffers) X(DeleteRenderbuffers) X(DeleteVertexArrays) X(DepthFunc) X(DepthMask) \
-    X(Disable) X(DrawArrays) X(Enable) X(EnableVertexAttribArray) X(FramebufferRenderbuffer) \
+    X(Disable) X(DrawArrays) X(DrawElements) X(Enable) X(EnableVertexAttribArray) X(FramebufferRenderbuffer) \
     X(GenBuffers) X(GenFramebuffers) X(GenRenderbuffers) X(GenVertexArrays) X(GetError) \
     X(GetIntegerv) X(GetProgramInfoLog) X(GetProgramiv) X(GetShaderInfoLog) X(GetShaderiv) \
     X(GetUniformBlockIndex) X(GetUniformLocation) X(LinkProgram) X(ReadPixels) \
@@ -63,7 +64,9 @@ struct Gl {
 #undef DRIFT_WEB_FUNCTIONS
 
 struct Mesh {
+    GLuint vao{};
     GLuint buffer{};
+    GLuint index_buffer{};
     GLsizei count{};
 };
 
@@ -114,11 +117,15 @@ struct Renderer::Context {
     SDL_GLContext handle{};
     Gl gl{};
     bool loaded{};
-    GLuint scene{}, hud{}, scene_vao{}, hud_vao{}, frame_buffer{}, scratch{};
+    GLuint scene{}, hud{}, frame_buffer{}, fx_buf{}, fx_vao{}, hud_static_buf{}, hud_static_vao{},
+        hud_dyn_buf{}, hud_dyn_vao{}, skid_buf{}, skid_vao{};
+    std::size_t fx_cap{}, hud_static_cap{}, hud_dyn_cap{}, skid_cap{};
+    std::uint64_t hud_static_rev{}, skid_epoch{}, skid_writes{}, frame_count{};
     GLint model{}, viewport_height{}, near_plane{}, hud_viewport{};
     GLuint scene_fbo{}, resolve_fbo{}, color{}, depth{}, resolved_color{};
 #if defined(__EMSCRIPTEN__)
     GLuint presentation{};
+    GLuint present_vao{};
 #endif
     GLsizei width{}, height{}, max_size{}, samples{1};
     std::uint64_t errors{};
@@ -131,12 +138,17 @@ struct Renderer::Context {
         if (loaded && SDL_GL_MakeCurrent(window, handle) == 0) {
             gl.DeleteProgram(scene);
             gl.DeleteProgram(hud);
-            const GLuint arrays[]{scene_vao, hud_vao};
-            gl.DeleteVertexArrays(2, arrays);
+            const GLuint arrays[]{
+                fx_vao, hud_static_vao, hud_dyn_vao, skid_vao, garage.vao, body.vao, glass.vao, shadow.vao,
+                pods[0].vao, pods[1].vao, wheels[0].vao, wheels[1].vao, wheels[2].vao, wheels[3].vao,
+                calipers[0].vao, calipers[1].vao, calipers[2].vao, calipers[3].vao};
+            gl.DeleteVertexArrays(static_cast<GLsizei>(std::size(arrays)), arrays);
             const GLuint buffers[]{
-                frame_buffer, scratch, garage.buffer, body.buffer, glass.buffer, shadow.buffer,
-                pods[0].buffer, pods[1].buffer, wheels[0].buffer, wheels[1].buffer, wheels[2].buffer,
-                wheels[3].buffer, calipers[0].buffer, calipers[1].buffer, calipers[2].buffer, calipers[3].buffer};
+                frame_buffer, fx_buf, hud_static_buf, hud_dyn_buf, skid_buf, garage.buffer, body.buffer,
+                body.index_buffer, glass.buffer, glass.index_buffer, shadow.buffer, pods[0].buffer,
+                pods[0].index_buffer, pods[1].buffer, pods[1].index_buffer, wheels[0].buffer,
+                wheels[1].buffer, wheels[2].buffer, wheels[3].buffer, calipers[0].buffer,
+                calipers[1].buffer, calipers[2].buffer, calipers[3].buffer};
             gl.DeleteBuffers(static_cast<GLsizei>(std::size(buffers)), buffers);
             const GLuint fbos[]{scene_fbo, resolve_fbo};
             const GLuint attachments[]{color, depth};
@@ -144,6 +156,7 @@ struct Renderer::Context {
             gl.DeleteRenderbuffers(2, attachments);
 #if defined(__EMSCRIPTEN__)
             gl.DeleteProgram(presentation);
+            gl.DeleteVertexArrays(1, &present_vao);
             gl.DeleteTextures(1, &resolved_color);
 #else
             gl.DeleteRenderbuffers(1, &resolved_color);
@@ -193,10 +206,34 @@ struct Renderer::Context {
         near_plane = gl.GetUniformLocation(scene, "near_plane");
         viewport_height = gl.GetUniformLocation(scene, "viewport_height");
         hud_viewport = gl.GetUniformLocation(hud, "viewport");
-        gl.GenVertexArrays(1, &scene_vao);
-        gl.GenVertexArrays(1, &hud_vao);
+        gl.UseProgram(scene);
+        gl.Uniform1f(near_plane, kSceneNearPlane);
+
         gl.GenBuffers(1, &frame_buffer);
-        gl.GenBuffers(1, &scratch);
+        gl.BindBuffer(GL_UNIFORM_BUFFER, frame_buffer);
+        gl.BufferData(GL_UNIFORM_BUFFER, sizeof(FrameUniforms), nullptr, GL_DYNAMIC_DRAW);
+        gl.BindBufferBase(GL_UNIFORM_BUFFER, 0, frame_buffer);
+
+        auto init_scene_stream = [this](GLuint& vao, GLuint& buf) {
+            gl.GenVertexArrays(1, &vao);
+            gl.GenBuffers(1, &buf);
+            gl.BindVertexArray(vao);
+            gl.BindBuffer(GL_ARRAY_BUFFER, buf);
+            bind_scene_attributes();
+        };
+        auto init_hud_stream = [this](GLuint& vao, GLuint& buf) {
+            gl.GenVertexArrays(1, &vao);
+            gl.GenBuffers(1, &buf);
+            gl.BindVertexArray(vao);
+            gl.BindBuffer(GL_ARRAY_BUFFER, buf);
+            bind_hud_attributes();
+        };
+        init_scene_stream(fx_vao, fx_buf);
+        init_scene_stream(skid_vao, skid_buf);
+        init_hud_stream(hud_static_vao, hud_static_buf);
+        init_hud_stream(hud_dyn_vao, hud_dyn_buf);
+        gl.BindVertexArray(0);
+
         gl.GenFramebuffers(1, &scene_fbo);
         gl.GenFramebuffers(1, &resolve_fbo);
         gl.GenRenderbuffers(1, &color);
@@ -206,16 +243,17 @@ struct Renderer::Context {
         presentation = link(gl, std::string(kGlVersion) + kWebPresentVertex,
                            std::string(kGlVersion) + kWebPresentFragment, error);
         if (presentation == 0) return false;
+        gl.GenVertexArrays(1, &present_vao);
         gl.GenTextures(1, &resolved_color);
 #else
         gl.GenRenderbuffers(1, &resolved_color);
 #endif
 
         garage = upload(build_garage(layout));
-        body = upload(build_car_body(car));
-        glass = upload(build_car_glass(car));
+        body = upload_indexed(build_car_body_indexed(car));
+        glass = upload_indexed(build_car_glass_indexed(car));
         shadow = upload(build_shadow_quad(2.50f, 1.30f));
-        for (std::size_t i = 0; i < pods.size(); ++i) pods[i] = upload(build_headlight_pod(i == 1));
+        for (std::size_t i = 0; i < pods.size(); ++i) pods[i] = upload_indexed(build_headlight_pod_indexed(i == 1));
         for (std::size_t i = 0; i < wheels.size(); ++i) {
             const bool front = i < 2;
             const bool right = i % 2 != 0;
@@ -227,13 +265,49 @@ struct Renderer::Context {
         return false;
     }
 
+    void bind_scene_attributes() {
+        attribute(0, 3, sizeof(Vertex), offsetof(Vertex, px));
+        attribute(1, 3, sizeof(Vertex), offsetof(Vertex, nx));
+        attribute(2, 3, sizeof(Vertex), offsetof(Vertex, r));
+        attribute(3, 1, sizeof(Vertex), offsetof(Vertex, mat));
+    }
+
+    void bind_hud_attributes() {
+        attribute(0, 2, sizeof(HudVertex), offsetof(HudVertex, x));
+        attribute(1, 4, sizeof(HudVertex), offsetof(HudVertex, r));
+    }
+
     Mesh upload(const std::vector<Vertex>& vertices) {
         Mesh mesh{};
+        gl.GenVertexArrays(1, &mesh.vao);
         gl.GenBuffers(1, &mesh.buffer);
+        gl.BindVertexArray(mesh.vao);
         gl.BindBuffer(GL_ARRAY_BUFFER, mesh.buffer);
         gl.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vertices.size() * sizeof(Vertex)),
                       vertices.data(), GL_STATIC_DRAW);
+        bind_scene_attributes();
+        gl.BindVertexArray(0);
         mesh.count = static_cast<GLsizei>(vertices.size());
+        return mesh;
+    }
+
+    Mesh upload_indexed(const IndexedMesh& indexed) {
+        Mesh mesh{};
+        gl.GenVertexArrays(1, &mesh.vao);
+        gl.GenBuffers(1, &mesh.buffer);
+        gl.GenBuffers(1, &mesh.index_buffer);
+        gl.BindVertexArray(mesh.vao);
+        gl.BindBuffer(GL_ARRAY_BUFFER, mesh.buffer);
+        gl.BufferData(GL_ARRAY_BUFFER,
+                      static_cast<GLsizeiptr>(indexed.vertices.size() * sizeof(Vertex)),
+                      indexed.vertices.data(), GL_STATIC_DRAW);
+        bind_scene_attributes();
+        gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh.index_buffer);
+        gl.BufferData(GL_ELEMENT_ARRAY_BUFFER,
+                      static_cast<GLsizeiptr>(indexed.indices.size() * sizeof(std::uint32_t)),
+                      indexed.indices.data(), GL_STATIC_DRAW);
+        gl.BindVertexArray(0);
+        mesh.count = static_cast<GLsizei>(indexed.indices.size());
         return mesh;
     }
 
@@ -275,7 +349,14 @@ struct Renderer::Context {
         gl.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, resolved_color);
 #endif
         const bool resolve_ok = gl.CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-        if (!check_error() || !scene_ok || !resolve_ok) width = height = 0;
+        if (!check_error() || !scene_ok || !resolve_ok) {
+            width = height = 0;
+            return;
+        }
+        gl.UseProgram(scene);
+        gl.Uniform1f(viewport_height, static_cast<float>(height));
+        gl.UseProgram(hud);
+        gl.Uniform2f(hud_viewport, static_cast<float>(width), static_cast<float>(height));
     }
 
     void attribute(GLuint index, GLint count, GLsizei stride, std::size_t offset) {
@@ -284,21 +365,47 @@ struct Renderer::Context {
     }
 
     void draw(Mesh mesh, const M4& transform) {
-        gl.BindBuffer(GL_ARRAY_BUFFER, mesh.buffer);
-        attribute(0, 3, sizeof(Vertex), offsetof(Vertex, px));
-        attribute(1, 3, sizeof(Vertex), offsetof(Vertex, nx));
-        attribute(2, 3, sizeof(Vertex), offsetof(Vertex, r));
-        attribute(3, 1, sizeof(Vertex), offsetof(Vertex, mat));
+        gl.BindVertexArray(mesh.vao);
         gl.UniformMatrix4fv(model, 1, GL_FALSE, transform.m);
-        gl.DrawArrays(GL_TRIANGLES, 0, mesh.count);
+        if (mesh.index_buffer != 0) {
+            gl.DrawElements(GL_TRIANGLES, mesh.count, GL_UNSIGNED_INT, nullptr);
+        } else {
+            gl.DrawArrays(GL_TRIANGLES, 0, mesh.count);
+        }
     }
 
-    void effects(const std::vector<Vertex>* vertices) {
-        if (vertices == nullptr || vertices->empty()) return;
-        gl.BindBuffer(GL_ARRAY_BUFFER, scratch);
-        gl.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vertices->size() * sizeof(Vertex)),
-                      vertices->data(), GL_STREAM_DRAW);
-        draw({scratch, static_cast<GLsizei>(vertices->size())}, M4{});
+    void sync_retained_skids(const RenderFrame& frame) {
+        if (frame.skids == nullptr || frame.skids->empty() || frame.skid_epoch == 0) return;
+        const std::size_t verts = frame.skids->size();
+        const std::size_t bytes = verts * sizeof(Vertex);
+        constexpr std::size_t kMaxSegs = fx::SkidMarks::kMaxSegments;
+        constexpr std::size_t kSegBytes = 6 * sizeof(Vertex);
+        const std::size_t need_cap = std::max(bytes, kMaxSegs * kSegBytes);
+        gl.BindBuffer(GL_ARRAY_BUFFER, skid_buf);
+        if (skid_cap < need_cap) {
+            gl.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(need_cap), nullptr, GL_DYNAMIC_DRAW);
+            skid_cap = need_cap;
+            skid_epoch = 0;
+            skid_writes = 0;
+        }
+        const std::size_t n_segs = verts / 6;
+        const bool full_copy = skid_epoch != frame.skid_epoch || frame.skid_writes < skid_writes ||
+                               (frame.skid_writes - skid_writes) >= n_segs;
+        if (full_copy) {
+            gl.BufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(bytes), frame.skids->data());
+        } else if (frame.skid_writes > skid_writes) {
+            const std::size_t delta = static_cast<std::size_t>(frame.skid_writes - skid_writes);
+            const std::size_t start_seg = static_cast<std::size_t>(skid_writes % kMaxSegs);
+            const std::size_t first = std::min(delta, kMaxSegs - start_seg);
+            const auto* src = reinterpret_cast<const unsigned char*>(frame.skids->data());
+            gl.BufferSubData(GL_ARRAY_BUFFER, static_cast<GLintptr>(start_seg * kSegBytes),
+                             static_cast<GLsizeiptr>(first * kSegBytes), src + start_seg * kSegBytes);
+            if (delta > first) {
+                gl.BufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>((delta - first) * kSegBytes), src);
+            }
+        }
+        skid_epoch = frame.skid_epoch;
+        skid_writes = frame.skid_writes;
     }
 
     bool render(const RenderFrame& frame, bool present, const std::string* path, std::string* error) {
@@ -306,6 +413,7 @@ struct Renderer::Context {
             if (error != nullptr) *error = "no OpenGL render target at this size";
             return false;
         }
+        const M4 identity{};
         gl.BindFramebuffer(GL_FRAMEBUFFER, scene_fbo);
         gl.Viewport(0, 0, width, height);
 #if !defined(__EMSCRIPTEN__)
@@ -323,14 +431,10 @@ struct Renderer::Context {
 #endif
         gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         gl.UseProgram(scene);
-        gl.BindVertexArray(scene_vao);
-        gl.Uniform1f(near_plane, kSceneNearPlane);
-        gl.Uniform1f(viewport_height, static_cast<float>(height));
         gl.BindBuffer(GL_UNIFORM_BUFFER, frame_buffer);
-        gl.BufferData(GL_UNIFORM_BUFFER, sizeof(frame.frame), &frame.frame, GL_STREAM_DRAW);
-        gl.BindBufferBase(GL_UNIFORM_BUFFER, 0, frame_buffer);
+        gl.BufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(frame.frame), &frame.frame);
 
-        draw(garage, M4{});
+        draw(garage, identity);
         draw(body, frame.car_body);
         for (std::size_t i = 0; i < pods.size(); ++i) draw(pods[i], frame.headlight_pods[i]);
         for (std::size_t i = 0; i < wheels.size(); ++i) {
@@ -340,22 +444,107 @@ struct Renderer::Context {
         gl.DepthMask(GL_FALSE);
         gl.Enable(GL_BLEND);
         gl.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-        effects(frame.skids);
+
+        const std::size_t skid_n = frame.skids ? frame.skids->size() : 0;
+        const bool retained_skids = skid_n > 0 && frame.skid_epoch != 0;
+        const std::size_t fallback_skid_n = retained_skids ? 0 : skid_n;
+        const std::size_t smoke_n = frame.smoke ? frame.smoke->size() : 0;
+        const std::size_t flame_n = frame.flames ? frame.flames->size() : 0;
+        const std::size_t fx_total = fallback_skid_n + smoke_n + flame_n;
+        if (fx_total > 0) {
+            const std::size_t need = fx_total * sizeof(Vertex);
+            gl.BindBuffer(GL_ARRAY_BUFFER, fx_buf);
+            if (fx_cap < need) {
+                fx_cap = std::max(need + need / 2, std::size_t{65536});
+            }
+            gl.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(fx_cap), nullptr, GL_STREAM_DRAW);
+            std::size_t byte_off = 0;
+            if (fallback_skid_n > 0) {
+                const std::size_t b = fallback_skid_n * sizeof(Vertex);
+                gl.BufferSubData(GL_ARRAY_BUFFER, static_cast<GLintptr>(byte_off),
+                                 static_cast<GLsizeiptr>(b), frame.skids->data());
+                byte_off += b;
+            }
+            if (smoke_n > 0) {
+                const std::size_t b = smoke_n * sizeof(Vertex);
+                gl.BufferSubData(GL_ARRAY_BUFFER, static_cast<GLintptr>(byte_off),
+                                 static_cast<GLsizeiptr>(b), frame.smoke->data());
+                byte_off += b;
+            }
+            if (flame_n > 0) {
+                const std::size_t b = flame_n * sizeof(Vertex);
+                gl.BufferSubData(GL_ARRAY_BUFFER, static_cast<GLintptr>(byte_off),
+                                 static_cast<GLsizeiptr>(b), frame.flames->data());
+            }
+        }
+        if (retained_skids) {
+            sync_retained_skids(frame);
+            gl.BindVertexArray(skid_vao);
+            gl.UniformMatrix4fv(model, 1, GL_FALSE, identity.m);
+            gl.DrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(skid_n));
+        } else if (fallback_skid_n > 0) {
+            gl.BindVertexArray(fx_vao);
+            gl.UniformMatrix4fv(model, 1, GL_FALSE, identity.m);
+            gl.DrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(fallback_skid_n));
+        }
         draw(shadow, frame.car_ground);
         draw(glass, frame.car_body);
-        effects(frame.smoke);
+        if (smoke_n + flame_n > 0) {
+            gl.BindVertexArray(fx_vao);
+            gl.UniformMatrix4fv(model, 1, GL_FALSE, identity.m);
+            gl.DrawArrays(GL_TRIANGLES, static_cast<GLint>(fallback_skid_n),
+                          static_cast<GLsizei>(smoke_n + flame_n));
+        }
         if (frame.hud != nullptr && !frame.hud->verts.empty()) {
             const auto& vertices = frame.hud->verts;
+            const std::size_t pre_n = frame.hud->pre_vertex_count();
+            const std::size_t static_n = frame.hud->static_vertex_count();
+            const std::size_t dyn_n = frame.hud->dynamic_vertex_count();
             gl.Disable(GL_DEPTH_TEST);
             gl.UseProgram(hud);
-            gl.BindVertexArray(hud_vao);
-            gl.Uniform2f(hud_viewport, static_cast<float>(width), static_cast<float>(height));
-            gl.BindBuffer(GL_ARRAY_BUFFER, scratch);
-            gl.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vertices.size() * sizeof(HudVertex)),
-                          vertices.data(), GL_STREAM_DRAW);
-            attribute(0, 2, sizeof(HudVertex), offsetof(HudVertex, x));
-            attribute(1, 4, sizeof(HudVertex), offsetof(HudVertex, r));
-            gl.DrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(vertices.size()));
+            if (pre_n + dyn_n > 0) {
+                const std::size_t need = (pre_n + dyn_n) * sizeof(HudVertex);
+                gl.BindBuffer(GL_ARRAY_BUFFER, hud_dyn_buf);
+                if (hud_dyn_cap < need) {
+                    hud_dyn_cap = std::max(need + need / 2, std::size_t{65536});
+                }
+                gl.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(hud_dyn_cap), nullptr, GL_STREAM_DRAW);
+                if (pre_n > 0) {
+                    gl.BufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(pre_n * sizeof(HudVertex)),
+                                     vertices.data());
+                }
+                if (dyn_n > 0) {
+                    gl.BufferSubData(GL_ARRAY_BUFFER, static_cast<GLintptr>(pre_n * sizeof(HudVertex)),
+                                     static_cast<GLsizeiptr>(dyn_n * sizeof(HudVertex)),
+                                     vertices.data() + pre_n + static_n);
+                }
+            }
+            if (pre_n > 0) {
+                gl.BindVertexArray(hud_dyn_vao);
+                gl.DrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(pre_n));
+            }
+            if (static_n > 0) {
+                const std::size_t bytes = static_n * sizeof(HudVertex);
+                const std::uint64_t rev = frame.hud->static_revision();
+                if (rev != hud_static_rev || hud_static_cap < bytes) {
+                    gl.BindBuffer(GL_ARRAY_BUFFER, hud_static_buf);
+                    if (hud_static_cap < bytes) {
+                        gl.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(bytes),
+                                      vertices.data() + pre_n, GL_STATIC_DRAW);
+                        hud_static_cap = bytes;
+                    } else {
+                        gl.BufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(bytes),
+                                         vertices.data() + pre_n);
+                    }
+                    hud_static_rev = rev;
+                }
+                gl.BindVertexArray(hud_static_vao);
+                gl.DrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(static_n));
+            }
+            if (dyn_n > 0) {
+                gl.BindVertexArray(hud_dyn_vao);
+                gl.DrawArrays(GL_TRIANGLES, static_cast<GLint>(pre_n), static_cast<GLsizei>(dyn_n));
+            }
         }
 
 #if !defined(__EMSCRIPTEN__)
@@ -371,7 +560,7 @@ struct Renderer::Context {
             gl.Disable(GL_DEPTH_TEST);
             gl.Disable(GL_BLEND);
             gl.UseProgram(presentation);
-            gl.BindVertexArray(0);
+            gl.BindVertexArray(present_vao);
             gl.ActiveTexture(GL_TEXTURE0);
             gl.BindTexture(GL_TEXTURE_2D, resolved_color);
             gl.DrawArrays(GL_TRIANGLES, 0, 3);
@@ -380,7 +569,9 @@ struct Renderer::Context {
 #endif
             SDL_GL_SwapWindow(window);
         }
-        if (!check_error()) {
+        const bool should_check = path != nullptr || frame_count == 0 || (frame_count % 60 == 0);
+        ++frame_count;
+        if (should_check && !check_error()) {
             if (error != nullptr) *error = "OpenGL failed to draw or resolve the frame";
             return false;
         }
@@ -461,9 +652,11 @@ void Renderer::shutdown() {
 bool Renderer::set_garage(const drift::Garage& garage) {
     const Mesh mesh = context_->upload(build_garage(garage));
     if (!context_->check_error()) {
+        context_->gl.DeleteVertexArrays(1, &mesh.vao);
         context_->gl.DeleteBuffers(1, &mesh.buffer);
         return false;
     }
+    context_->gl.DeleteVertexArrays(1, &context_->garage.vao);
     context_->gl.DeleteBuffers(1, &context_->garage.buffer);
     context_->garage = mesh;
     return true;

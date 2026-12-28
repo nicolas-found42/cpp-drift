@@ -13,6 +13,7 @@ struct OBB {
     double angle{0.0};    ///< rad CCW
 
     std::array<Vec2, 2> axes() const noexcept {
+        if (angle == 0.0) return {Vec2{1.0, 0.0}, Vec2{0.0, 1.0}};
         const Vec2 ax = heading_vec(angle);
         return {ax, perp(ax)};
     }

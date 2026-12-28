@@ -305,7 +305,9 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
         grip[w] = std::isfinite(surface_grip[w]) ? std::clamp(surface_grip[w], 0.0, 2.0) : 1.0;
     }
 
-    const Vec2 v_local = local_velocity(s);
+    const double cy = std::cos(s.yaw);
+    const double sy = std::sin(s.yaw);
+    const Vec2 v_local{cy * s.vel.x + sy * s.vel.y, -sy * s.vel.x + cy * s.vel.y};
     const double speed = length(s.vel);
 
     // ---------------------------------------------------------------- gearbox
@@ -334,7 +336,7 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
     const double omega_axle = 0.5 * (s.wheel_omega[RL] + s.wheel_omega[RR]);
     const double rear_slip = 0.5 * (std::abs(s.slip_ratio[RL]) + std::abs(s.slip_ratio[RR]));
     const double rear_comb = 0.5 * (s.combined_slip[RL] + s.combined_slip[RR]);
-    const double beta = body_slip_angle(s);
+    const double beta = (speed > 0.5) ? std::atan2(v_local.y, v_local.x) : 0.0;
     if (!s.manual && s.gear > 0 && s.shift_timer <= 0.0) {
         const double shaft_rpm = omega_axle * gear_ratio(e, s.gear) * kRadPerSecToRpm;
         // Hold gear while sliding, wheelspinning, or cycling the rev limiter so auto-shift
@@ -404,8 +406,28 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
         s.limiter_cut_timer = std::max(e.limiter_cut_time, dt);
     }
 
-    const double t_na = interp_curve(e.curve_rpm, e.curve_na_nm, s.engine_rpm);
-    const double t_wot = interp_curve(e.curve_rpm, e.curve_nm, s.engine_rpm);
+    // Interpolate both NA and WOT curves from one segment lookup.
+    double t_na = 0.0;
+    double t_wot = 0.0;
+    if (std::isfinite(s.engine_rpm)) {
+        if (s.engine_rpm <= e.curve_rpm.front()) {
+            t_na = e.curve_na_nm.front();
+            t_wot = e.curve_nm.front();
+        } else if (s.engine_rpm >= e.curve_rpm.back()) {
+            t_na = e.curve_na_nm.back();
+            t_wot = e.curve_nm.back();
+        } else {
+            for (std::size_t i = 1; i < e.curve_rpm.size(); ++i) {
+                if (s.engine_rpm <= e.curve_rpm[i]) {
+                    const double t = (s.engine_rpm - e.curve_rpm[i - 1]) /
+                                     (e.curve_rpm[i] - e.curve_rpm[i - 1]);
+                    t_na = lerp(e.curve_na_nm[i - 1], e.curve_na_nm[i], t);
+                    t_wot = lerp(e.curve_nm[i - 1], e.curve_nm[i], t);
+                    break;
+                }
+            }
+        }
+    }
     const double t_full = t_na + s.boost * std::max(0.0, t_wot - t_na);
     double engine_torque = 0.0;
     double closed_drag = 0.0;  // the in-gear drag folded into engine_torque
@@ -467,15 +489,26 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
     std::array<Vec2, kWheelCount> v_wheel{};
     std::array<WheelContact, kWheelCount> contact{};
     std::array<double, kWheelCount> relaxed_tan_alpha{};
+    std::array<double, 2> cos_d{1.0, 1.0};
+    std::array<double, 2> sin_d{0.0, 0.0};
     for (std::size_t w = 0; w < kWheelCount; ++w) {
         const Vec2 r = p.wheel_offset(w);
         const Vec2 v_body = v_local + cross(s.yaw_rate, r);
-        const double delta = (w < 2) ? s.front_steer[w] : 0.0;
-        v_wheel[w] = rotate(v_body, -delta);
+        if (w < 2) {
+            const double delta = s.front_steer[w];
+            cos_d[w] = std::cos(delta);
+            sin_d[w] = std::sin(delta);
+            // rotate(v_body, -delta)
+            v_wheel[w] = {cos_d[w] * v_body.x + sin_d[w] * v_body.y,
+                          -sin_d[w] * v_body.x + cos_d[w] * v_body.y};
+        } else {
+            v_wheel[w] = v_body;
+        }
         const TireParams& tp = (w < 2) ? p.tire_front : p.tire_rear;
         // Exact-exponential stretched-string lateral deflection (Bernard & Clover SAE 950311).
         const double sigma_y = std::max(tp.relax_length_y, 1e-3);
-        const double v_eff = std::hypot(v_wheel[w].x, std::max(tp.v_low, 1e-3));
+        const double v_low = std::max(tp.v_low, 1e-3);
+        const double v_eff = std::sqrt(v_wheel[w].x * v_wheel[w].x + v_low * v_low);
         const double lam = v_eff / sigma_y;
         const double e_rel = std::exp(-lam * dt);
         const double u_ss = -sigma_y * v_wheel[w].y / v_eff;
@@ -484,11 +517,15 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
         s.tire_deflection_y[w] = u_y;
         relaxed_tan_alpha[w] = -u_y / sigma_y;
 
-        Slip slip0 =
-            compute_slip(v_wheel[w].x, v_wheel[w].y, s.wheel_omega[w] * p.wheel_radius, tp);
+        Slip slip0{};
+        if (std::isfinite(v_wheel[w].x) && std::isfinite(v_wheel[w].y) &&
+            std::isfinite(s.wheel_omega[w] * p.wheel_radius)) {
+            slip0.denom = v_eff;
+            slip0.kappa = (s.wheel_omega[w] * p.wheel_radius - v_wheel[w].x) / v_eff;
+        }
         slip0.tan_alpha = relaxed_tan_alpha[w];
-        const TireForce f0 = compute_tire_force(slip0, s.load[w], tp, grip[w]);
-        contact[w] = {f0.kx_secant, v_wheel[w].x, slip0.denom};
+        const double kx = compute_tire_kx_secant(slip0, s.load[w], tp, grip[w]);
+        contact[w] = {kx, v_wheel[w].x, slip0.denom};
     }
 
     // ---------------------------------------------------------------- wheel spin (implicit)
@@ -505,11 +542,16 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
     };
     for (std::size_t w = FL; w <= FR; ++w) {
         const double w0 = s.wheel_omega[w];
-        const double free = solve_wheel_speed(w0, p.front_wheel_inertia, p.wheel_radius, 0.0, 0.0,
-                                              &contact[w], 1, dt);
-        const double braked = solve_wheel_speed(w0, p.front_wheel_inertia, p.wheel_radius, 0.0,
-                                                p.brake_front_nm * brake, &contact[w], 1, dt);
-        s.wheel_omega[w] = abs_floor(braked, free, contact[w], p.tire_front);
+        if (brake <= 0.0) {
+            s.wheel_omega[w] = solve_wheel_speed(w0, p.front_wheel_inertia, p.wheel_radius, 0.0,
+                                                 0.0, &contact[w], 1, dt);
+        } else {
+            const double free = solve_wheel_speed(w0, p.front_wheel_inertia, p.wheel_radius, 0.0,
+                                                  0.0, &contact[w], 1, dt);
+            const double braked = solve_wheel_speed(w0, p.front_wheel_inertia, p.wheel_radius, 0.0,
+                                                    p.brake_front_nm * brake, &contact[w], 1, dt);
+            s.wheel_omega[w] = abs_floor(braked, free, contact[w], p.tire_front);
+        }
     }
     // ---------------------------------------------------------------- coupled clutch + 2x2 LSD
     {
@@ -657,7 +699,12 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
     double front_sat_nm = 0.0;
     for (std::size_t w = 0; w < kWheelCount; ++w) {
         const TireParams& tp = (w < 2) ? p.tire_front : p.tire_rear;
-        Slip slip = compute_slip(v_wheel[w].x, v_wheel[w].y, s.wheel_omega[w] * p.wheel_radius, tp);
+        Slip slip{};
+        if (std::isfinite(v_wheel[w].x) && std::isfinite(v_wheel[w].y) &&
+            std::isfinite(s.wheel_omega[w] * p.wheel_radius)) {
+            slip.denom = contact[w].denom;
+            slip.kappa = (s.wheel_omega[w] * p.wheel_radius - v_wheel[w].x) / slip.denom;
+        }
         slip.tan_alpha = relaxed_tan_alpha[w];
         TireForce f = compute_tire_force(slip, s.load[w], tp, grip[w]);
         // Load-scaled low-speed carcass damping fades cleanly to zero above 2 m/s (or sliding
@@ -670,8 +717,9 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
             const double max_fy = effective_mu(s.load[w], tp) * grip[w] * s.load[w];
             f.fy = std::clamp(f.fy + fy_damp, -max_fy, max_fy);
         }
-        const double delta = (w < 2) ? s.front_steer[w] : 0.0;
-        const Vec2 fb = rotate({f.fx, f.fy}, delta);
+        const Vec2 fb = (w < 2) ? Vec2{cos_d[w] * f.fx - sin_d[w] * f.fy,
+                                       sin_d[w] * f.fx + cos_d[w] * f.fy}
+                                : Vec2{f.fx, f.fy};
         force_body += fb;
         yaw_moment += cross(p.wheel_offset(w), fb) + f.mz;
         if (w < 2) {
@@ -691,9 +739,10 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
     force_body.x -= p.rolling_resistance * p.mass * kGravity * std::tanh(v_local.x / 0.3);
     const Vec2 drag_world = s.vel * (-p.drag_coeff * speed);
 
-    const Vec2 force_world = rotate(force_body, s.yaw) + drag_world;
+    const Vec2 force_world{cy * force_body.x - sy * force_body.y + drag_world.x,
+                           sy * force_body.x + cy * force_body.y + drag_world.y};
     const Vec2 accel = force_world / p.mass;
-    const Vec2 accel_body = rotate(accel, -s.yaw);
+    const Vec2 accel_body{cy * accel.x + sy * accel.y, -sy * accel.x + cy * accel.y};
 
     // Opt-in arcade stability assist: a restoring torque once body slip passes 0.62 rad and yaw
     // damping that grows with slip, sized for this yaw inertia; the yaw-rate cap follows below.

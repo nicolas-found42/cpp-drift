@@ -2,8 +2,10 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace gfx {
@@ -17,6 +19,7 @@ static_assert(sizeof(HudVertex) == 24, "HudVertex layout must match the MSL stru
 
 struct Rgba {
     float r, g, b, a;
+    bool operator==(const Rgba&) const = default;
 };
 
 /// One tyre's live readout for the telemetry overlay (FL, FR, RL, RR order).
@@ -74,17 +77,6 @@ struct HudState {
     const char* engine_map_name{"STREET 325PS"};
 };
 
-class HudBatch {
-public:
-    std::vector<HudVertex> verts;
-
-    void clear() { verts.clear(); }
-    void rect(float x, float y, float w, float h, Rgba c);
-    /// Draws text with the 5x7 font at integer pixel `scale`; returns width in pixels.
-    float text(const std::string& s, float x, float y, float scale, Rgba c, bool shadow = true);
-    static float text_width(const std::string& s, float scale);
-};
-
 struct HudRect {
     float x{0}, y{0}, w{0}, h{0};
     bool visible() const { return w > 0.0f && h > 0.0f; }
@@ -115,11 +107,101 @@ struct HudLayout {
     std::vector<HudRect> panels() const;
 };
 
+class HudBatch {
+public:
+    std::vector<HudVertex> verts;
+
+    void clear();
+    /// Redraws over the previous frame's vertices. A text line drawn again with the same arguments
+    /// at the same place in the batch is already there and is left untouched.
+    void begin_frame();
+    /// Drops whatever the previous frame drew past the end of this one.
+    void end_frame();
+    void quad(float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3, Rgba c);
+    void rect(float x, float y, float w, float h, Rgba c);
+    /// Draws text with the 5x7 font at integer pixel `scale`; returns width in pixels.
+    float text(std::string_view s, float x, float y, float scale, Rgba c, bool shadow = true);
+    static float text_width(std::string_view s, float scale);
+
+    /// Partition of `verts` for GPU-retained static HUD upload:
+    ///   [0, pre_vertex_count())                           — pre-panel flash overlay (0 or 6 verts)
+    ///   [pre_vertex_count(), pre + static_vertex_count()) — static panels/labels (cached on GPU)
+    ///   [pre + static_vertex_count(), verts.size())       — dynamic per-frame widgets
+    std::size_t pre_vertex_count() const noexcept { return pre_count_; }
+    std::size_t static_vertex_count() const noexcept { return static_end_ - pre_count_; }
+    std::size_t dynamic_vertex_count() const noexcept { return verts.size() - static_end_; }
+    std::uint64_t static_revision() const noexcept { return static_revision_; }
+
+private:
+    friend const HudLayout& build_hud_cached(HudBatch& batch, const HudState& s,
+                                             std::uint32_t w, std::uint32_t h);
+
+    struct Line {
+        static constexpr std::size_t kInlineCap = 96;
+        std::array<char, kInlineCap> inline_buf{};
+        std::string overflow;
+        std::size_t len{0};
+        float x{0}, y{0}, scale{0};
+        Rgba colour{0, 0, 0, 0};
+        bool shadow{false};
+        std::size_t begin{0}, end{0};  ///< vertex range in `verts`
+        float width{0};
+
+        bool equals(std::string_view s) const noexcept;
+        void assign(std::string_view s);
+    };
+
+    struct StaticKey {
+        bool valid{false};
+        std::uint32_t w{0}, h{0};
+        bool has_pre{false};
+        bool show_help{false};
+        bool show_telemetry{false};
+        bool paused{false};
+        bool muted{false};
+        bool audio_available{true};
+        bool assist{false};
+        bool controller{false};
+        bool manual{false};
+        bool handbrake{false};
+        int physics_hz{0};
+        int fps_width_px{0};
+        bool fps_split{false};
+        std::string camera_name;
+        std::string level_name;
+        std::string paint_name;
+        std::string diff_name;
+        std::string engine_map_name;
+    };
+
+    HudVertex* append(std::size_t count);
+    float glyphs(std::string_view s, float x, float y, float scale, Rgba c);
+
+    std::vector<Line> lines_;
+    std::size_t vertex_{0};  ///< where the next vertex goes
+    std::size_t line_{0};    ///< which text line of the frame comes next
+
+    StaticKey static_key_{};
+    HudLayout cached_layout_{};
+    std::size_t pre_count_{0};
+    std::size_t static_end_{0};
+    std::size_t static_line_end_{0};
+    std::size_t last_frame_verts_{0};
+    std::uint64_t static_revision_{0};
+    // Cached status-line geometry for zero-alloc dynamic FPS placement.
+    float cached_fps_y_{0.0f};
+    float cached_total_num_x_{0.0f};
+    float cached_best_num_x_{0.0f};
+};
+
 /// UI scale for a drawable of w x h pixels: integer font-pixel size that keeps the HUD legible
 /// on a 1x display, unchanged in physical size on Retina, and inside narrow windows.
 int hud_scale(std::uint32_t w, std::uint32_t h);
 
 HudLayout hud_layout(const HudState& s, std::uint32_t w, std::uint32_t h);
+
+/// Builds the HUD and returns a reference to the batch's cached layout (zero per-frame heap copy).
+const HudLayout& build_hud_cached(HudBatch& batch, const HudState& s, std::uint32_t w, std::uint32_t h);
 
 /// Builds the HUD and returns the layout it used.
 HudLayout build_hud(HudBatch& batch, const HudState& s, std::uint32_t w, std::uint32_t h);
