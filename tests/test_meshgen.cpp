@@ -449,18 +449,63 @@ TEST_CASE(geometry, spirit_r_badge_and_front_plate_follow_the_reference_photos) 
     CHECK(plate.min_x > gfx::kCarNoseX && plate.max_x < gfx::kCarNoseX + 0.012f);
     CHECK(left_bolts > 0 && right_bolts > 0);
 
-    // The donor's flat 6-vertex chrome rectangle above the plate is covered by a rounded chrome
-    // face with a dark centre, so the nose badge reads as fitted trim rather than a blank patch.
+    // The donor's flat 6-vertex chrome rectangle above the plate is stripped and replaced by a
+    // sculpted 3D chrome oval flame emblem sitting directly on the nose paint.
     int emblem_chrome = 0, emblem_dark = 0;
     for (const gfx::Vertex& v : body) {
         const int m = mat_of(v);
-        if (v.px < 1.88f || v.px > 1.95f || v.py < 0.49f || v.py > 0.54f) continue;
-        if (std::abs(v.pz) > 0.04f) continue;
+        if (v.px < 1.88f || v.px > 1.97f || v.py < 0.49f || v.py > 0.54f) continue;
+        if (std::abs(v.pz) > 0.045f) continue;
         if (m == static_cast<int>(gfx::mat::Chrome)) ++emblem_chrome;
         if (m == static_cast<int>(gfx::mat::Trim)) ++emblem_dark;
     }
-    CHECK(emblem_chrome > 6);  // the donor rectangle alone has six
+    CHECK(emblem_chrome > 40);
     CHECK(emblem_dark > 0);
+}
+
+TEST_CASE(geometry, full_car_exterior_badges_plates_and_cabin_trim_are_clean) {
+    const drift::VehicleParams vp{};
+    const std::vector<gfx::Vertex> body = gfx::build_car_body(vp);
+    const gfx::IndexedMesh body_idx = gfx::build_car_body_indexed(vp);
+    const auto mat_of = [](const gfx::Vertex& v) { return static_cast<int>(v.mat + 0.5f); };
+
+    // Flat and indexed body builders must produce identical triangle counts.
+    CHECK(body.size() == body_idx.indices.size());
+
+    int body_emissive = 0;
+    int rear_center_chrome = 0;
+    int rear_rx7_chrome = 0;
+    int rear_plate_matte = 0;
+    int rear_plate_trim = 0;
+    int rear_plate_chrome = 0;
+    int rear_plate_blank_gloss = 0;
+    for (const gfx::Vertex& v : body) {
+        const int m = mat_of(v);
+        if (m == static_cast<int>(gfx::mat::Emissive)) ++body_emissive;
+        if (m == static_cast<int>(gfx::mat::Chrome) && v.px < -2.10f && v.py > 0.70f &&
+            v.py < 0.76f && std::abs(v.pz) < 0.045f) {
+            ++rear_center_chrome;
+        }
+        if (m == static_cast<int>(gfx::mat::Chrome) && v.px < -2.06f && v.py > 0.67f &&
+            v.py < 0.73f && v.pz > 0.24f && v.pz < 0.42f) {
+            ++rear_rx7_chrome;
+        }
+        if (v.px < -2.15f && v.py > 0.32f && v.py < 0.50f && std::abs(v.pz) < 0.16f) {
+            if (m == static_cast<int>(gfx::mat::Matte)) ++rear_plate_matte;
+            if (m == static_cast<int>(gfx::mat::Trim)) ++rear_plate_trim;
+            if (m == static_cast<int>(gfx::mat::Chrome)) ++rear_plate_chrome;
+            if (m == static_cast<int>(gfx::mat::GlossTrim)) ++rear_plate_blank_gloss;
+        }
+    }
+    CHECK_MSG(body_emissive == 0, "%d interior Emissive verts left in car body", body_emissive);
+    CHECK_MSG(rear_center_chrome > 40, "rear center emblem has only %d chrome verts",
+              rear_center_chrome);
+    CHECK_MSG(rear_rx7_chrome > 40, "rear RX-7 badge has only %d chrome verts", rear_rx7_chrome);
+    CHECK(rear_plate_matte > 50);       // off-white rear plate + green JDM FD3S lettering
+    CHECK(rear_plate_trim > 0);         // slim dark rear plate frame
+    CHECK(rear_plate_chrome > 20);      // right bolt + left JDM registration seal cap
+    CHECK_MSG(rear_plate_blank_gloss == 0, "%d blank GlossTrim rear plate verts left",
+              rear_plate_blank_gloss);
 }
 
 TEST_CASE(geometry, garage_overhead_signs_and_grates_respect_clearances) {
