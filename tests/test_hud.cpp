@@ -1,4 +1,5 @@
 // (8) HUD layout and indicator behaviour, built headlessly from the quad batch.
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <string>
