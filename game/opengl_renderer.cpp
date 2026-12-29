@@ -316,7 +316,7 @@ struct Renderer::Context {
         for (std::size_t i = 0; i < wheels.size(); ++i) {
             const bool front = i < 2;
             const bool right = i % 2 != 0;
-            wheels[i] = upload(build_wheel(static_cast<float>(car.wheel_radius), front ? 0.235f : 0.255f, right));
+            wheels[i] = upload(build_wheel(kVisualWheelRadius, front ? kFrontTireWidth : kRearTireWidth, right));
             calipers[i] = upload(build_brake_caliper(right, front));
         }
         if (check_error()) return true;

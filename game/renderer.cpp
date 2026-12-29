@@ -173,12 +173,12 @@ bool Renderer::init_device_and_resources(const drift::Garage& garage,
     glass_buf_ = upload_indexed(build_car_glass_indexed(car), glass_idx_, glass_count_);
     pod_buf_[0] = upload_indexed(build_headlight_pod_indexed(false), pod_idx_[0], pod_count_[0]);
     pod_buf_[1] = upload_indexed(build_headlight_pod_indexed(true), pod_idx_[1], pod_count_[1]);
-    const float r = static_cast<float>(car.wheel_radius);
-    // Cosmetic staggered 17" Type RS / Spirit R widths: 235 mm front, 255 mm rear.
-    wheel_buf_[0] = upload_static(build_wheel(r, 0.235f, false), wheel_count_[0]);
-    wheel_buf_[1] = upload_static(build_wheel(r, 0.235f, true), wheel_count_[1]);
-    wheel_buf_[2] = upload_static(build_wheel(r, 0.255f, false), wheel_count_[2]);
-    wheel_buf_[3] = upload_static(build_wheel(r, 0.255f, true), wheel_count_[3]);
+    const float r = kVisualWheelRadius;
+    // Staggered 17" widths calibrated to the 1995 FD3S fender clearances.
+    wheel_buf_[0] = upload_static(build_wheel(r, kFrontTireWidth, false), wheel_count_[0]);
+    wheel_buf_[1] = upload_static(build_wheel(r, kFrontTireWidth, true), wheel_count_[1]);
+    wheel_buf_[2] = upload_static(build_wheel(r, kRearTireWidth, false), wheel_count_[2]);
+    wheel_buf_[3] = upload_static(build_wheel(r, kRearTireWidth, true), wheel_count_[3]);
     caliper_buf_[0] = upload_static(build_brake_caliper(false, true), caliper_count_[0]);
     caliper_buf_[1] = upload_static(build_brake_caliper(true, true), caliper_count_[1]);
     caliper_buf_[2] = upload_static(build_brake_caliper(false, false), caliper_count_[2]);

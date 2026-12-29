@@ -50,21 +50,23 @@ struct Part {
 V3 to_glb(V3 p) { return {p.z, p.y, -p.x}; }
 
 std::vector<Part> build_parts(const drift::VehicleParams& vp) {
-    const float r = static_cast<float>(vp.wheel_radius);
+    const float r = gfx::kVisualWheelRadius;
+    const V3 body_lift{0.0f, gfx::kCarRideHeightOffset, 0.0f};
     std::vector<Part> parts;
-    parts.push_back({"body", gfx::build_car_body(vp)});
-    parts.push_back({"glass", gfx::build_car_glass(vp)});
-    const float hx = gfx::kHeadlightHingeX, hy = gfx::kHeadlightHingeY, hz = gfx::kHeadlightHingeZ;
+    parts.push_back({"body", gfx::build_car_body(vp), body_lift});
+    parts.push_back({"glass", gfx::build_car_glass(vp), body_lift});
+    const float hx = gfx::kHeadlightHingeX;
+    const float hy = gfx::kHeadlightHingeY + gfx::kCarRideHeightOffset;
+    const float hz = gfx::kHeadlightHingeZ;
     parts.push_back({"headlight_pod_left", gfx::build_headlight_pod(false), {hx, hy, -hz}});
     parts.push_back({"headlight_pod_right", gfx::build_headlight_pod(true), {hx, hy, hz}});
     constexpr const char* wheel_names[4] = {"wheel_fl", "wheel_fr", "wheel_rl", "wheel_rr"};
     constexpr const char* caliper_names[4] = {"caliper_fl", "caliper_fr", "caliper_rl", "caliper_rr"};
     for (std::size_t w = 0; w < 4; ++w) {
-        const drift::Vec2 o = vp.wheel_offset(w);
-        const V3 hub{static_cast<float>(o.x), r, static_cast<float>(-o.y)};
+        const V3 hub = gfx::visual_wheel_hub(vp, w);
         const bool outer_positive_z = (w % 2 == 1);
         const bool front = (w < 2);
-        const float width = front ? 0.235f : 0.255f;
+        const float width = front ? gfx::kFrontTireWidth : gfx::kRearTireWidth;
         parts.push_back({wheel_names[w], gfx::build_wheel(r, width, outer_positive_z), hub, true, r,
                          width});
         parts.push_back({caliper_names[w], gfx::build_brake_caliper(outer_positive_z, front), hub});
@@ -255,8 +257,8 @@ int main(int argc, char** argv) {
     json += "\"extras\":{\"source\":\"rx7drift car, as built by game/car_mesh.cpp\",";
     json += "\"frame\":\"Y-up, facing -Z, +X right; origin at the mid-wheelbase on the ground\",";
     json += "\"wheelbase\":" + num(static_cast<float>(vp.wheelbase)) + ",";
-    json += "\"track_front\":" + num(static_cast<float>(vp.track_front)) + ",";
-    json += "\"track_rear\":" + num(static_cast<float>(vp.track_rear)) + ",";
+    json += "\"track_front\":" + num(2.0f * gfx::kFrontWheelTrackHalf) + ",";
+    json += "\"track_rear\":" + num(2.0f * gfx::kRearWheelTrackHalf) + ",";
     json += "\"vertices\":" + std::to_string(total_verts) + ",";
     json += "\"triangles\":" + std::to_string(total_tris) + ",\"wheels\":[";
     for (std::size_t w = 0; w < 4; ++w) {
