@@ -32,8 +32,8 @@ static_assert(baked::kMatTaillight == static_cast<int>(mat::Taillight));
 static_assert(baked::kMatHeadLamp == static_cast<int>(mat::HeadLamp));
 static_assert(baked::kMatTrim == static_cast<int>(mat::Trim));
 static_assert(baked::kWheelbase > 2.4249f && baked::kWheelbase < 2.4251f);
-static_assert(kHeadlightHingeX == baked::kPodHinge[0] && kHeadlightHingeY == baked::kPodHinge[1] &&
-              kHeadlightHingeZ == baked::kPodHinge[2]);
+static_assert(kHeadlightHingeZ == baked::kPodHinge[2]);
+static_assert(kHeadlightHingeX > baked::kPodHinge[0] && kHeadlightHingeY < baked::kPodHinge[1]);
 static_assert(kCarNoseX == baked::kBoundsMax[0] && kCarTailX == baked::kBoundsMin[0]);
 constexpr bool exhaust_tips_match() {
     if (baked::kExhaustTipCount != kExhaustTipCount) return false;
@@ -89,6 +89,20 @@ std::vector<Vertex> unpack(const baked::Vertex (&verts)[N], const std::uint32_t 
         }
     }
     return out;
+}
+
+/// Re-centres baked pod vertices from the donor's top-rear seam origin (`baked::kPodHinge`)
+/// onto the internal bucket pivot (`kHeadlightHinge*`), preserving the exact closed-state
+/// flush fit while keeping the lower bezel and side cheeks grounded as the pod rotates open.
+void recenter_headlight_pod(std::vector<Vertex>& verts, bool right_side) {
+    const float dx = baked::kPodHinge[0] - kHeadlightHingeX;
+    const float dy = baked::kPodHinge[1] - kHeadlightHingeY;
+    const float dz = (right_side ? 1.0f : -1.0f) * (baked::kPodHinge[2] - kHeadlightHingeZ);
+    for (Vertex& v : verts) {
+        v.px += dx;
+        v.py += dy;
+        v.pz += dz;
+    }
 }
 
 /// Largest |z| among the baked paint vertices within 50 mm of (x, y) on the given side
@@ -288,7 +302,9 @@ IndexedMesh build_car_glass_indexed(const drift::VehicleParams& /*p*/) {
 }
 
 IndexedMesh build_headlight_pod_indexed(bool right_side) {
-    return unpack_indexed(baked::kPod, baked::kPodIndices, !right_side);
+    IndexedMesh out = unpack_indexed(baked::kPod, baked::kPodIndices, !right_side);
+    recenter_headlight_pod(out.vertices, right_side);
+    return out;
 }
 
 std::vector<Vertex> build_car_body(const drift::VehicleParams& /*p*/) {
@@ -307,18 +323,22 @@ std::vector<Vertex> build_car_glass(const drift::VehicleParams& /*p*/) {
 }
 
 std::vector<Vertex> build_headlight_pod(bool right_side) {
-    return unpack(baked::kPod, baked::kPodIndices, !right_side);
+    std::vector<Vertex> out = unpack(baked::kPod, baked::kPodIndices, !right_side);
+    recenter_headlight_pod(out, right_side);
+    return out;
 }
 
 std::string car_shape_shader_constants(bool glsl) {
     char buf[640];
     const char* qualifier = glsl ? "const" : "constant";
+    const float lens_cy = baked::kHeadlampLens[0] + (baked::kPodHinge[1] - kHeadlightHingeY);
+    const float lens_cz = baked::kHeadlampLens[1] + (baked::kPodHinge[2] - kHeadlightHingeZ);
     std::snprintf(buf, sizeof buf,
                   "%s int kTailLampCount = %d;\n"
                   "%s float2 kHeadlampLensCenter = float2(%.9g, %.9g);\n"
                   "%s float2 kHeadlampLensHalf = float2(%.9g, %.9g);\n",
                   qualifier, baked::kTailLampCount, qualifier,
-                  static_cast<double>(baked::kHeadlampLens[0]), static_cast<double>(baked::kHeadlampLens[1]),
+                  static_cast<double>(lens_cy), static_cast<double>(lens_cz),
                   qualifier, static_cast<double>(baked::kHeadlampLens[2]), static_cast<double>(baked::kHeadlampLens[3]));
     std::string out = buf;
     const char* arrays[] = {"kTailLampY", "kTailLampZ", "kTailLampR"};
@@ -457,7 +477,7 @@ std::vector<Vertex> build_wheel(float radius, float width, bool outer_positive_z
     const float hw = 0.5f * width;
     const float rim_r = 0.2159f;
     const int segs = 48;
-    const bool is_rear = width > 0.245f;
+    const bool is_rear = width > 0.5f * (kFrontTireWidth + kRearTireWidth);
 
     const float hw_tread = hw - 0.016f;
     const float hw_bead = hw - 0.005f;
@@ -604,7 +624,7 @@ std::vector<Vertex> build_wheel(float radius, float width, bool outer_positive_z
 std::vector<Vertex> build_brake_caliper(bool outer_positive_z, bool front) {
     MeshBuilder mb;
     const float s = outer_positive_z ? 1.0f : -1.0f;
-    const float hw = front ? 0.1175f : 0.1275f;
+    const float hw = 0.5f * (front ? kFrontTireWidth : kRearTireWidth);
     const float rot_front_z = hw - (front ? 0.068f : 0.074f);
     const float rot_thick = front ? 0.028f : 0.020f;
     const float rot_mid_z = rot_front_z - 0.5f * rot_thick;

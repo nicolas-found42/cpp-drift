@@ -1737,11 +1737,11 @@ public:
         glass_buf_ = upload_indexed(gfx::build_car_glass_indexed(vp), glass_idx_, glass_count_);
         pod_buf_[0] = upload_indexed(gfx::build_headlight_pod_indexed(false), pod_idx_[0], pod_count_[0]);
         pod_buf_[1] = upload_indexed(gfx::build_headlight_pod_indexed(true), pod_idx_[1], pod_count_[1]);
-        const float r = static_cast<float>(vp.wheel_radius);
-        wheel_buf_[0] = upload_static(gfx::build_wheel(r, 0.235f, false), wheel_count_[0]);
-        wheel_buf_[1] = upload_static(gfx::build_wheel(r, 0.235f, true), wheel_count_[1]);
-        wheel_buf_[2] = upload_static(gfx::build_wheel(r, 0.255f, false), wheel_count_[2]);
-        wheel_buf_[3] = upload_static(gfx::build_wheel(r, 0.255f, true), wheel_count_[3]);
+        const float r = gfx::kVisualWheelRadius;
+        wheel_buf_[0] = upload_static(gfx::build_wheel(r, gfx::kFrontTireWidth, false), wheel_count_[0]);
+        wheel_buf_[1] = upload_static(gfx::build_wheel(r, gfx::kFrontTireWidth, true), wheel_count_[1]);
+        wheel_buf_[2] = upload_static(gfx::build_wheel(r, gfx::kRearTireWidth, false), wheel_count_[2]);
+        wheel_buf_[3] = upload_static(gfx::build_wheel(r, gfx::kRearTireWidth, true), wheel_count_[3]);
         caliper_buf_[0] = upload_static(gfx::build_brake_caliper(false, true), caliper_count_[0]);
         caliper_buf_[1] = upload_static(gfx::build_brake_caliper(true, true), caliper_count_[1]);
         caliper_buf_[2] = upload_static(gfx::build_brake_caliper(false, false), caliper_count_[2]);
@@ -1796,18 +1796,20 @@ public:
         }
         if (std::abs(in.z) > 1e-4f) car_z = static_cast<double>(in.z);
 
-        // Subtle body pitch & roll from real G-force data
-        const float body_pitch = std::clamp(in.ax_g * 0.032f, -0.055f, 0.055f);
-        const float body_roll = std::clamp(-in.ay_g * 0.052f, -0.075f, 0.075f);
+        // Subtle body pitch & roll from real G-force data, matching the main game pose limits
+        const float body_pitch = std::clamp(in.ax_g * 9.81f * gfx::kCarPitchGain,
+                                            -gfx::kCarMaxVisualPitch, gfx::kCarMaxVisualPitch);
+        const float body_roll = std::clamp(-in.ay_g * 9.81f * gfx::kCarRollGain,
+                                           -gfx::kCarMaxVisualRoll, gfx::kCarMaxVisualRoll);
 
         const M4 car_ground =
             gfx::translate(gfx::from_plan(in.x, in.y, static_cast<float>(car_z))) *
             gfx::rotate_y(in.yaw) *
             gfx::rotate_z(static_cast<float>(road_pitch));
         const M4 car_body =
-            car_ground * gfx::translate({0.0f, 0.45f, 0.0f}) *
+            car_ground * gfx::translate({0.0f, gfx::kCarRollPivotY + gfx::kCarRideHeightOffset, 0.0f}) *
             gfx::rotate_x(body_roll) * gfx::rotate_z(body_pitch) *
-            gfx::translate({0.0f, -0.45f, 0.0f});
+            gfx::translate({0.0f, -gfx::kCarRollPivotY, 0.0f});
 
         // Compute actual 4 wheel contact points & slip intensities from replay data
         std::array<V3, 4> wheel_contacts{};
@@ -2028,12 +2030,9 @@ public:
             const float beta_rad = in.beta_deg * (3.14159265f / 180.0f);
             const float base_steer = std::clamp(-in.steer_stick * max_s + 0.18f * beta_rad, -max_s, max_s);
             for (std::size_t w = 0; w < 4; ++w) {
-                const drift::Vec2 off = vp.wheel_offset(w);
                 const bool front = w < 2;
                 const float sa = front ? base_steer : 0.0f;
-                const M4 hub = car_ground *
-                               gfx::translate({static_cast<float>(off.x), static_cast<float>(vp.wheel_radius),
-                                               static_cast<float>(-off.y)}) *
+                const M4 hub = car_ground * gfx::translate(gfx::visual_wheel_hub(vp, w)) *
                                gfx::rotate_y(sa);
                 draw_obj(wheel_buf_[w], nullptr, wheel_count_[w], hub * gfx::rotate_z(-in.wheel_spin), true);
                 draw_obj(caliper_buf_[w], nullptr, caliper_count_[w], hub, true);

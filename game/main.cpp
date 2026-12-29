@@ -119,12 +119,9 @@ M4 car_ground_matrix(const drift::CarState& car) {
            gfx::rotate_x(static_cast<float>(car.road_roll));
 }
 
-// Ground frame plus the cosmetic pitch and roll the body shell is drawn with.
+// Ground frame plus the factory ride-height lift and cosmetic pitch/roll the body shell is drawn with.
 M4 car_body_matrix(const drift::CarState& car, const M4& ground) {
-    const float pitch = std::clamp(static_cast<float>(car.accel_long) * 0.0045f, -0.05f, 0.05f);
-    const float roll = std::clamp(static_cast<float>(car.accel_lat) * 0.0065f, -0.07f, 0.07f);
-    return ground * gfx::translate({0, 0.45f, 0}) * gfx::rotate_x(roll) *
-           gfx::rotate_z(pitch) * gfx::translate({0, -0.45f, 0});
+    return gfx::car_body_transform(car, ground);
 }
 
 M4 car_body_matrix(const drift::CarState& car) {
@@ -176,7 +173,7 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
     const M4 car_ground_mat = precomputed_car_ground ? *precomputed_car_ground : car_ground_matrix(car);
     const V3 car_pos = gfx::from_plan(car.pos.x, car.pos.y, static_cast<float>(car.pos_z));
     const V3 fwd = gfx::normalize(car_ground_mat.transform_dir({1.0f, 0.0f, 0.0f}));
-    const V3 nose = car_ground_mat.transform_point({gfx::kCarNoseX, 0.62f, 0.0f});
+    const V3 nose = car_ground_mat.transform_point({gfx::kCarNoseX, 0.62f + gfx::kCarRideHeightOffset, 0.0f});
     rf.frame.head_pos[0] = nose.x;
     rf.frame.head_pos[1] = nose.y;
     rf.frame.head_pos[2] = nose.z;
@@ -287,9 +284,7 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
         gfx::rotate_z(pod_angle);
     const bool has_ack = std::abs(car.front_steer[0]) > 1e-9 || std::abs(car.front_steer[1]) > 1e-9;
     for (std::size_t w = 0; w < 4; ++w) {
-        const drift::Vec2 o = vp.wheel_offset(w);
-        const V3 wp{static_cast<float>(o.x), static_cast<float>(vp.wheel_radius),
-                    static_cast<float>(-o.y)};
+        const V3 wp = gfx::visual_wheel_hub(vp, w);
         const double fs = has_ack ? car.front_steer[w] : car.steer_angle;
         const float steer = w < 2 ? static_cast<float>(fs) : 0.0f;
         const M4 hub = rf.car_ground * gfx::translate(wp) * gfx::rotate_y(steer);

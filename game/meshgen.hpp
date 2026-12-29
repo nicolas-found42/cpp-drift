@@ -1,6 +1,7 @@
 // meshgen.hpp — geometry: the baked RX-7 wireframe, procedural wheels, the garage, decals.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <string>
@@ -52,11 +53,50 @@ inline constexpr float LampGlass = 25.0f;
 }  // namespace mat
 
 /// Shared pop-up headlight hinge pivot in car-local metres (+X forward, +Y up, +/-Z right/left):
-/// the rear edge of the baked lid, where the pod turns (baked::kPodHinge).
-inline constexpr float kHeadlightHingeX = 1.5172f;
-inline constexpr float kHeadlightHingeY = 0.6743f;
+/// internal bucket pivot beneath the sloping fender skin so the lower bezel and painted side
+/// cheeks stay seated inside the fixed pocket across the full swing (0 -> kHeadlightOpenRad)
+/// instead of lifting into mid-air above the cutout rim.
+inline constexpr float kHeadlightHingeX = 1.5780f;
+inline constexpr float kHeadlightHingeY = 0.6240f;
 inline constexpr float kHeadlightHingeZ = 0.5933f;
-inline constexpr float kHeadlightOpenRad = 1.00f;
+inline constexpr float kHeadlightOpenRad = 0.855f;
+
+/// Visual body ride-height lift and chassis pitch/roll limits (car-local metres / radians).
+/// Physics stays unchanged; lifting the donor '95 shell by 38 mm restores stock 1995 FD3S roof
+/// height (1.229 m vs 1.230 m factory spec) and fender-arch clearance while leaving car-local
+/// shader coordinates (`fd3s_car_ao`, lamps, badges) untouched.
+inline constexpr float kCarRideHeightOffset = 0.038f;
+inline constexpr float kCarRollPivotY = 0.45f;
+inline constexpr float kCarPitchGain = 0.0022f;
+inline constexpr float kCarMaxVisualPitch = 0.022f;
+inline constexpr float kCarRollGain = 0.0030f;
+inline constexpr float kCarMaxVisualRoll = 0.030f;
+
+/// Visual wheel dimensions and half-tracks (m), calibrated to the 1995 FD3S exterior corpus so
+/// steered front tires and loaded rears clear the rolled fender lips at full lock and dive/roll.
+inline constexpr float kVisualWheelRadius = 0.314f;
+inline constexpr float kFrontTireWidth = 0.225f;
+inline constexpr float kRearTireWidth = 0.245f;
+inline constexpr float kFrontWheelTrackHalf = 0.702f;
+inline constexpr float kRearWheelTrackHalf = 0.715f;
+
+/// Visual car-body transform: ground frame + factory ride-height lift + cosmetic pitch/roll.
+inline M4 car_body_transform(const drift::CarState& car, const M4& ground) {
+    const float pitch = std::clamp(static_cast<float>(car.accel_long) * kCarPitchGain,
+                                   -kCarMaxVisualPitch, kCarMaxVisualPitch);
+    const float roll = std::clamp(static_cast<float>(car.accel_lat) * kCarRollGain,
+                                  -kCarMaxVisualRoll, kCarMaxVisualRoll);
+    return ground * translate({0.0f, kCarRollPivotY + kCarRideHeightOffset, 0.0f}) *
+           rotate_x(roll) * rotate_z(pitch) * translate({0.0f, -kCarRollPivotY, 0.0f});
+}
+
+/// Visual wheel hub centre in ground-relative car-local coordinates (+X forward, +Y up, +Z right).
+inline V3 visual_wheel_hub(const drift::VehicleParams& vp, std::size_t wheel_index) {
+    const drift::Vec2 o = vp.wheel_offset(wheel_index);
+    const float half_track = wheel_index < 2 ? kFrontWheelTrackHalf : kRearWheelTrackHalf;
+    const float side = (wheel_index % 2 == 1) ? 1.0f : -1.0f;
+    return {static_cast<float>(o.x), kVisualWheelRadius, side * half_track};
+}
 
 /// Extents of the baked body along X (baked::kBoundsMax[0], kBoundsMin[0]): nose and tail tips.
 inline constexpr float kCarNoseX = 2.0070f;

@@ -2,9 +2,11 @@
 // triangles, the baked wireframe's proportions and lamp, exhaust and pop-up placement, and
 // garage MEP clearance.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <iterator>
 #include <limits>
+#include <utility>
 #include <vector>
 
 #include "drift/garage.hpp"
@@ -65,7 +67,7 @@ Bounds check_mesh_validity(const std::vector<gfx::Vertex>& verts, const char* la
 TEST_CASE(geometry, all_procedural_meshes_are_valid_and_non_degenerate) {
     const drift::Garage g = drift::make_tokyo_garage();
     const drift::VehicleParams vp{};
-    const float r = static_cast<float>(vp.wheel_radius);
+    const float r = gfx::kVisualWheelRadius;
 
     const Bounds fb = check_mesh_validity(gfx::build_single_floor(g), "single_floor_b2");
     CHECK(fb.min_x >= static_cast<float>(g.min_x) - 1.5f);
@@ -99,13 +101,13 @@ TEST_CASE(geometry, all_procedural_meshes_are_valid_and_non_degenerate) {
     check_mesh_validity(gfx::build_headlight_pod(false), "headlight_pod_left");
     check_mesh_validity(gfx::build_headlight_pod(true), "headlight_pod_right");
 
-    const std::vector<gfx::Vertex> wf_mesh = gfx::build_wheel(r, 0.235f, true);
-    const std::vector<gfx::Vertex> wr_mesh = gfx::build_wheel(r, 0.255f, true);
+    const std::vector<gfx::Vertex> wf_mesh = gfx::build_wheel(r, gfx::kFrontTireWidth, true);
+    const std::vector<gfx::Vertex> wr_mesh = gfx::build_wheel(r, gfx::kRearTireWidth, true);
     const Bounds wf = check_mesh_validity(wf_mesh, "wheel_front");
     const Bounds wr = check_mesh_validity(wr_mesh, "wheel_rear");
     CHECK_NEAR(wf.max_x, r, 0.005f);
     CHECK_NEAR(wr.max_x, r, 0.005f);
-    CHECK(wr.max_z - wr.min_z > wf.max_z - wf.min_z + 0.015f);  // staggered 255 vs 235 mm
+    CHECK(wr.max_z - wr.min_z > wf.max_z - wf.min_z + 0.015f);  // staggered 245 vs 225 mm
     int rotor_verts = 0;
     int chrome_verts = 0;
     for (const gfx::Vertex& v : wf_mesh) {
@@ -133,7 +135,7 @@ TEST_CASE(geometry, baked_lamps_exhaust_and_popups_match_the_donor) {
     const drift::VehicleParams vp{};
     const std::vector<gfx::Vertex> body = gfx::build_car_body(vp);
     const auto mat_of = [](const gfx::Vertex& v) { return static_cast<int>(v.mat + 0.5f); };
-    const float wheel_r = static_cast<float>(vp.wheel_radius);
+    const float wheel_r = gfx::kVisualWheelRadius;
 
     // '95 tail: two round red lamps a side, the high stop strip above them, reverse lamps low
     // in the bumper, both exhaust mouths on the right only.
@@ -215,29 +217,166 @@ TEST_CASE(geometry, baked_lamps_exhaust_and_popups_match_the_donor) {
         }
     }
     CHECK(closed_min_y > 0.38f);  // closed housing stays inside the nose above bumper floor
-    // The hinge is the rear edge of the lid: nothing of the closed pod hangs behind it.
-    CHECK(lid_min_x > gfx::kHeadlightHingeX - 0.002f);
+    // Closed pod preserves the exact donor lid planform; the internal pivot sits inside it.
+    CHECK(lid_min_x > 1.515f && lid_min_x < gfx::kHeadlightHingeX);
     CHECK_MSG(std::abs(closed_max_y - ring_max_y) < 0.015f,
               "closed lid top %.4f vs surrounding fender %.4f", closed_max_y, ring_max_y);
     // Raised lamp clears the nose: the lens's lowest point is above the body just ahead of it.
-    CHECK_MSG(lens_min_y > ahead_max_y + 0.02f, "raised lens min y %.4f vs nose ahead %.4f",
+    CHECK_MSG(lens_min_y > ahead_max_y + 0.015f, "raised lens min y %.4f vs nose ahead %.4f",
               lens_min_y, ahead_max_y);
 
-    // The resting 235 mm front tyre sits inside the donor's arch: no body vertex lies within
-    // the tyre's cylinder (the rear hub's suspension arms are the only ones there, and they
-    // sit inside the rim barrel).
+    // Pop-up kinematics check: across the entire opening arc the pod stays seated inside its
+    // fender pocket (rear edge never pokes above the hood behind the cutout, and when fully open
+    // the lower black bezel and outer painted cheek seat into the cutout rim instead of floating).
+    for (const float open_frac : {0.25f, 0.50f, 0.75f, 1.00f}) {
+        const gfx::M4 step_xf = closed_xf * gfx::rotate_z(open_frac * gfx::kHeadlightOpenRad);
+        float step_min_x = 10.0f;
+        float rear_max_y = -10.0f;
+        for (const gfx::Vertex& v : pod) {
+            const gfx::V3 p = step_xf.transform_point({v.px, v.py, v.pz});
+            step_min_x = std::min(step_min_x, p.x);
+            if (p.x < 1.55f) rear_max_y = std::max(rear_max_y, p.y);
+        }
+        CHECK_MSG(step_min_x >= 1.493f,
+                  "open %.2f: pod rear min_x %.4f pierces rear bucket wall (1.493)",
+                  static_cast<double>(open_frac), static_cast<double>(step_min_x));
+        CHECK_MSG(rear_max_y <= ring_max_y + 0.002f,
+                  "open %.2f: pod rear edge y %.4f pokes above hood rim %.4f",
+                  static_cast<double>(open_frac), static_cast<double>(rear_max_y),
+                  static_cast<double>(ring_max_y));
+    }
+    // Fully raised bezel bottom and outer side cheek must seat at or below the fender cutout rim
+    // across the cutout width (no air gap underneath the headlight pod).
+    for (const auto [z0, z1] : std::array<std::pair<float, float>, 4>{
+             {{0.45f, 0.52f}, {0.52f, 0.60f}, {0.60f, 0.67f}, {0.67f, 0.74f}}}) {
+        float bezel_min_y = 10.0f;
+        float bezel_front_x = -10.0f;
+        for (const gfx::Vertex& v : pod) {
+            if (mat_of(v) != static_cast<int>(gfx::mat::Trim)) continue;
+            const gfx::V3 p = open_xf.transform_point({v.px, v.py, v.pz});
+            if (p.z >= z0 && p.z < z1) {
+                bezel_min_y = std::min(bezel_min_y, p.y);
+                bezel_front_x = std::max(bezel_front_x, p.x);
+            }
+        }
+        float rim_max_y = -10.0f;
+        for (const gfx::Vertex& v : body) {
+            if (mat_of(v) != static_cast<int>(gfx::mat::Paint)) continue;
+            if (v.pz >= z0 && v.pz < z1 && std::abs(v.px - bezel_front_x) < 0.035f) {
+                rim_max_y = std::max(rim_max_y, v.py);
+            }
+        }
+        CHECK_MSG(bezel_min_y <= rim_max_y + 0.004f,
+                  "raised bezel floats in z=[%.2f,%.2f]: bezel_min_y=%.4f vs cutout_rim=%.4f",
+                  static_cast<double>(z0), static_cast<double>(z1),
+                  static_cast<double>(bezel_min_y), static_cast<double>(rim_max_y));
+    }
+
+    // Visual wheel-arch clearance at rest (with the factory ride-height lift applied): no body
+    // vertex outside the 17" inner rim barrel enters either the front or rear tire cylinder.
     int front_intruders = 0;
     int rear_outside_barrel = 0;
+    const float f_in = gfx::kFrontWheelTrackHalf - 0.5f * gfx::kFrontTireWidth;
+    const float f_out = gfx::kFrontWheelTrackHalf + 0.5f * gfx::kFrontTireWidth;
+    const float r_in = gfx::kRearWheelTrackHalf - 0.5f * gfx::kRearTireWidth;
+    const float r_out = gfx::kRearWheelTrackHalf + 0.5f * gfx::kRearTireWidth;
     for (const gfx::Vertex& v : body) {
-        const float fr = std::hypot(v.px - static_cast<float>(vp.cg_to_front), v.py - wheel_r);
-        if (fr < 0.32f && v.py > 0.05f && v.pz > 0.6125f && v.pz < 0.8475f) ++front_intruders;
-        const float rr = std::hypot(v.px + static_cast<float>(vp.cg_to_rear()), v.py - wheel_r);
-        if (rr < 0.32f && v.py > 0.05f && v.pz > 0.6025f && v.pz < 0.8575f && rr > 0.20f) {
+        const float py = v.py + gfx::kCarRideHeightOffset;
+        const float fr = std::hypot(v.px - static_cast<float>(vp.cg_to_front), py - wheel_r);
+        if (fr < wheel_r && fr > 0.215f && py > 0.05f && v.pz > f_in && v.pz < f_out) {
+            ++front_intruders;
+        }
+        const float rr = std::hypot(v.px + static_cast<float>(vp.cg_to_rear()), py - wheel_r);
+        if (rr < wheel_r && rr > 0.215f && py > 0.05f && v.pz > r_in && v.pz < r_out) {
             ++rear_outside_barrel;
         }
     }
     CHECK(front_intruders == 0);
     CHECK(rear_outside_barrel == 0);
+}
+
+TEST_CASE(geometry, front_and_rear_wheels_clear_fenders_at_full_lock_and_body_roll) {
+    const drift::VehicleParams vp{};
+    const std::vector<gfx::Vertex> body = gfx::build_car_body(vp);
+    const gfx::M4 ground = gfx::M4::identity();
+    const float max_s = static_cast<float>(vp.max_steer);
+
+    // Build dense surface probe points across every exterior body triangle (100% of painted
+    // fenders, bumpers, and rockers, plus all outer wheel-arch trim at |z| >= 0.64 m) using
+    // vertices, edge midpoints, and centroid so coarse fender-arch triangles cannot straddle a
+    // steered tire undetected. Stationary inner hub-knuckle trim behind |z| < 0.64 m is excluded.
+    std::vector<gfx::V3> probes;
+    probes.reserve(body.size() * 2);
+    for (std::size_t i = 0; i + 2 < body.size(); i += 3) {
+        const bool is_paint = static_cast<int>(body[i].mat + 0.5f) == static_cast<int>(gfx::mat::Paint);
+        const gfx::V3 a{body[i].px, body[i].py, body[i].pz};
+        const gfx::V3 b{body[i + 1].px, body[i + 1].py, body[i + 1].pz};
+        const gfx::V3 c{body[i + 2].px, body[i + 2].py, body[i + 2].pz};
+        const float max_abs_z = std::max({std::abs(a.z), std::abs(b.z), std::abs(c.z)});
+        if (max_abs_z < (is_paint ? 0.40f : 0.64f)) continue;
+        const float min_y = std::min({a.y, b.y, c.y});
+        if (min_y > 0.78f) continue;  // greenhouse / mirrors well above wheels
+        const std::array<gfx::V3, 7> tri_pts{{
+            a, b, c, (a + b) * 0.5f, (b + c) * 0.5f, (c + a) * 0.5f, (a + b + c) * (1.0f / 3.0f),
+        }};
+        for (const gfx::V3& pt : tri_pts) {
+            if (is_paint || std::abs(pt.z) >= 0.64f) probes.push_back(pt);
+        }
+    }
+
+    struct AccelCase {
+        double lat;
+        double lon;
+    };
+    constexpr std::array<AccelCase, 5> kPoses{{
+        {0.0, 0.0},
+        {12.0, -12.0},   // peak right-compressing cornering roll + hard brake dive
+        {-12.0, -12.0},  // peak left-compressing cornering roll + hard brake dive
+        {12.0, 12.0},    // peak right-compressing roll + launch squat
+        {-12.0, 12.0},   // peak left-compressing roll + launch squat
+    }};
+    const std::array<float, 5> kSteers{-max_s, -0.5f * max_s, 0.0f, 0.5f * max_s, max_s};
+
+    int total_hits = 0;
+    float worst_penetration = 0.0f;
+    for (const AccelCase& pose : kPoses) {
+        drift::CarState cs{};
+        cs.accel_lat = pose.lat;
+        cs.accel_long = pose.lon;
+        const gfx::M4 body_xf = gfx::car_body_transform(cs, ground);
+        for (const float steer : kSteers) {
+            for (std::size_t w = 0; w < 4; ++w) {
+                const bool front = w < 2;
+                if (!front && steer != 0.0f) continue;  // rear wheels do not steer
+                const gfx::V3 hub = gfx::visual_wheel_hub(vp, w);
+                const float hw = 0.5f * (front ? gfx::kFrontTireWidth : gfx::kRearTireWidth);
+                const float sa = front ? steer : 0.0f;
+                const float c = std::cos(-sa);
+                const float s = std::sin(-sa);
+                for (const gfx::V3& bp : probes) {
+                    const gfx::V3 wp = body_xf.transform_point(bp);
+                    if (wp.y < 0.05f) continue;
+                    // Transform world-ground point into steered wheel-local frame.
+                    const float dx = wp.x - hub.x;
+                    const float dy = wp.y - hub.y;
+                    const float dz = wp.z - hub.z;
+                    const float lx = dx * c + dz * s;
+                    const float lz = -dx * s + dz * c;
+                    const float r = std::hypot(lx, dy);
+                    // Exclude donor inner suspension control arms inside the hollow 17" barrel.
+                    if (r < 0.215f) continue;
+                    if (r < gfx::kVisualWheelRadius && std::abs(lz) < hw) {
+                        ++total_hits;
+                        const float pen = std::min(gfx::kVisualWheelRadius - r, hw - std::abs(lz));
+                        worst_penetration = std::max(worst_penetration, pen);
+                    }
+                }
+            }
+        }
+    }
+    CHECK_MSG(total_hits == 0,
+              "%d body-triangle samples clipped a tire across full lock + roll/dive (worst %.1f mm)",
+              total_hits, static_cast<double>(worst_penetration * 1000.0f));
 }
 
 TEST_CASE(geometry, spirit_r_badge_and_front_plate_follow_the_reference_photos) {

@@ -540,6 +540,7 @@ float4 shade_scene(VOut surface, RX7_FRAME(fu)) {
     bool pure_emissive = false;
 
     float car_ao_mul = 1.0;
+    float direct_ao = 1.0;
 
     if (m == 1 || m == 9) {  // epoxy-sealed concrete slab / worn floor paint
         is_garage = true;
@@ -823,6 +824,12 @@ float4 shade_scene(VOut surface, RX7_FRAME(fu)) {
             base = rubber_base * (1.0 - 0.58 * tread_cut) + float3(0.022, 0.024, 0.027) * sidewall_mod;
             roughness = mix(0.66, 0.78, is_tread) + 0.12 * tread_cut;
             env_scale = mix(0.20, 0.14, is_tread);
+            // The fender arch overhangs the upper tire tread, shielding it from overhead tubes.
+            RX7_LOCAL float arch_occl =
+                smoothstep(0.36, 0.56, P.y - floor_y) * smoothstep(0.05, 0.55, N.y);
+            car_ao_mul *= 1.0 - 0.80 * arch_occl;
+            direct_ao *= 1.0 - 0.86 * arch_occl;
+            env_scale *= 1.0 - 0.85 * arch_occl;
         } else {
             roughness = 0.84;
             env_scale = 0.18;
@@ -873,6 +880,16 @@ float4 shade_scene(VOut surface, RX7_FRAME(fu)) {
         if (surface.local_pos.y > 0.11) {
             car_ao_mul = fd3s_car_ao(surface.local_pos, N);
         }
+        // Inner wheelhouse splash liners are recessed and matte, never reflecting floor stripes.
+        RX7_LOCAL float well_x = abs(abs(surface.local_pos.x) - 1.2125);
+        RX7_LOCAL float well_z = abs(surface.local_pos.z);
+        if (well_x < 0.35 && surface.local_pos.y > 0.12 && surface.local_pos.y < 0.63 &&
+            well_z > 0.38 && well_z < 0.83) {
+            roughness = 0.84;
+            env_scale = 0.04;
+            car_ao_mul *= 0.25;
+            direct_ao *= 0.25;
+        }
     } else if (m == 15) {  // glossy smoked acrylic (tail fascia garnish, mirror lens)
         roughness = 0.12;
         clearcoat = 0.85;
@@ -905,7 +922,8 @@ float4 shade_scene(VOut surface, RX7_FRAME(fu)) {
             : mix(float3(0.095, 0.103, 0.114), float3(0.125, 0.132, 0.142), N.y * 0.5 + 0.5);
         RX7_LOCAL float ao = is_garage ? garage_ao(P, N, open_air, floor_y, ceil_h)
             : (mix(0.68, 1.0, smoothstep(0.08, 0.55, P.y - floor_y)) * car_ao_mul);
-        float3 diff_acc = (c_diff / kPi) * (hemi * ao * 2.9);
+        RX7_LOCAL float3 amb_acc = (c_diff / kPi) * (hemi * ao * 2.9);
+        float3 diff_acc = float3(0.0);
         float3 spec_acc = float3(0.0);
 
         // 20 nearest 1.2 m tube area lights, each with its own tint (see light_rgb in main.cpp).
@@ -914,6 +932,8 @@ float4 shade_scene(VOut surface, RX7_FRAME(fu)) {
             eval_tube_light(P, N, V, R_surf, fu.lights[i].xyz, fu.lights[i].w, fu.light_colors[i].rgb,
                             c_diff, f0, alpha, clearcoat, cc_alpha, diff_acc, spec_acc);
         }
+        diff_acc = amb_acc + diff_acc * direct_ao;
+        spec_acc *= direct_ao;
 
         // Forward headlight beam (dual-lamp spread from nose; never back-lights the nose itself).
         if (fu.head_pos.w > 0.05) {
