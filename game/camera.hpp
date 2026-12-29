@@ -40,12 +40,22 @@ public:
     void add_shake(float s) { shake_ = std::min(1.0f, shake_ + s); }
 
     void update(float dt, const drift::CarState& c, const drift::Garage& g) {
-        const V3 car = gfx::from_plan(c.pos.x, c.pos.y, 0.0f);
-        const V3 fwd{static_cast<float>(std::cos(c.yaw)), 0.0f, static_cast<float>(-std::sin(c.yaw))};
+        const float car_y = static_cast<float>(c.pos_z);
+        const V3 car = gfx::from_plan(c.pos.x, c.pos.y, car_y);
+        const float cp = static_cast<float>(std::cos(c.road_pitch));
+        const float sp = static_cast<float>(std::sin(c.road_pitch));
+        const V3 fwd{static_cast<float>(std::cos(c.yaw)) * cp, sp,
+                     static_cast<float>(-std::sin(c.yaw)) * cp};
         const float speed = static_cast<float>(drift::length(c.vel));
         V3 travel = fwd;
         if (speed > 2.0f) {
-            travel = gfx::normalize(V3{static_cast<float>(c.vel.x), 0.0f, static_cast<float>(-c.vel.y)});
+            const float vy_plan = static_cast<float>(c.vel.y);
+            const float vx_plan = static_cast<float>(c.vel.x);
+            const drift::ParkingTower* tw = g.parking_tower();
+            const float road_vy = (tw != nullptr && c.ramp_index >= 0)
+                                      ? static_cast<float>(tw->surface_at(c.pos, c.floor_index, c.ramp_index).dz_dy * vy_plan)
+                                      : 0.0f;
+            travel = gfx::normalize(V3{vx_plan, road_vy, -vy_plan});
             if (gfx::dot(travel, fwd) < -0.2f) travel = fwd;  // reversing: stay behind the car
         }
         V3 desired_pos;
@@ -96,11 +106,15 @@ public:
             }
             case Tv:
             default: {
-                // Nearest of a ring of fixed security-camera spots, with hysteresis.
-                static const std::array<V3, 10> spots{{{-38, 2.5f, 22}, {-12, 2.5f, 22}, {12, 2.5f, 22},
-                                                       {38, 2.5f, 22}, {38, 2.5f, -22}, {12, 2.5f, -22},
-                                                       {-12, 2.5f, -22}, {-38, 2.5f, -22}, {0, 2.5f, 7},
-                                                       {0, 2.5f, -7}}};
+                // Nearest of a ring of fixed security-camera spots on the active floor, with hysteresis.
+                const float tv_y = static_cast<float>(g.base_z) + 2.5f;
+                const float rx = std::max(8.0f, static_cast<float>(g.max_x) - 8.0f);
+                const float rz = std::max(8.0f, static_cast<float>(g.max_y) - 8.0f);
+                const std::array<V3, 10> spots{{{ -rx, tv_y,  rz}, {-0.35f * rx, tv_y,  rz},
+                                                { 0.35f * rx, tv_y,  rz}, { rx, tv_y,  rz},
+                                                { rx, tv_y, -rz}, { 0.35f * rx, tv_y, -rz},
+                                                {-0.35f * rx, tv_y, -rz}, {-rx, tv_y, -rz},
+                                                {0.0f, tv_y, 0.3f * rz}, {0.0f, tv_y, -0.3f * rz}}};
                 std::size_t best = tv_spot_;
                 float best_d = gfx::length(spots[tv_spot_] - car) - 4.0f;
                 for (std::size_t i = 0; i < spots.size(); ++i) {
@@ -122,8 +136,8 @@ public:
             pos_ = gfx::lerp(pos_, desired_pos, 1.0f - std::exp(-k_pos * dt));
             look_ = gfx::lerp(look_, desired_look, 1.0f - std::exp(-k_look * dt));
         }
-        constrain(g);
-        if (mode_ == Chase || mode_ == Low || mode_ == Wide) {
+        constrain(g, c);
+        if ((mode_ == Chase || mode_ == Low || mode_ == Wide) && c.ramp_index < 0) {
             // A pillar between the lens and the car: move in along the sight line to just in front
             // of it, keeping the lens height.
             const float f = sight_fraction(g, look_, pos_, kSightPad);
@@ -213,8 +227,25 @@ public:
     }
 
 private:
-    void constrain(const drift::Garage& g) {
-        pos_.y = std::clamp(pos_.y, 0.45f, 2.6f);  // under the 2.75 m beams
+    void constrain(const drift::Garage& g, const drift::CarState& c) {
+        float road_y = static_cast<float>(g.base_z);
+        float max_h = 2.6f;  // under the 2.75 m beams on B2F (and safe headroom on every floor)
+        if (const drift::ParkingTower* tw = g.parking_tower();
+            tw != nullptr && c.ramp_index >= 0 &&
+            static_cast<std::size_t>(c.ramp_index) < tw->ramps.size()) {
+            const drift::Ramp& r = tw->ramps[static_cast<std::size_t>(c.ramp_index)];
+            pos_.x = std::clamp(pos_.x, static_cast<float>(r.min_x) + 0.35f,
+                                static_cast<float>(r.max_x) - 0.35f);
+            pos_.z = std::clamp(pos_.z, static_cast<float>(-g.max_y) + 0.35f,
+                                static_cast<float>(-g.min_y) - 0.35f);
+            double rz = c.pos_z;
+            double dz_dy = 0.0;
+            r.sample(-static_cast<double>(pos_.z), rz, dz_dy);
+            road_y = static_cast<float>(rz);
+            pos_.y = std::clamp(pos_.y, road_y + 0.45f, road_y + max_h);
+            return;
+        }
+        pos_.y = std::clamp(pos_.y, road_y + 0.45f, road_y + max_h);
         pos_.x = std::clamp(pos_.x, static_cast<float>(g.min_x) + 0.35f, static_cast<float>(g.max_x) - 0.35f);
         pos_.z = std::clamp(pos_.z, static_cast<float>(-g.max_y) + 0.35f, static_cast<float>(-g.min_y) - 0.35f);
         for (const drift::Obstacle& o : g.obstacles) {

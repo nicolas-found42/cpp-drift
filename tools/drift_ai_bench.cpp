@@ -1,7 +1,8 @@
 // Headless, muted evaluator for the trained drift AI policy.
 // Runs strictly through the legal 30 Hz 16-bit gamepad ControllerInput pipeline from genuine
 // Simulation::reset() on every course (zero SDL, zero audio, zero window dependencies).
-// Usage: drift_ai_bench [--seconds S] [--csv] [--baseline]
+// Usage: drift_ai_bench [--seconds S] [--csv] [--baseline] [--trace-json COURSE_IDX]
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -9,6 +10,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <string_view>
+
+#include <unordered_set>
 
 #include "drift/drift_ai.hpp"
 
@@ -27,9 +30,21 @@ AiEvalMetrics run_scripted_baseline(const Garage& garage, double duration_s) noe
         std::max(1, static_cast<int>(std::llround(std::max(duration_s, 0.0) * Simulation::kHz)));
     int drift_ticks = 0;
     int clip_ticks = 0;
+    int circle_ticks = 0;
     int scrape_ticks = 0;
     double speed_sum = 0.0;
     double drift_beta_sum = 0.0;
+    double min_x = sim.state().pos.x, max_x = sim.state().pos.x;
+    double min_y = sim.state().pos.y, max_y = sim.state().pos.y;
+    std::uint32_t floor_mask = 1u << static_cast<unsigned>(std::clamp(sim.state().floor_index, 0, 15));
+    int prev_floor = sim.state().floor_index;
+    std::unordered_set<std::int64_t> cells;
+    auto cell_key = [](int fl, Vec2 p) noexcept -> std::int64_t {
+        const auto cx = static_cast<std::int64_t>(std::floor(p.x / 10.0));
+        const auto cy = static_cast<std::int64_t>(std::floor(p.y / 10.0));
+        return (static_cast<std::int64_t>(fl) << 40) ^ ((cx & 0xFFFFFLL) << 20) ^ (cy & 0xFFFFFLL);
+    };
+    cells.insert(cell_key(sim.state().floor_index, sim.state().pos));
     ControlInput held{};
 
     for (int t = 0; t < total_ticks; ++t) {
@@ -57,8 +72,19 @@ AiEvalMetrics run_scripted_baseline(const Garage& garage, double duration_s) noe
         const DriftScore& sc = sim.score();
         const CarState& st = sim.state();
         speed_sum += length(st.vel);
+        min_x = std::min(min_x, st.pos.x);
+        max_x = std::max(max_x, st.pos.x);
+        min_y = std::min(min_y, st.pos.y);
+        max_y = std::max(max_y, st.pos.y);
+        if (st.floor_index != prev_floor) {
+            ++m.floor_changes;
+            prev_floor = st.floor_index;
+        }
+        floor_mask |= 1u << static_cast<unsigned>(std::clamp(st.floor_index, 0, 15));
+        if ((t & 31) == 0) cells.insert(cell_key(st.floor_index, st.pos));
         if (st.gear > m.max_gear) m.max_gear = st.gear;
         if (sc.multiplier > m.max_multiplier) m.max_multiplier = sc.multiplier;
+        if (sc.links > m.links) m.links = sc.links;
         if (sc.combo > m.best_combo) m.best_combo = sc.combo;
         if (sc.best_combo > m.best_combo) m.best_combo = sc.best_combo;
         if (sc.drifting) {
@@ -66,12 +92,13 @@ AiEvalMetrics run_scripted_baseline(const Garage& garage, double duration_s) noe
             drift_beta_sum += sc.angle_deg;
         }
         if (sc.near_pillar) ++clip_ticks;
+        if (sc.circling) ++circle_ticks;
         if (sc.scraping) ++scrape_ticks;
         if (prev_combo > 0.0 && sc.combo == 0.0 && sc.total <= m.banked_score + 1e-9) {
             ++m.impacts;
         } else if (prev_combo == 0.0 &&
                    sim.last_impact_impulse() >
-                       sim.params().mass * garage.combo_crash_speed * 0.5) {
+                       sim.params().mass * sim.garage().combo_crash_speed * 0.5) {
             ++m.impacts;
         }
         m.banked_score = sc.total;
@@ -86,9 +113,17 @@ AiEvalMetrics run_scripted_baseline(const Garage& garage, double duration_s) noe
     m.points_per_second = (actual_s > 0.0) ? (m.total_score / actual_s) : 0.0;
     m.drift_fraction = static_cast<double>(drift_ticks) / static_cast<double>(total_ticks);
     m.clip_fraction = static_cast<double>(clip_ticks) / static_cast<double>(total_ticks);
+    m.circle_fraction = static_cast<double>(circle_ticks) / static_cast<double>(total_ticks);
     m.scrape_fraction = static_cast<double>(scrape_ticks) / static_cast<double>(total_ticks);
     m.mean_speed_ms = speed_sum / static_cast<double>(total_ticks);
     m.mean_beta_deg = (drift_ticks > 0) ? (drift_beta_sum / static_cast<double>(drift_ticks)) : 0.0;
+    m.spatial_span_m = std::hypot(max_x - min_x, max_y - min_y);
+    m.unique_cells = static_cast<int>(cells.size());
+    int fl_cnt = 0;
+    for (unsigned b = 0; b < 16; ++b) {
+        if ((floor_mask & (1u << b)) != 0u) ++fl_cnt;
+    }
+    m.floors_visited = std::max(1, fl_cnt);
     return m;
 }
 
@@ -108,12 +143,91 @@ double measure_inference_us(const PolicyWeights& w) noexcept {
     return us / static_cast<double>(kIters);
 }
 
+void emit_trace_json(const PolicyWeights& policy, int course_idx, double seconds) {
+    const auto n_levels = static_cast<int>(Level::Count);
+    const Level lv = static_cast<Level>(std::clamp(course_idx, 0, n_levels - 1));
+    const auto tower = shared_parking_tower();
+    std::printf("{\"half_x\":%.1f,\"half_y\":%.1f,\"course_idx\":%d,\"floors\":[",
+                kTowerHalfX, kTowerHalfY, static_cast<int>(lv));
+    for (int f = 0; f < ParkingTower::kFloorCount; ++f) {
+        const Garage& fl = tower->floor(f);
+        if (f > 0) std::printf(",");
+        std::printf("{\"idx\":%d,\"code\":\"%s\",\"name\":\"%s\",\"pillars\":[",
+                    f, floor_code(fl.level), level_name(fl.level));
+        bool fp = true;
+        for (const Obstacle& o : fl.obstacles) {
+            if (o.kind != ObstacleKind::Pillar) continue;
+            if (!fp) std::printf(",");
+            fp = false;
+            std::printf("[%.1f,%.1f]", o.box.center.x, o.box.center.y);
+        }
+        std::printf("]}");
+    }
+    std::printf("],\"ramps\":[");
+    for (std::size_t i = 0; i < tower->ramps.size(); ++i) {
+        const Ramp& r = tower->ramps[i];
+        if (i > 0) std::printf(",");
+        std::printf("{\"lo\":%d,\"hi\":%d,\"east\":%s,\"min_x\":%.1f,\"max_x\":%.1f,"
+                    "\"low_y\":%.1f,\"high_y\":%.1f}",
+                    r.lower_floor, r.upper_floor, r.on_east ? "true" : "false",
+                    r.min_x, r.max_x, r.low_y, r.high_y);
+    }
+    std::printf("],\"courses\":[");
+    for (int i = 0; i < n_levels; ++i) {
+        const Level clv = static_cast<Level>(i);
+        const AiEvalMetrics m = evaluate_policy_headless(policy, make_garage(clv), seconds);
+        if (i > 0) std::printf(",");
+        std::printf(
+            "{\"idx\":%d,\"code\":\"%s\",\"name\":\"%s\",\"score\":%.0f,\"pts_s\":%.1f,"
+            "\"mult\":%.1f,\"drift\":%.1f,\"clip\":%.1f,\"circ\":%.1f,\"kmh\":%.1f,"
+            "\"beta\":%.1f,\"cells\":%d,\"flrs\":%d,\"fchg\":%d,\"links\":%d,\"imp\":%d,"
+            "\"gear\":%d,\"jitr\":%.3f}",
+            i, floor_code(clv), level_name(clv), m.total_score, m.points_per_second,
+            m.max_multiplier, m.drift_fraction * 100.0, m.clip_fraction * 100.0,
+            m.circle_fraction * 100.0, m.mean_speed_ms * 3.6, m.mean_beta_deg, m.unique_cells,
+            m.floors_visited, m.floor_changes, m.links, m.impacts, m.max_gear, m.steer_rms_dt);
+    }
+    std::printf("],\"trace\":[");
+    Simulation sim(VehicleParams{}, make_garage(lv));
+    DriftAiDriver drv(policy);
+    const int total_ticks = static_cast<int>(std::llround(seconds * Simulation::kHz));
+    constexpr int kSampleEvery = 16;  // 240 / 16 = 15 Hz smooth live playback
+    bool first = true;
+    for (int t = 0; t < total_ticks; ++t) {
+        const ControlInput in = drv.next_control(sim);
+        sim.step(in);
+        if (t % kSampleEvery != 0) continue;
+        const CarState& st = sim.state();
+        const DriftScore& sc = sim.score();
+        const ControllerInput pad = drv.last_controller();
+        if (!first) std::printf(",");
+        first = false;
+        std::printf(
+            "{\"t\":%.2f,\"x\":%.1f,\"y\":%.1f,\"fl\":%d,\"rmp\":%d,\"yaw\":%.2f,\"kmh\":%.1f,"
+            "\"rpm\":%.0f,\"g\":%d,\"bst\":%.2f,\"beta\":%.1f,\"st\":%.2f,\"th\":%.2f,\"br\":%.2f,"
+            "\"hb\":%d,\"u\":[%.2f,%.2f,%.2f,%.2f],\"ax\":%.2f,\"ay\":%.2f,\"cmb\":%.0f,"
+            "\"tot\":%.0f,\"m\":%.1f,\"dr\":%d,\"cl\":%d,\"ci\":%d,\"fc\":%d,\"vm\":%u}",
+            static_cast<double>(t) * Simulation::kDt, st.pos.x, st.pos.y, st.floor_index,
+            st.ramp_index, st.yaw, length(st.vel) * 3.6, st.engine_rpm, st.gear, st.boost,
+            body_slip_angle(st) * (180.0 / kPi),
+            static_cast<double>(pad.left_stick_x) / 32767.0,
+            static_cast<double>(pad.right_trigger) / 32767.0,
+            static_cast<double>(pad.left_trigger) / 32767.0, pad.button_a ? 1 : 0,
+            st.utilization[FL], st.utilization[FR], st.utilization[RL], st.utilization[RR],
+            st.accel_long / 9.81, st.accel_lat / 9.81, sc.combo, sc.total, sc.multiplier,
+            sc.drifting ? 1 : 0, sc.near_pillar ? 1 : 0, sc.circling ? 1 : 0, sc.floor_changes,
+            static_cast<unsigned>(sc.visited_floors_mask));
+    }
+    std::printf("]}\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     double seconds = 60.0;
     bool csv = false;
     bool show_baseline = false;
+    int trace_course = -1;
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view a = argv[i];
@@ -123,11 +237,13 @@ int main(int argc, char** argv) {
             show_baseline = true;
         } else if (a == "--seconds" && i + 1 < argc) {
             seconds = std::atof(argv[++i]);
+        } else if (a == "--trace-json" && i + 1 < argc) {
+            trace_course = std::atoi(argv[++i]);
         } else if (a == "--help" || a == "-h") {
-            std::printf("usage: %s [--seconds S] [--csv] [--baseline]\n", argv[0]);
+            std::printf("usage: %s [--seconds S] [--csv] [--baseline] [--trace-json COURSE_IDX]\n", argv[0]);
             return 0;
         } else {
-            std::fprintf(stderr, "usage: %s [--seconds S] [--csv] [--baseline]\n", argv[0]);
+            std::fprintf(stderr, "usage: %s [--seconds S] [--csv] [--baseline] [--trace-json COURSE_IDX]\n", argv[0]);
             return 2;
         }
     }
@@ -137,51 +253,66 @@ int main(int argc, char** argv) {
     }
 
     const PolicyWeights& policy = pretrained_drift_policy();
+    if (trace_course >= 0) {
+        emit_trace_json(policy, trace_course, seconds);
+        return 0;
+    }
     const auto n_levels = static_cast<std::size_t>(Level::Count);
 
     if (csv) {
         std::printf("policy,course,seconds,score,points_per_s,max_mult,drift_pct,clip_pct,"
-                    "mean_kmh,mean_beta_deg,impacts,shifts,max_gear\n");
+                    "circle_pct,mean_kmh,mean_beta_deg,cells,span_m,floors,links,impacts,shifts,max_gear\n");
     } else {
         const double infer_us = measure_inference_us(policy);
         std::printf("RX-7 Drift AI Headless Benchmark (%.0fs, 30 Hz 16-bit gamepad, %zu params, "
                     "%.2f us/decision)\n\n",
                     seconds, kAiParamCount, infer_us);
-        std::printf("%-14s %9s %7s %5s %5s %5s %6s %6s %4s %4s\n", "COURSE", "SCORE", "PTS/S",
-                    "MULT", "DRIFT", "CLIP", "KM/H", "BETA", "IMP", "GEAR");
+        std::printf("%-14s %8s %7s %5s %5s %5s %5s %6s %6s %5s %4s %4s %4s\n", "COURSE", "SCORE",
+                    "PTS/S", "MULT", "DRIFT", "CLIP", "CIRC", "KM/H", "BETA", "CELLS", "FLRS",
+                    "IMP", "GEAR");
     }
 
     double sum_pps = 0.0;
+    double sum_circ = 0.0;
+    double sum_cells = 0.0;
     int total_impacts = 0;
     for (std::size_t i = 0; i < n_levels; ++i) {
         const Level lv = static_cast<Level>(i);
         const AiEvalMetrics m = evaluate_policy_headless(policy, make_garage(lv), seconds);
         sum_pps += m.points_per_second;
+        sum_circ += m.circle_fraction;
+        sum_cells += static_cast<double>(m.unique_cells);
         total_impacts += m.impacts;
         if (csv) {
-            std::printf("trained,%s,%.1f,%.1f,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%d,%d\n",
+            std::printf("trained,%s,%.1f,%.1f,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%.1f,%d,%d,%d,%d,%d\n",
                         level_name(lv), seconds, m.total_score, m.points_per_second,
                         m.max_multiplier, m.drift_fraction * 100.0, m.clip_fraction * 100.0,
-                        m.mean_speed_ms * 3.6, m.mean_beta_deg, m.impacts, m.shifts, m.max_gear);
+                        m.circle_fraction * 100.0, m.mean_speed_ms * 3.6, m.mean_beta_deg,
+                        m.unique_cells, m.spatial_span_m, m.floors_visited, m.links, m.impacts,
+                        m.shifts, m.max_gear);
         } else {
-            std::printf("%-14s %9.0f %7.1f %4.1fx %4.0f%% %4.0f%% %6.1f %5.1f° %4d %4d\n",
+            std::printf("%-14s %8.0f %7.1f %4.1fx %4.0f%% %4.0f%% %4.0f%% %6.1f %5.1f° %5d %4d %4d %4d\n",
                         level_name(lv), m.total_score, m.points_per_second, m.max_multiplier,
-                        m.drift_fraction * 100.0, m.clip_fraction * 100.0, m.mean_speed_ms * 3.6,
-                        m.mean_beta_deg, m.impacts, m.max_gear);
+                        m.drift_fraction * 100.0, m.clip_fraction * 100.0,
+                        m.circle_fraction * 100.0, m.mean_speed_ms * 3.6, m.mean_beta_deg,
+                        m.unique_cells, m.floors_visited, m.impacts, m.max_gear);
         }
     }
     if (!csv) {
-        std::printf("--------------------------------------------------------------------------\n");
-        std::printf("%-14s %9.0f %7.1f   total impacts: %d\n", "7-COURSE MEAN",
-                    sum_pps / static_cast<double>(n_levels) * seconds,
-                    sum_pps / static_cast<double>(n_levels), total_impacts);
+        std::printf("-----------------------------------------------------------------------------------------------\n");
+        std::printf("%-14s %8.0f %7.1f   circ: %.1f%%   cells: %.1f   total impacts: %d\n",
+                    "7-COURSE MEAN", sum_pps / static_cast<double>(n_levels) * seconds,
+                    sum_pps / static_cast<double>(n_levels),
+                    (sum_circ / static_cast<double>(n_levels)) * 100.0,
+                    sum_cells / static_cast<double>(n_levels), total_impacts);
     }
 
     if (show_baseline) {
         if (!csv) {
             std::printf("\nScripted proportional-countersteer baseline (same 30 Hz gamepad):\n");
-            std::printf("%-14s %9s %7s %5s %5s %5s %6s %6s %4s %4s\n", "COURSE", "SCORE", "PTS/S",
-                        "MULT", "DRIFT", "CLIP", "KM/H", "BETA", "IMP", "GEAR");
+            std::printf("%-14s %8s %7s %5s %5s %5s %5s %6s %6s %5s %4s %4s %4s\n", "COURSE",
+                        "SCORE", "PTS/S", "MULT", "DRIFT", "CLIP", "CIRC", "KM/H", "BETA",
+                        "CELLS", "FLRS", "IMP", "GEAR");
         }
         double base_pps = 0.0;
         int base_imp = 0;
@@ -191,21 +322,23 @@ int main(int argc, char** argv) {
             base_pps += m.points_per_second;
             base_imp += m.impacts;
             if (csv) {
-                std::printf("baseline,%s,%.1f,%.1f,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%d,%d\n",
+                std::printf("baseline,%s,%.1f,%.1f,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%.1f,%d,%d,%d,%d,%d\n",
                             level_name(lv), seconds, m.total_score, m.points_per_second,
                             m.max_multiplier, m.drift_fraction * 100.0, m.clip_fraction * 100.0,
-                            m.mean_speed_ms * 3.6, m.mean_beta_deg, m.impacts, m.shifts,
-                            m.max_gear);
+                            m.circle_fraction * 100.0, m.mean_speed_ms * 3.6, m.mean_beta_deg,
+                            m.unique_cells, m.spatial_span_m, m.floors_visited, m.links, m.impacts,
+                            m.shifts, m.max_gear);
             } else {
-                std::printf("%-14s %9.0f %7.1f %4.1fx %4.0f%% %4.0f%% %6.1f %5.1f° %4d %4d\n",
+                std::printf("%-14s %8.0f %7.1f %4.1fx %4.0f%% %4.0f%% %4.0f%% %6.1f %5.1f° %5d %4d %4d %4d\n",
                             level_name(lv), m.total_score, m.points_per_second, m.max_multiplier,
                             m.drift_fraction * 100.0, m.clip_fraction * 100.0,
-                            m.mean_speed_ms * 3.6, m.mean_beta_deg, m.impacts, m.max_gear);
+                            m.circle_fraction * 100.0, m.mean_speed_ms * 3.6, m.mean_beta_deg,
+                            m.unique_cells, m.floors_visited, m.impacts, m.max_gear);
             }
         }
         if (!csv) {
-            std::printf("--------------------------------------------------------------------------\n");
-            std::printf("%-14s %9.0f %7.1f   total impacts: %d\n", "BASELINE MEAN",
+            std::printf("-----------------------------------------------------------------------------------------------\n");
+            std::printf("%-14s %8.0f %7.1f   total impacts: %d\n", "BASELINE MEAN",
                         base_pps / static_cast<double>(n_levels) * seconds,
                         base_pps / static_cast<double>(n_levels), base_imp);
         }

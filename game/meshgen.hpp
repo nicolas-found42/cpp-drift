@@ -1,6 +1,7 @@
 // meshgen.hpp — geometry: the baked RX-7 wireframe, procedural wheels, the garage, decals.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -134,8 +135,39 @@ IndexedMesh build_car_body_indexed(const drift::VehicleParams& p);
 IndexedMesh build_car_glass_indexed(const drift::VehicleParams& p);
 IndexedMesh build_headlight_pod_indexed(bool right_side);
 
-/// The level's static world; dispatches to build_open_deck for an open-air level.
+struct MeshSlice {
+    std::uint32_t first{0};
+    std::uint32_t count{0};
+};
+
+struct TowerDrawLayout {
+    static constexpr int kMaxFloors = drift::ParkingTower::kFloorCount;
+    static constexpr int kMaxRamps = drift::ParkingTower::kFloorCount - 1;
+    std::array<MeshSlice, kMaxFloors> floors{};
+    std::array<float, kMaxFloors> floor_base_z{};
+    std::array<bool, kMaxFloors> floor_open_sides{};
+    std::array<MeshSlice, kMaxRamps> ramps{};
+    MeshSlice skyline{};
+    bool is_tower{false};
+
+    std::size_t visible_slices(const float cam_pos[4], std::uint32_t total_verts,
+                               std::array<MeshSlice, 16>& out) const noexcept;
+};
+
+struct TowerMesh {
+    std::vector<Vertex> verts;
+    TowerDrawLayout layout{};
+};
+
+/// The level's static world along with per-floor/ramp/skyline draw slices for exact visibility culling.
+TowerMesh build_garage_layout(const drift::Garage& g);
+/// The level's static world; builds the entire 7-story connected tower when `g.parking_tower() != nullptr`,
+/// or a single flat floor when `g.parking_tower() == nullptr`.
 std::vector<Vertex> build_garage(const drift::Garage& g);
+/// Builds a single floor's geometry at its `g.base_z` elevation (used by build_tower and tests).
+std::vector<Vertex> build_single_floor(const drift::Garage& g);
+/// Builds the entire 7-story vertically connected parking tower, ramps, portals, and skyline.
+std::vector<Vertex> build_tower(const drift::ParkingTower& tower);
 /// The open roof deck: parapets, lamp posts, median planters, paint, skyline and night sky.
 std::vector<Vertex> build_open_deck(const drift::Garage& g);
 /// The baked RX-7 wireframe (car_mesh_data.hpp): shell, lamps, bumpers,

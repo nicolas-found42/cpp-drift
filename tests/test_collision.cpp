@@ -346,8 +346,8 @@ TEST_CASE(collision, the_roof_deck_layout_is_consistent) {
         CHECK(!is_clear(g, car_at(o.box.center, 0.7)));
         (o.kind == ObstacleKind::Pillar ? pillars : barriers) += 1;
     }
-    CHECK(pillars == 19);
-    CHECK(barriers == 2);
+    CHECK(pillars == 33);
+    CHECK(barriers == 6);
     // Every lamp head stands on a lamp post, and every post carries one.
     CHECK(g.lights.size() == static_cast<std::size_t>(pillars));
     for (const Vec2& l : g.lights) {
@@ -357,15 +357,15 @@ TEST_CASE(collision, the_roof_deck_layout_is_consistent) {
         }
         CHECK_MSG(on_post, "a lamp head floats free of any post");
     }
-    // Warm heads line the parapets; the median posts and the mast run cool.
+    // Warm heads line the outer parapets & wings; the median islands and central mast run cool.
     CHECK(g.light_tones.size() == g.lights.size());
     int warm = 0;
     for (std::size_t i = 0; i < g.lights.size(); ++i) {
-        const bool parapet_row = std::abs(g.lights[i].y) > 20.0;
-        CHECK(light_tone(g, i) == (parapet_row ? LightTone::Warm : LightTone::Cool));
+        const bool outer_ring = std::abs(g.lights[i].y) > 50.0 || std::abs(g.lights[i].x) > 50.0;
+        CHECK(light_tone(g, i) == (outer_ring ? LightTone::Warm : LightTone::Cool));
         warm += light_tone(g, i) == LightTone::Warm ? 1 : 0;
     }
-    CHECK(warm == 14);
+    CHECK(warm == 24);
     CHECK(light_tone(g, g.lights.size() + 3) == LightTone::Cool);  // past the end reads cool
     // The paint stays on the deck, and the drift ring circles the mast without touching it.
     for (const Marking& m : g.markings) {
@@ -448,29 +448,38 @@ TEST_CASE(collision, levels_cycle_and_build_their_own_layout) {
 }
 
 TEST_CASE(collision, every_source_course_has_a_clear_spawn_and_its_own_layout) {
-    struct Expected { Level level; double width; double length; std::size_t obstacles; bool outside; };
+    struct Expected { Level level; int floor_index; std::size_t min_obstacles; bool outside; };
     constexpr Expected source_courses[]{
-        {Level::Practice, 42.0, 26.0, 10, false},
-        {Level::Plaza, 84.0, 112.0, 16, false},
-        {Level::FigureEight, 92.0, 64.0, 10, true},
-        {Level::NightShift, 84.0, 112.0, 12, true},
-        {Level::Slalom, 88.0, 60.0, 10, true},
+        {Level::Practice, 1, 40, false},
+        {Level::Plaza, 2, 24, false},
+        {Level::FigureEight, 3, 24, true},
+        {Level::NightShift, 4, 20, true},
+        {Level::Slalom, 5, 30, true},
     };
+    const double expected_w = 2.0 * kTowerHalfX;
+    const double expected_l = 2.0 * kTowerHalfY;
+    double prev_z = make_tokyo_garage().base_z;
     Level level = next_level(Level::OpenDeck);
     for (const auto& expected : source_courses) {
         CHECK(level == expected.level);
         const Garage g = make_garage(level);
         CHECK(g.level == expected.level);
+        CHECK(g.connected_tower);
+        REQUIRE(g.tower != nullptr);
+        CHECK(g.floor_index == expected.floor_index);
+        CHECK(g.base_z > prev_z + 2.5);
+        prev_z = g.base_z;
         CHECK(!g.open_air);
         CHECK((g.parapet_height > 0) == expected.outside);
         CHECK(g.ceiling_height > g.light_height);
-        CHECK(g.max_x - g.min_x == expected.width);
-        CHECK(g.max_y - g.min_y == expected.length);
-        CHECK(g.obstacles.size() == expected.obstacles);
+        CHECK_NEAR(g.max_x - g.min_x, expected_w, 1e-9);
+        CHECK_NEAR(g.max_y - g.min_y, expected_l, 1e-9);
+        CHECK(g.obstacles.size() >= expected.min_obstacles);
         CHECK(g.walls.size() == 4);
         CHECK(g.light_tones.size() == g.lights.size());
         const Simulation s(VehicleParams{}, g);
         CHECK(is_clear(g, s.car_box(s.state())));
+        CHECK_NEAR(s.state().pos_z, g.base_z, 1e-9);
         for (const Obstacle& o : g.obstacles) {
             CHECK(!is_clear(g, OBB{o.box.center, {0.1, 0.1}, 0.0}));
             for (Vec2 c : o.box.corners()) {
@@ -486,6 +495,134 @@ TEST_CASE(collision, every_source_course_has_a_clear_spawn_and_its_own_layout) {
         level = next_level(level);
     }
     CHECK(level == Level::TokyoB2);
+}
+
+TEST_CASE(collision, connected_tower_stacks_all_seven_floors_and_six_ramps) {
+    const auto tower = shared_parking_tower();
+    REQUIRE(tower != nullptr);
+    CHECK(tower->ramps.size() == 6u);
+    for (int f = 0; f < ParkingTower::kFloorCount; ++f) {
+        const Garage& fl = tower->floor(f);
+        CHECK(fl.floor_index == f);
+        CHECK(fl.connected_tower);
+        CHECK_NEAR(fl.max_x - fl.min_x, 2.0 * kTowerHalfX, 1e-9);
+        CHECK_NEAR(fl.max_y - fl.min_y, 2.0 * kTowerHalfY, 1e-9);
+        if (f > 0) {
+            const Garage& below = tower->floor(f - 1);
+            CHECK_NEAR(fl.base_z, below.base_z + below.ceiling_height + kFloorSlabThickness, 1e-9);
+        }
+    }
+    for (std::size_t i = 0; i < tower->ramps.size(); ++i) {
+        const Ramp& r = tower->ramps[i];
+        CHECK(r.lower_floor == static_cast<int>(i));
+        CHECK(r.upper_floor == static_cast<int>(i + 1));
+        CHECK(r.on_east == (i % 2 == 0));
+        double z0 = 0.0, s0 = 0.0, z1 = 0.0, s1 = 0.0, zm = 0.0, sm = 0.0;
+        r.sample(r.low_y, z0, s0);
+        r.sample(r.high_y, z1, s1);
+        r.sample(0.5 * (r.low_y + r.high_y), zm, sm);
+        CHECK_NEAR(z0, r.low_z, 1e-9);
+        CHECK_NEAR(z1, r.high_z, 1e-9);
+        CHECK_NEAR(s0, 0.0, 1e-9);
+        CHECK_NEAR(s1, 0.0, 1e-9);
+        CHECK_NEAR(zm, 0.5 * (r.low_z + r.high_z), 1e-6);
+        CHECK(std::abs(sm) > 0.05 && std::abs(sm) < 0.20);
+        // Both ramp portal approaches are clear of obstacles on their respective floors.
+        const double cx = 0.5 * (r.min_x + r.max_x);
+        const double dir = (r.high_y > r.low_y) ? 1.0 : -1.0;
+        CHECK(is_clear(tower->floor(r.lower_floor), car_at({cx, r.low_y - dir * 5.0}, dir * kPi * 0.5)));
+        CHECK(is_clear(tower->floor(r.upper_floor), car_at({cx, r.high_y + dir * 5.0}, dir * kPi * 0.5)));
+    }
+}
+
+TEST_CASE(collision, car_drives_up_all_six_ramps_from_b2_to_roof_and_back_down) {
+    const auto tower = shared_parking_tower();
+    Simulation sim(VehicleParams{}, make_tokyo_garage());
+    REQUIRE(sim.state().floor_index == 0);
+    CHECK_NEAR(sim.state().pos_z, 0.0, 1e-9);
+
+    // Climb every ramp from B2F (floor 0) all the way up to Roof Deck (floor 6).
+    for (int f = 0; f < ParkingTower::kFloorCount - 1; ++f) {
+        const Ramp& r = tower->ramps[static_cast<std::size_t>(f)];
+        const double cx = 0.5 * (r.min_x + r.max_x);
+        const double dir = (r.high_y > r.low_y) ? 1.0 : -1.0;
+        const double yaw = dir > 0.0 ? (kPi * 0.5) : (-kPi * 0.5);
+        sim.set_floor(f, -1);
+        CarState c = make_rest_state(sim.params(), {cx, r.low_y - dir * 6.0}, yaw);
+        c.floor_index = f;
+        c.ramp_index = -1;
+        c.pos_z = tower->floor(f).base_z;
+        c.vel = {0.0, dir * 14.0};
+        c.wheel_omega.fill(14.0 / sim.params().wheel_radius);
+        sim.set_state(c);
+
+        bool saw_ramp = false;
+        bool saw_positive_pitch = false;
+        double prev_z = c.pos_z;
+        for (int t = 0; t < static_cast<int>(5.0 * Simulation::kHz); ++t) {
+            sim.step({.throttle = 0.85});
+            const CarState& st = sim.state();
+            if (st.ramp_index == f) saw_ramp = true;
+            if (st.road_pitch > 0.04) saw_positive_pitch = true;
+            CHECK(st.pos_z >= prev_z - 0.02);
+            prev_z = st.pos_z;
+            if (st.floor_index == f + 1 && st.ramp_index < 0) break;
+        }
+        CHECK_MSG(saw_ramp, "floor %d -> %d never entered ramp %d", f, f + 1, f);
+        CHECK_MSG(saw_positive_pitch, "floor %d -> %d had no positive uphill pitch", f, f + 1);
+        CHECK_MSG(sim.state().floor_index == f + 1, "expected floor %d, got %d", f + 1,
+                  sim.state().floor_index);
+        CHECK(sim.state().ramp_index == -1);
+        CHECK_NEAR(sim.state().pos_z, tower->floor(f + 1).base_z, 0.02);
+        CHECK(sim.garage().floor_index == f + 1);
+    }
+
+    // Descend back down from Roof Deck (floor 6) to 4F (floor 5).
+    const Ramp& top = tower->ramps.back();
+    const double cx = 0.5 * (top.min_x + top.max_x);
+    const double dn_dir = (top.low_y > top.high_y) ? 1.0 : -1.0;
+    const double dn_yaw = dn_dir > 0.0 ? (kPi * 0.5) : (-kPi * 0.5);
+    sim.set_floor(6, -1);
+    CarState desc = make_rest_state(sim.params(), {cx, top.high_y - dn_dir * 6.0}, dn_yaw);
+    desc.floor_index = 6;
+    desc.pos_z = tower->floor(6).base_z;
+    desc.vel = {0.0, dn_dir * 14.0};
+    desc.wheel_omega.fill(14.0 / sim.params().wheel_radius);
+    sim.set_state(desc);
+    bool saw_down_pitch = false;
+    for (int t = 0; t < static_cast<int>(5.0 * Simulation::kHz); ++t) {
+        sim.step({.throttle = 0.45});
+        if (sim.state().road_pitch < -0.04) saw_down_pitch = true;
+        if (sim.state().floor_index == 5 && sim.state().ramp_index < 0) break;
+    }
+    CHECK(saw_down_pitch);
+    CHECK(sim.state().floor_index == 5);
+    CHECK(sim.state().ramp_index == -1);
+    CHECK_NEAR(sim.state().pos_z, tower->floor(5).base_z, 0.02);
+}
+
+TEST_CASE(collision, ramp_chute_walls_contain_car_and_closed_ends_block_drop) {
+    const auto tower = shared_parking_tower();
+    const Ramp& r0 = tower->ramps[0];
+    Simulation sim(VehicleParams{}, make_tokyo_garage());
+    sim.set_floor(0, 0);
+    CarState c = make_rest_state(sim.params(), {0.5 * (r0.min_x + r0.max_x), 0.0}, 0.0);
+    c.floor_index = 0;
+    c.ramp_index = 0;
+    c.vel = {20.0, 0.0};  // drive straight sideways into the East outer ramp chute wall
+    sim.set_state(c);
+    for (int t = 0; t < 180; ++t) {
+        sim.step({.throttle = 0.5});
+        const OBB box = sim.car_box(sim.state());
+        CHECK(!deepest_contact_on_ramp(r0, box).hit);
+        CHECK(sim.state().pos.x > r0.min_x && sim.state().pos.x < r0.max_x);
+    }
+    CHECK(sim.last_impact_impulse() >= 0.0);
+
+    // Closed north end of B2F's East ramp gallery (y = +24) is blocked by a safety barrier so a
+    // car on B2F cannot drive under the rising ramp slab.
+    const Garage& b2 = tower->floor(0);
+    CHECK(!is_clear(b2, car_at({0.5 * (r0.min_x + r0.max_x), r0.high_y}, kPi * 0.5)));
 }
 
 TEST_CASE(collision, random_driving_on_the_roof_deck_never_escapes) {

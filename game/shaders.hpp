@@ -23,7 +23,7 @@ struct FrameUniforms {
     float4 head_pos;     // xyz headlight origin (nose), w = headlights open/on (0..1)
     float4 head_dir;     // xyz forward, w = tail offset (m)
     float4 params;       // x = light count, y = brake glow (0..1), z = flicker, w = exposure
-    float4 extra;        // x = reverse glow (0..1), y = open air (0/1), z = reserved, w = reserved
+    float4 extra;        // x = reverse glow (0..1), y = open air (0/1), z = floor_y (m), w = ceiling_h (m)
     float4 paint_color;  // rgb linear body paint base, w = base metallic (0..1)
     float4 lights[20];   // xyz position, w = intensity
     float4 light_colors[20];  // rgb tint per light, w unused
@@ -149,12 +149,12 @@ float3 environment_open(float3 R, float3 P, float fp) {
     float3 col = mix(horizon, zenith, sqrt(saturate(R.y * 1.6)));
     float t_best = 1e9;
 
-    // Skyline: one tower per 12 degrees of azimuth, 96-134 m out, 18-88 m tall.
+    // Skyline: one tower per 12 degrees of azimuth, 148-196 m out, 18-88 m tall.
     if (R.y > -0.25) {
         RX7_LOCAL float az = atan2(R.z, R.x);
         RX7_LOCAL float cell = floor(az * (30.0 / (2.0 * kPi)));
         RX7_LOCAL float h = 18.0 + 62.0 * hash21(float2(cell, 3.1)) * hash21(float2(cell, 7.7));
-        RX7_LOCAL float top = h / (96.0 + 38.0 * hash21(float2(cell, 1.3)));
+        RX7_LOCAL float top = h / (148.0 + 48.0 * hash21(float2(cell, 1.3)));
         RX7_LOCAL float edge = max(fp, 0.002);
         RX7_LOCAL float m = 1.0 - smoothstep(top - edge, top + edge, R.y / max(length(R.xz), 1e-3));
         if (m > 0.002) {
@@ -167,10 +167,10 @@ float3 environment_open(float3 R, float3 P, float fp) {
         }
     }
 
-    // Parapets (x = +-42, z = +-26), 1.1 m high, coping on top, red/white band at 0.44-0.66 m.
+    // Parapets (x = +-84, z = +-62), 1.1 m high, coping on top, red/white band at 0.44-0.66 m.
     {
-        RX7_LOCAL float tx = (42.0 - abs(P.x)) / max(abs(R.x), 1e-4);
-        RX7_LOCAL float tz = (26.0 - abs(P.z)) / max(abs(R.z), 1e-4);
+        RX7_LOCAL float tx = (84.0 - abs(P.x)) / max(abs(R.x), 1e-4);
+        RX7_LOCAL float tz = (62.0 - abs(P.z)) / max(abs(R.z), 1e-4);
         RX7_LOCAL float t = min(tx, tz);
         RX7_LOCAL float hy = P.y + R.y * t;
         if (hy > 0.0 && hy < 1.2) {
@@ -199,7 +199,10 @@ float3 environment_open(float3 R, float3 P, float fp) {
 // beams, the twin-tube troffers at their built coordinates, the dadoed perimeter walls and the
 // pillar grid. Distances are real, so a highlight in the paint lands on the fixture that made it,
 // and every feature is widened by the pixel's footprint at that depth instead of aliasing.
-float3 environment(float3 R, float3 P, float perceptual_roughness, bool open_air) {
+float3 environment(float3 R, float3 P_world, float perceptual_roughness, bool open_air,
+                   float floor_y, float ceil_h) {
+    // Shift into active-floor local height so reflections work on every floor of the tower.
+    RX7_LOCAL float3 P = float3(P_world.x, P_world.y - floor_y, P_world.z);
     // Angular size of one pixel, plus the blur the surface's own lobe adds to the image. A GGX lobe
     // is about alpha = roughness^2 wide, not roughness, and getting that wrong smears every fixture
     // into one continuous ribbon.
@@ -209,13 +212,13 @@ float3 environment(float3 R, float3 P, float perceptual_roughness, bool open_air
     float3 col = float3(0.017, 0.019, 0.023);
     float t_best = 1e9;
 
-    // ---- perimeter walls (x = +-42, z = +-26): grey field, teal dado, amber stripe, sign band ----
+    // ---- perimeter walls (x = +-84, z = +-62): grey field, teal dado, amber stripe, sign band ----
     {
-        RX7_LOCAL float tx = (42.0 - abs(P.x)) / max(abs(R.x), 1e-4);
-        RX7_LOCAL float tz = (26.0 - abs(P.z)) / max(abs(R.z), 1e-4);
+        RX7_LOCAL float tx = (84.0 - abs(P.x)) / max(abs(R.x), 1e-4);
+        RX7_LOCAL float tz = (62.0 - abs(P.z)) / max(abs(R.z), 1e-4);
         RX7_LOCAL float t = min(tx, tz);
         RX7_LOCAL float hy = P.y + R.y * t;
-        if (hy > 0.0 && hy < 3.2) {
+        if (hy > 0.0 && hy < ceil_h) {
             // A band 10 cm tall seen from 30 m is a couple of pixels; widen it with the footprint so
             // the dado does not strobe as the camera moves.
             RX7_LOCAL float w = 0.010 + t * fp;
@@ -230,15 +233,13 @@ float3 environment(float3 R, float3 P, float perceptual_roughness, bool open_air
         }
     }
 
-    // ---- ceiling: slab, 6 m cross beams every 6 m, soffits on the pillar rows, tube troffers ----
+    // ---- ceiling: slab, cross beams, soffits on the pillar rows, tube troffers ----
     if (R.y > 2.5e-3) {
-        RX7_LOCAL float t = (2.73 - P.y) / R.y;
-        if (t < t_best) {
+        RX7_LOCAL float tube_h = max(ceil_h - 0.47, 2.73);
+        RX7_LOCAL float t = (tube_h - P.y) / R.y;
+        if (t > 0.0 && t < t_best) {
             RX7_LOCAL float2 hit = P.xz + R.xz * t;
             RX7_LOCAL float blur = max(t * fp, 0.004);
-            // Mean radiance of the ceiling over an 8 m x 9.75 m fixture bay: one twin-tube troffer,
-            // its reflector pan and the slab. A footprint wider than the bay sees this, not a single
-            // fixture, so widen every feature by its own energy share instead of letting it grow.
             float3 c = mix(float3(0.014, 0.016, 0.019), float3(0.023, 0.024, 0.026),
                            saturate(blur * 2.5));
             RX7_LOCAL float beam_x = abs(hit.x - round(hit.x / 6.0) * 6.0);
@@ -247,11 +248,9 @@ float3 environment(float3 R, float3 P, float perceptual_roughness, bool open_air
             RX7_LOCAL float m_z = 1.0 - smoothstep(0.23 - blur, 0.27 + blur, beam_z);
             c = mix(c, float3(0.042, 0.044, 0.050), saturate(max(m_x, m_z)));
 
-            // Twin 1.19 m tubes (r 17 mm, 96 mm apart) in a white enamel reflector, every 8 m in x
-            // and on the four rows z = +-9.25 / +-19.0.
-            RX7_LOCAL float lx = clamp(round((hit.x + 36.0) / 8.0), 0.0, 9.0) * 8.0 - 36.0;
+            RX7_LOCAL float lx = clamp(round(hit.x / 8.0), -9.0, 9.0) * 8.0;
             RX7_LOCAL float az = abs(hit.y);
-            RX7_LOCAL float row = abs(az - 9.25) < abs(az - 19.0) ? 9.25 : 19.0;
+            RX7_LOCAL float row = abs(az - 9.25) < abs(az - 19.0) ? 9.25 : (abs(az - 19.0) < abs(az - 38.0) ? 19.0 : 48.0);
             RX7_LOCAL float dx = max(abs(hit.x - lx) - 0.595, 0.0);
             RX7_LOCAL float dy = abs(abs(az - row) - 0.048);
             RX7_LOCAL float d_tube = length(float2(dx, dy));
@@ -260,7 +259,6 @@ float3 environment(float3 R, float3 P, float perceptual_roughness, bool open_air
                             * (1.0 - smoothstep(0.070, 0.105 + blur, abs(az - row)));
             RX7_LOCAL float fade = 1.0 - smoothstep(26.0, 46.0, t);
             c = mix(c, float3(0.46, 0.47, 0.49), pan * 0.75 * fade);
-            // A line keeps its peak until the footprint outgrows it, then spreads its energy instead.
             RX7_LOCAL float tube_energy = saturate(2.0 * 0.017 / (0.017 + blur));
             c += float3(7.6, 7.9, 8.1) * (lit * fade) * tube_energy;
             col = c;
@@ -271,7 +269,7 @@ float3 environment(float3 R, float3 P, float perceptual_roughness, bool open_air
     // ---- floor: epoxy slab, 0.15 m yellow spine line, white stall edges ----
     if (R.y < -2.5e-3) {
         RX7_LOCAL float t = -P.y / R.y;
-        if (t < t_best) {
+        if (t > 0.0 && t < t_best) {
             RX7_LOCAL float2 hit = P.xz + R.xz * t;
             RX7_LOCAL float blur = max(t * fp, 0.004);
             float3 c = float3(0.028, 0.031, 0.035);
@@ -367,48 +365,22 @@ float f_schlick_scalar(float u, float f0) {
     return f0 + (1.0 - f0) * pow(saturate(1.0 - u), 5.0);
 }
 
-// Closed-form analytical crevice AO for the Tokyo B2F garage geometry.
-float garage_ao(float3 P, float3 N, bool open_air) {
-    // Wall-floor and wall-ceiling junctions.
-    RX7_LOCAL float d_wall = min(min(P.x + 42.0, 42.0 - P.x), min(P.z + 26.0, 26.0 - P.z));
-    RX7_LOCAL float d_floor = max(P.y, 0.0);
+// Closed-form analytical crevice AO for the multi-story parking structure.
+float garage_ao(float3 P, float3 N, bool open_air, float floor_y, float ceil_h) {
+    if (abs(P.x) > 85.0 || abs(P.z) > 63.0) return 1.0;  // surrounding city skyline
+    RX7_LOCAL float d_wall = min(min(P.x + 84.0, 84.0 - P.x), min(P.z + 62.0, 62.0 - P.z));
+    RX7_LOCAL float local_y = P.y - floor_y;
+    RX7_LOCAL float d_floor = max(local_y, 0.0);
     if (open_air) {
-        // Under the open sky only the parapet foot and the floor round the posts close in.
-        if (abs(P.x) > 43.0 || abs(P.z) > 27.0) return 1.0;  // the city, past the parapets
         float ao = mix(0.52, 1.0, smoothstep(0.0, 1.0, max(d_wall, d_floor)));
         if (N.y < 0.65) ao *= mix(0.70, 1.0, smoothstep(0.0, 0.6, d_floor));
         return ao;
     }
-    RX7_LOCAL float d_ceil = max(3.2 - P.y, 0.0);
+    RX7_LOCAL float d_ceil = max(ceil_h - local_y, 0.0);
     float ao = 1.0;
     ao *= mix(0.46, 1.0, smoothstep(0.0, 1.25, max(d_wall, d_floor)));
     ao *= mix(0.55, 1.0, smoothstep(0.0, 0.95, max(d_wall, d_ceil)));
-
-    // 17-pillar lattice (exact coordinates from physics/src/garage.cpp).
-    RX7_LOCAL float px_outer = clamp(round((P.x - 6.0) / 12.0), -3.0, 2.0) * 12.0 + 6.0;
-    RX7_LOCAL float pz_outer = P.z < 0.0 ? -13.5 : 13.5;
-    RX7_LOCAL float2 q_outer = abs(P.xz - float2(px_outer, pz_outer)) - float2(0.45);
-    RX7_LOCAL float d_outer = length(max(q_outer, 0.0));
-
-    RX7_LOCAL float px_mid = clamp(round(P.x / 12.0), -2.0, 2.0) * 12.0;
-    RX7_LOCAL float2 q_mid = abs(P.xz - float2(px_mid, 0.0)) - float2(0.45);
-    RX7_LOCAL float d_mid = length(max(q_mid, 0.0));
-
-    RX7_LOCAL float d_pillar = min(d_outer, d_mid);
-    if (N.y > 0.65) {
-        // Floor contact shadow around every pillar base and corner jersey barrier.
-        ao *= mix(0.34, 1.0, smoothstep(0.0, 1.15, d_pillar));
-        RX7_LOCAL float2 corner_d = abs(abs(P.xz) - float2(39.4, 23.4));
-        RX7_LOCAL float d_barrier = max(abs(corner_d.x + corner_d.y) * 0.7071 - 0.35,
-                                    abs(corner_d.x - corner_d.y) * 0.7071 - 1.65);
-        ao *= mix(0.42, 1.0, smoothstep(0.0, 0.85, max(d_barrier, 0.0)));
-    } else if (N.y < -0.65) {
-        // Ceiling slab crevice darkening next to longitudinal and cross beams.
-        RX7_LOCAL float dz_beam = min(abs(P.z), abs(abs(P.z) - 13.5));
-        RX7_LOCAL float dx_beam = abs(P.x - clamp(round(P.x / 6.0), -5.0, 5.0) * 6.0);
-        RX7_LOCAL float d_beam = min(max(dz_beam - 0.25, 0.0), max(dx_beam - 0.22, 0.0));
-        ao *= mix(0.55, 1.0, smoothstep(0.0, 0.75, d_beam));
-    } else {
+    if (N.y < 0.65 && N.y > -0.65) {
         // Vertical faces darken gently near floor and ceiling slab.
         ao *= mix(0.58, 1.0, smoothstep(0.0, 0.75, d_floor));
         ao *= mix(0.68, 1.0, smoothstep(0.0, 0.55, d_ceil));
@@ -500,6 +472,8 @@ float4 shade_scene(VOut surface, RX7_FRAME(fu)) {
     RX7_LOCAL float time = fu.camera_pos.w;
     RX7_LOCAL float exposure = fu.params.w;
     RX7_LOCAL bool open_air = fu.extra.y > 0.5;
+    RX7_LOCAL float floor_y = fu.extra.z;
+    RX7_LOCAL float ceil_h = max(fu.extra.w, 3.2);
 
     // ---- translucent decals (blend pipeline) -----------------------------------------------
     if (m == 11) {  // multi-lobe car underbody + 4-tire contact shadow (uv in colour.rg)
@@ -534,7 +508,7 @@ float4 shade_scene(VOut surface, RX7_FRAME(fu)) {
         RX7_LOCAL float r = length(surface.color.xy);
         RX7_LOCAL float puff = 1.0 - smoothstep(0.15, 1.0, r);
         RX7_LOCAL float n = 0.65 + 0.35 * vnoise(surface.color.xy * 2.5 + float2(time * 0.4, P.y));
-        RX7_LOCAL float floor_fade = smoothstep(0.0, 0.40, P.y);
+        RX7_LOCAL float floor_fade = smoothstep(0.0, 0.40, P.y - floor_y);
         RX7_LOCAL float fogf = 1.0 - exp(-fu.fog.a * dist);
         float3 c = mix(float3(0.40, 0.43, 0.47) * exposure, fu.fog.rgb, fogf);
         c = tonemap_pbr_neutral(c);
@@ -929,7 +903,8 @@ float4 shade_scene(VOut surface, RX7_FRAME(fu)) {
         RX7_LOCAL float3 hemi = open_air
             ? mix(float3(0.060, 0.058, 0.066), float3(0.085, 0.088, 0.108), N.y * 0.5 + 0.5)
             : mix(float3(0.095, 0.103, 0.114), float3(0.125, 0.132, 0.142), N.y * 0.5 + 0.5);
-        RX7_LOCAL float ao = is_garage ? garage_ao(P, N, open_air) : (mix(0.68, 1.0, smoothstep(0.08, 0.55, P.y)) * car_ao_mul);
+        RX7_LOCAL float ao = is_garage ? garage_ao(P, N, open_air, floor_y, ceil_h)
+            : (mix(0.68, 1.0, smoothstep(0.08, 0.55, P.y - floor_y)) * car_ao_mul);
         float3 diff_acc = (c_diff / kPi) * (hemi * ao * 2.9);
         float3 spec_acc = float3(0.0);
 
@@ -986,10 +961,11 @@ float4 shade_scene(VOut surface, RX7_FRAME(fu)) {
 
         // Dual-lobe environment reflection (roughness-blurred base + crisp clearcoat).
         RX7_LOCAL float3 f_env = f_schlick(ndv_s, f0);
-        float3 refl = environment(R_surf, P, roughness, open_air) * f_env * env_scale;
+        float3 refl = environment(R_surf, P, roughness, open_air, floor_y, ceil_h) * f_env * env_scale;
         if (clearcoat > 0.001) {
             RX7_LOCAL float fc_env = f_schlick_scalar(ndv_s, 0.04) * clearcoat;
-            refl = refl * (1.0 - fc_env) + environment(R_surf, P, cc_roughness, open_air) * (fc_env * env_scale * 1.15);
+            refl = refl * (1.0 - fc_env) +
+                   environment(R_surf, P, cc_roughness, open_air, floor_y, ceil_h) * (fc_env * env_scale * 1.15);
         }
         color = diff_acc + spec_acc + refl * mix(0.45, 1.0, ao) + emissive;
     }

@@ -113,8 +113,10 @@ constexpr std::array<PaintPreset, 5> kFactoryPaints{{
 }};
 
 M4 car_ground_matrix(const drift::CarState& car) {
-    return gfx::translate(gfx::from_plan(car.pos.x, car.pos.y, 0.0f)) *
-           gfx::rotate_y(static_cast<float>(car.yaw));
+    return gfx::translate(gfx::from_plan(car.pos.x, car.pos.y, static_cast<float>(car.pos_z))) *
+           gfx::rotate_y(static_cast<float>(car.yaw)) *
+           gfx::rotate_z(static_cast<float>(car.road_pitch)) *
+           gfx::rotate_x(static_cast<float>(car.road_roll));
 }
 
 // Ground frame plus the cosmetic pitch and roll the body shell is drawn with.
@@ -171,10 +173,10 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
         rf.frame.fog[3] = 0.014f;
     }
 
-    const V3 car_pos = gfx::from_plan(car.pos.x, car.pos.y, 0.0f);
-    const float yaw = static_cast<float>(car.yaw);
-    const V3 fwd{std::cos(yaw), 0.0f, -std::sin(yaw)};
-    const V3 nose = car_pos + fwd * gfx::kCarNoseX + V3{0, 0.62f, 0};
+    const M4 car_ground_mat = precomputed_car_ground ? *precomputed_car_ground : car_ground_matrix(car);
+    const V3 car_pos = gfx::from_plan(car.pos.x, car.pos.y, static_cast<float>(car.pos_z));
+    const V3 fwd = gfx::normalize(car_ground_mat.transform_dir({1.0f, 0.0f, 0.0f}));
+    const V3 nose = car_ground_mat.transform_point({gfx::kCarNoseX, 0.62f, 0.0f});
     rf.frame.head_pos[0] = nose.x;
     rf.frame.head_pos[1] = nose.y;
     rf.frame.head_pos[2] = nose.z;
@@ -191,38 +193,67 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
     if (time_s * 0.23f - std::floor(time_s * 0.23f) < 0.2f) {
         flicker = frand_hash(std::floor(time_s * 18.0f)) > 0.45f ? 1.0f : 0.07f;
     }
-    const auto& lights = garage.lights;
+    struct LightCandidate {
+        float dist2;
+        V3 pos;
+        float intensity;
+        drift::LightTone tone;
+    };
     const V3 focus = gfx::lerp(eye, car_pos, 0.5f);
-    const std::size_t n_lights = lights.size();
-    const std::size_t count = std::min<std::size_t>(n_lights, gfx::kMaxLights);
-    std::array<std::pair<float, std::size_t>, 64> stack_order{};
-    std::vector<std::pair<float, std::size_t>> heap_order;
-    std::pair<float, std::size_t>* order = stack_order.data();
-    if (n_lights > stack_order.size()) {
-        heap_order.resize(n_lights);
-        order = heap_order.data();
+    std::vector<LightCandidate> candidates;
+    candidates.reserve(garage.lights.size() + 48);
+    auto collect_floor_lights = [&](const drift::Garage& fl, bool allow_flicker) {
+        const float ly = static_cast<float>(fl.base_z + fl.light_height);
+        for (std::size_t i = 0; i < fl.lights.size(); ++i) {
+            const V3 lp = gfx::from_plan(fl.lights[i].x, fl.lights[i].y, ly);
+            const V3 d = lp - focus;
+            const drift::LightTone tone = drift::light_tone(fl, i);
+            float lane_intensity = fl.open_air ? 24.0f : (std::abs(fl.lights[i].y) < 12.0 ? 27.0f : 19.0f);
+            if (tone == drift::LightTone::Neon) lane_intensity = 9.0f;
+            const float power = lane_intensity * static_cast<float>(fl.light_power) *
+                                (allow_flicker && i == 13 ? flicker : 1.0f);
+            candidates.push_back({gfx::dot(d, d), lp, power, tone});
+        }
+    };
+    collect_floor_lights(garage, true);
+    if (const drift::ParkingTower* tw_ptr = garage.parking_tower(); tw_ptr != nullptr) {
+        // Include nearby ramp lights & adjacent floor lights when approaching or driving a ramp.
+        const drift::ParkingTower& tw = *tw_ptr;
+        for (int df : {-1, 1}) {
+            const int nf = car.floor_index + df;
+            if (nf >= 0 && nf < drift::ParkingTower::kFloorCount) {
+                if (car.ramp_index >= 0 || std::abs(car.pos.x) > 54.0) {
+                    collect_floor_lights(tw.floor(nf), false);
+                }
+            }
+        }
+        for (const drift::Ramp& r : tw.ramps) {
+            if (r.lower_floor != car.floor_index && r.upper_floor != car.floor_index) continue;
+            const double cx = 0.5 * (r.min_x + r.max_x);
+            for (const double frac : {0.15, 0.40, 0.65, 0.90}) {
+                const double py = r.low_y + (r.high_y - r.low_y) * frac;
+                double rz = 0.0, slope = 0.0;
+                r.sample(py, rz, slope);
+                const V3 lp = gfx::from_plan(cx, py, static_cast<float>(rz) + 2.85f);
+                const V3 d = lp - focus;
+                candidates.push_back({gfx::dot(d, d), lp, 30.0f, drift::LightTone::Cool});
+            }
+        }
     }
-    const float light_y = static_cast<float>(garage.light_height);
-    for (std::size_t i = 0; i < n_lights; ++i) {
-        const V3 d = gfx::from_plan(lights[i].x, lights[i].y, light_y) - focus;
-        order[i] = {gfx::dot(d, d), i};
-    }
-    std::partial_sort(order, order + static_cast<std::ptrdiff_t>(count),
-                      order + static_cast<std::ptrdiff_t>(n_lights));
+    const std::size_t count = std::min<std::size_t>(candidates.size(), gfx::kMaxLights);
+    std::partial_sort(candidates.begin(),
+                      candidates.begin() + static_cast<std::ptrdiff_t>(count),
+                      candidates.end(),
+                      [](const LightCandidate& a, const LightCandidate& b) {
+                          return a.dist2 < b.dist2;
+                      });
     for (std::size_t n = 0; n < count; ++n) {
-        const std::size_t i = order[n].second;
-        const V3 lp = gfx::from_plan(lights[i].x, lights[i].y, light_y);
-        rf.frame.lights[n][0] = lp.x;
-        rf.frame.lights[n][1] = lp.y;
-        rf.frame.lights[n][2] = lp.z;
-        // JIS Z 9110 contrast: brighter over main drive lanes (+/-9.25) than outer stalls (+/-19.0).
-        // Up on the deck every post-top head is the same fitting.
-        const drift::LightTone tone = drift::light_tone(garage, i);
-        float lane_intensity = garage.open_air ? 24.0f : (std::abs(lights[i].y) < 12.0 ? 27.0f : 19.0f);
-        if (tone == drift::LightTone::Neon) lane_intensity = 9.0f;  // a sign's glow, not a fixture
-        rf.frame.lights[n][3] = lane_intensity * static_cast<float>(garage.light_power) *
-                                (i == 13 ? flicker : 1.0f);
-        const gfx::Color tint = gfx::light_rgb(tone);
+        const LightCandidate& c = candidates[n];
+        rf.frame.lights[n][0] = c.pos.x;
+        rf.frame.lights[n][1] = c.pos.y;
+        rf.frame.lights[n][2] = c.pos.z;
+        rf.frame.lights[n][3] = c.intensity;
+        const gfx::Color tint = gfx::light_rgb(c.tone);
         rf.frame.light_colors[n][0] = tint.r;
         rf.frame.light_colors[n][1] = tint.g;
         rf.frame.light_colors[n][2] = tint.b;
@@ -233,6 +264,8 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
     rf.frame.params[2] = flicker;
     rf.frame.params[3] = 1.18f;
     rf.frame.extra[0] = car.gear < 0 ? 1.0f : 0.0f;
+    rf.frame.extra[2] = static_cast<float>(car.pos_z);
+    rf.frame.extra[3] = static_cast<float>(garage.ceiling_height);
     const PaintPreset& pp = kFactoryPaints[paint_index % kFactoryPaints.size()];
     const fx::Paint paint = fx::impact_tint({pp.r, pp.g, pp.b}, hit_flash);
     rf.frame.paint_color[0] = paint.r;
@@ -240,7 +273,7 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
     rf.frame.paint_color[2] = paint.b;
     rf.frame.paint_color[3] = pp.metallic;
 
-    rf.car_ground = precomputed_car_ground ? *precomputed_car_ground : car_ground_matrix(car);
+    rf.car_ground = car_ground_mat;
     rf.car_body = precomputed_car_body ? *precomputed_car_body : car_body_matrix(car, rf.car_ground);
     // Articulated pop-up headlight pods hinged flush on the sloping front fenders.
     const float pod_angle = std::clamp(headlight_open, 0.0f, 1.0f) * gfx::kHeadlightOpenRad;
@@ -407,10 +440,10 @@ int run_headless_capture(const std::string& out_dir) {
     ok = ok && capture("06_garage_wide_east.ppm", 1280, 720, hero, {-26.0f, 1.95f, 18.0f},
                        {10.0f, 1.15f, 6.0f}, 1.12f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
     // B2 signage: the ROTARY CLUB neon and its pink spill, the RX-7 ONLY stencil, DRIFT ZONE.
-    ok = ok && capture("06b_garage_neon_north.ppm", 1280, 720, hero, {-9.0f, 1.6f, -15.0f},
-                       {0.0f, 1.9f, -26.0f}, 1.0f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
-    ok = ok && capture("06c_garage_rx7_only.ppm", 1280, 720, hero, {-31.0f, 1.6f, -16.0f},
-                       {-42.0f, 1.6f, -19.0f}, 1.0f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
+    ok = ok && capture("06b_garage_neon_north.ppm", 1280, 720, hero, {-9.0f, 1.6f, -51.0f},
+                       {0.0f, 1.9f, -62.0f}, 1.0f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
+    ok = ok && capture("06c_garage_rx7_only.ppm", 1280, 720, hero, {-73.0f, 1.6f, -16.0f},
+                       {-84.0f, 1.6f, -19.0f}, 1.0f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
     ok = ok && capture("06d_garage_drift_zone.ppm", 1280, 720, hero, {38.3f, 2.6f, 17.5f},
                        {38.3f, 0.0f, 9.8f}, 1.0f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
     ok = ok && capture("07_wheel_arch_closeup.ppm", 1280, 720, hero, hp + V3{1.55f, 0.52f, 2.05f},
@@ -575,20 +608,22 @@ int run_headless_capture(const std::string& out_dir) {
         }
     }
     const drift::CarState deck_car = sim.state();
-    const V3 rp = gfx::from_plan(deck_car.pos.x, deck_car.pos.y, 0.0f);
+    const float deck_y = static_cast<float>(deck_car.pos_z);
+    const V3 rp = gfx::from_plan(deck_car.pos.x, deck_car.pos.y, deck_y);
     ok = ok && capture("17_deck_spawn_chase.ppm", 1280, 720, deck_car, rp + V3{-6.2f, 2.1f, 1.6f},
                        rp + V3{4.0f, 0.9f, -1.0f}, 1.08f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
-    ok = ok && capture("17b_deck_wide_skyline.ppm", 1280, 720, deck_car, {-38.5f, 2.5f, 22.5f},
-                       {8.0f, 5.0f, -8.0f}, 1.15f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
+    ok = ok && capture("17b_deck_wide_skyline.ppm", 1280, 720, deck_car,
+                       {-38.5f, deck_y + 2.5f, 22.5f}, {8.0f, deck_y + 5.0f, -8.0f}, 1.15f, 1.0f,
+                       0, 1.5f, nullptr, nullptr, nullptr);
     drift::CarState ring_car = deck_car;
     ring_car.pos = {-2.5, -7.6};
     ring_car.yaw = 0.3;
-    const V3 ringp = gfx::from_plan(ring_car.pos.x, ring_car.pos.y, 0.0f);
+    const V3 ringp = gfx::from_plan(ring_car.pos.x, ring_car.pos.y, deck_y);
     ok = ok && capture("17c_deck_drift_ring.ppm", 1280, 720, ring_car, ringp + V3{-3.5f, 1.8f, 6.5f},
-                       {0.0f, 1.4f, 0.0f}, 1.10f, 1.0f, 3, 1.5f, nullptr, nullptr, nullptr);
+                       {0.0f, deck_y + 1.4f, 0.0f}, 1.10f, 1.0f, 3, 1.5f, nullptr, nullptr, nullptr);
     SkidMarks rskids;
     Smoke rsmoke;
-    const float deck_ceil = static_cast<float>(sim.garage().ceiling_height);
+    const float deck_ceil = deck_y + static_cast<float>(sim.garage().ceiling_height);
     for (int step = 0; step < 240 * 3; ++step) {
         drift::ControlInput in{};
         if (step < 420) {
@@ -610,7 +645,7 @@ int run_headless_capture(const std::string& out_dir) {
         }
     }
     const drift::CarState rc = sim.state();
-    const V3 rcp = gfx::from_plan(rc.pos.x, rc.pos.y, 0.0f);
+    const V3 rcp = gfx::from_plan(rc.pos.x, rc.pos.y, static_cast<float>(rc.pos_z));
     const V3 rfwd{static_cast<float>(std::cos(rc.yaw)), 0.0f, static_cast<float>(-std::sin(rc.yaw))};
     const V3 rvel = gfx::normalize(V3{static_cast<float>(rc.vel.x), 0.0f,
                                       static_cast<float>(-rc.vel.y)});
@@ -664,6 +699,38 @@ int run_headless_capture(const std::string& out_dir) {
         gfx::build_hud(overlay, state, 1280, 720);
         ok = capture(course_files[i], 1280, 720, sim.state(), course_camera.eye(), course_camera.look(),
                      course_camera.fov(), 1.0f, 0, 3.0f, nullptr, nullptr, &overlay);
+    }
+
+    // Connected vertical ramp climb + full 7-story tower exterior views.
+    if (ok) {
+        sim = drift::Simulation(sim.params(), drift::make_tokyo_garage());
+        drift::CarState ramp_car = drift::make_rest_state(sim.params(), {77.0, -4.0}, drift::kPi / 2.0);
+        ramp_car.vel = {0.0, 16.0};
+        ramp_car.floor_index = 0;
+        ramp_car.ramp_index = 0;
+        sim.set_state(ramp_car);
+        const drift::CarState rc_state = sim.state();
+        CameraRig ramp_cam;
+        ramp_cam.update(0.01f, rc_state, sim.garage());
+        gfx::HudState rstate;
+        rstate.speed_kmh = drift::length(rc_state.vel) * 3.6;
+        rstate.rpm = 6200.0;
+        rstate.gear = 2;
+        rstate.physics_hz = static_cast<int>(drift::Simulation::kHz);
+        rstate.level_name = drift::level_name(sim.garage().level);
+        rstate.floor_code = drift::floor_code(sim.garage().level);
+        rstate.on_ramp = true;
+        rstate.camera_name = ramp_cam.name();
+        gfx::HudBatch rhud;
+        gfx::build_hud(rhud, rstate, 1280, 720);
+        ok = capture("23_ramp_climb.ppm", 1280, 720, rc_state, ramp_cam.eye(), ramp_cam.look(),
+                     ramp_cam.fov(), 1.0f, 0, 3.0f, nullptr, nullptr, &rhud);
+
+        // Exterior 3/4 view of the 7-story parking tower under the night skyline.
+        sim = drift::Simulation(sim.params(), drift::make_open_deck());
+        ok = ok && capture("24_tower_exterior.ppm", 1280, 720, sim.state(),
+                           {126.0f, 46.0f, 102.0f}, {0.0f, 16.0f, 0.0f}, 1.05f, 1.0f, 0, 1.5f,
+                           nullptr, nullptr, nullptr);
     }
     const auto samples = renderer.sample_count();
     {
@@ -1011,7 +1078,9 @@ int run_game(const app::Options& options) {
         headlight_open += std::clamp(target_hl - headlight_open, -max_step, max_step);
         const WheelSlide slide = analyse_slide(car, vp);
         if (!paused) skids.update(slide);
-        smoke.update(fx_dt, slide, car, static_cast<float>(sim.garage().ceiling_height));
+        const float smoke_ceil = static_cast<float>(
+            car.ramp_index >= 0 ? (car.pos_z + 3.2) : (sim.garage().base_z + sim.garage().ceiling_height));
+        smoke.update(fx_dt, slide, car, smoke_ceil);
         flames.update(fx_dt, car);
         if (max_impact > 0.5 * vp.mass) {
             const float strength = static_cast<float>(std::min(1.0, max_impact / (vp.mass * 10.0)));
@@ -1085,7 +1154,9 @@ int run_game(const app::Options& options) {
             hud_state.drifting = sc.drifting;
             hud_state.near_pillar = sc.near_pillar;
             hud_state.scraping = sc.scraping;
+            hud_state.circling = sc.circling;
             hud_state.links = sc.links;
+            hud_state.floor_changes = sc.floor_changes;
             hud_state.banked = banked_points;
             hud_state.banked_age = elapsed - banked_at;
             hud_state.assist = vp.stability_assist > 0.0;
@@ -1108,6 +1179,8 @@ int run_game(const app::Options& options) {
             hud_state.camera_name = camera.name();
             hud_state.paint_name = kFactoryPaints[paint_index].name;
             hud_state.level_name = drift::level_name(sim.garage().level);
+            hud_state.floor_code = drift::floor_code(sim.garage().level);
+            hud_state.on_ramp = car.ramp_index >= 0;
             hud_state.diff_name = drift::diff_name(vp.diff.type);
             hud_state.engine_map_name = drift::engine_map_name(vp.engine.map);
             hud_layout = &gfx::build_hud_cached(hud, hud_state, static_cast<std::uint32_t>(dw), static_cast<std::uint32_t>(dh));

@@ -1,6 +1,8 @@
-// drift/simulation.hpp — vehicle + garage collision + drift scoring at a fixed rate.
+// drift/simulation.hpp — vehicle + multi-floor garage collision + drift scoring at a fixed rate.
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 
@@ -10,30 +12,63 @@
 namespace drift {
 
 struct DriftScore {
+    static constexpr std::size_t kTrailSize = 32;  ///< 16 s of spatial history at 0.5 s cadence
+
     double combo{0.0};
     double multiplier{1.0};
     double total{0.0};
     double best_combo{0.0};
-    double drift_time{0.0};  ///< continuous seconds in the current drift
-    double idle_time{0.0};   ///< seconds since the drift ended (combo banks after a grace period)
+    double drift_time{0.0};   ///< continuous seconds in the current drift
+    double idle_time{0.0};    ///< seconds since the drift ended (combo banks after a grace period)
     double angle_deg{0.0};
     bool drifting{false};
-    bool near_pillar{false};  ///< drifting within kPillarClipGap of a pillar ("PILLAR CLIP")
+    bool near_pillar{false};  ///< drifting within kPillarClipGap of a fresh pillar ("PILLAR CLIP")
     bool scraping{false};     ///< touching a wall, pillar or barrier: the slide earns nothing
+    bool circling{false};     ///< going in circles / donutting in the same zone: penalized
+    bool combo_lost_to_impact{false};  ///< true only on the tick a collision wipes a running combo
     int links{0};             ///< drifts chained into the running combo after the first
+    int floor_changes{0};     ///< distinct new floors reached during the current drift chain
+    double circle_penalty_rate{0.0};  ///< 0 = fresh line, 1 = full anti-circle penalty active
+
+    // Internal anti-circle / spatial-freshness state (value-typed for deterministic equality):
+    double same_dir_turn_rad{0.0};    ///< accumulated signed yaw (rad) in current drift direction
+    int turn_sign{0};                 ///< -1 (right), 0 (none), +1 (left)
+    Vec2 last_track_pos{};
+    bool has_track_pos{false};
+    int last_floor{0};
+    std::uint8_t visited_floors_mask{0};  ///< bitmask of stories touched in the active chain
+    std::array<double, 7> floor_cooldown{};  ///< per-floor revisit cooldown (prevents ramp ping-pong)
+    int last_pillar_id{-1};
+    double same_pillar_time{0.0};
+    double pillar_away_time{0.0};
+    std::array<Vec2, kTrailSize> trail_pos{};
+    std::array<std::int8_t, kTrailSize> trail_floor{};
+    std::uint8_t trail_head{0};
+    std::uint8_t trail_count{0};
+    double trail_sample_timer{0.0};
+    double stale_heat{0.0};
     bool operator==(const DriftScore&) const noexcept = default;
 };
 
-/// A drift with this much room or less to the nearest pillar scores, and builds its
+/// A drift with this much room or less to the nearest fresh pillar scores, and builds its
 /// multiplier, kPillarClipBonus times faster (drift-game's pillar clip).
 inline constexpr double kPillarClipGap = 1.5;  ///< m, car box to pillar face
 inline constexpr double kPillarClipBonus = 1.65;
+/// Base bonus awarded when an active drift chain reaches a new floor via a vertical ramp.
+/// Scales by multiplier and escalates +50% per consecutive new floor in the same chain, while
+/// also raising the combo multiplier cap by +0.5x per new floor (up to 8.0x).
+inline constexpr double kFloorChangeBonus = 1000.0;
+inline constexpr double kFloorMultiplierBoost = 0.5;
+inline constexpr double kMaxTowerMultiplier = 8.0;
+/// Extended combo link grace window while climbing/descending a ramp (vs 1.2 s on flat floors).
+inline constexpr double kRampGraceSeconds = 2.5;
 
 /// Advances the score for one step. An impact cancels the running combo; `contact` (any touch
-/// this step) pauses scoring without cancelling; `pillar_gap` is pillar_clearance() for the car.
+/// this step) pauses scoring without cancelling; `pillar_gap` is pillar_clearance() for the car;
+/// `pillar_id` identifies the clipped pillar (-1 for synthetic single-pillar/unit-test calls).
 void update_drift_score(DriftScore& score, const CarState& s, double dt, bool impact,
                         double pillar_gap = std::numeric_limits<double>::infinity(),
-                        bool contact = false) noexcept;
+                        bool contact = false, int pillar_id = -1) noexcept;
 
 /// Rate-limits raw (often digital keyboard) controls toward their targets.
 ControlInput shape_input(const ControlInput& previous, const ControlInput& raw, double dt) noexcept;
@@ -63,17 +98,18 @@ public:
         return interpolate(previous_, current_, alpha);
     }
     /// Overwrite the dynamic state (tests / scripted scenarios). Previous is set equal.
-    void set_state(const CarState& s) noexcept {
-        current_ = s;
-        previous_ = s;
-    }
+    void set_state(const CarState& s) noexcept;
+    /// Explicitly place the car on a given tower floor / ramp (for tests and tools).
+    void set_floor(int floor_index, int ramp_index = -1) noexcept;
 
     OBB car_box(const CarState& s) const noexcept {
         return OBB{s.pos + rotate(Vec2{params_.box_center_x, 0.0}, s.yaw),
                    {params_.half_length, params_.half_width}, s.yaw};
     }
 
-    const Garage& garage() const noexcept { return garage_; }
+    /// Active floor's layout (tracks the car automatically as it drives up/down vertical ramps).
+    const Garage& garage() const noexcept;
+    const ParkingTower* tower() const noexcept { return garage_.parking_tower(); }
     const VehicleParams& params() const noexcept { return params_; }
     void set_diff(const DiffParams& diff) noexcept { params_.diff = diff; }
     void set_stability_assist(double amount) noexcept { params_.stability_assist = amount; }
@@ -99,6 +135,10 @@ private:
         double max_speed{0.0};
         bool touched{false};
     };
+    const Garage& floor_layout(int floor_idx) const noexcept;
+    void sync_surface(CarState& s) const noexcept;
+    void advance_surface_mode(Vec2 pos, int& floor_idx, int& ramp_idx) const noexcept;
+    Contact probe_contact(const OBB& box, int floor_idx, int ramp_idx) const noexcept;
     Contacts resolve_contacts(CarState& s, const Contact* initial_contact = nullptr) const noexcept;
 
     VehicleParams params_;

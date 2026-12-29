@@ -67,10 +67,14 @@ TEST_CASE(geometry, all_procedural_meshes_are_valid_and_non_degenerate) {
     const drift::VehicleParams vp{};
     const float r = static_cast<float>(vp.wheel_radius);
 
-    const Bounds gb = check_mesh_validity(gfx::build_garage(g), "garage");
-    CHECK(gb.min_x >= static_cast<float>(g.min_x) - 1.5f);
-    CHECK(gb.max_x <= static_cast<float>(g.max_x) + 1.5f);
-    CHECK(gb.min_y >= -0.01f && gb.max_y <= static_cast<float>(g.ceiling_height) + 0.05f);
+    const Bounds fb = check_mesh_validity(gfx::build_single_floor(g), "single_floor_b2");
+    CHECK(fb.min_x >= static_cast<float>(g.min_x) - 1.5f);
+    CHECK(fb.max_x <= static_cast<float>(g.max_x) + 1.5f);
+    CHECK(fb.min_y >= -0.01f &&
+          fb.max_y <= static_cast<float>(g.ceiling_height + g.slab_thickness) + 0.05f);
+
+    const Bounds tb = check_mesh_validity(gfx::build_garage(g), "connected_tower");
+    CHECK(tb.max_y > 35.0f);  // stacks all 7 stories + night skyline dome
 
     // The baked RX-7 wireframe on the 2425 mm wheelbase: 4.244 m long,
     // 1.894 m over the door mirrors, 1.191 m tall, 0.112 m underbody clearance, the figures
@@ -322,7 +326,7 @@ TEST_CASE(geometry, spirit_r_badge_and_front_plate_follow_the_reference_photos) 
 
 TEST_CASE(geometry, garage_overhead_signs_and_grates_respect_clearances) {
     const drift::Garage g = drift::make_tokyo_garage();
-    const std::vector<gfx::Vertex> garage = gfx::build_garage(g);
+    const std::vector<gfx::Vertex> garage = gfx::build_single_floor(g);
 
     int grate_verts = 0;
     int flicker_verts = 0;
@@ -402,7 +406,7 @@ TEST_CASE(geometry, floor_layers_stack_in_order_and_depth_tells_them_apart) {
 
 TEST_CASE(geometry, b2_draws_a_neon_sign_not_a_tube_at_its_neon_light) {
     const drift::Garage g = drift::make_tokyo_garage();
-    const std::vector<gfx::Vertex> garage = gfx::build_garage(g);
+    const std::vector<gfx::Vertex> garage = gfx::build_single_floor(g);
     const gfx::Color neon = gfx::lamp_rgb(drift::LightTone::Neon);
     const gfx::Color cool = gfx::lamp_rgb(drift::LightTone::Cool);
     for (std::size_t i = 0; i < g.lights.size(); ++i) {
@@ -437,11 +441,12 @@ TEST_CASE(geometry, b2_draws_a_neon_sign_not_a_tube_at_its_neon_light) {
 
 TEST_CASE(geometry, the_roof_deck_matches_its_collision_world_and_has_no_ceiling) {
     const drift::Garage g = drift::make_open_deck();
-    const std::vector<gfx::Vertex> deck = gfx::build_garage(g);
-    CHECK(deck.size() == gfx::build_open_deck(g).size());  // build_garage dispatches on open_air
-    CHECK(deck.size() != gfx::build_garage(drift::make_tokyo_garage()).size());
+    const std::vector<gfx::Vertex> deck = gfx::build_open_deck(g);
+    CHECK(deck.size() == gfx::build_single_floor(g).size());
+    CHECK(gfx::build_garage(g).size() == gfx::build_garage(drift::make_tokyo_garage()).size());
     check_mesh_validity(deck, "roof_deck");
 
+    const float base_y = static_cast<float>(g.base_z);
     const float lamp_h = static_cast<float>(g.light_height);
     auto inside_obstacle = [&](float x, float z, float pad) {
         for (const drift::Obstacle& o : g.obstacles) {
@@ -469,17 +474,18 @@ TEST_CASE(geometry, the_roof_deck_matches_its_collision_world_and_has_no_ceiling
     }
     for (const gfx::Vertex& v : probes) {
         const int m = static_cast<int>(v.mat + 0.5f);
+        const float rel_y = v.py - base_y;
         const bool on_deck = std::abs(v.px) < static_cast<float>(g.max_x) - 0.6f &&
                              std::abs(v.pz) < static_cast<float>(g.max_y) - 0.6f;
         // Open sky: nothing over the deck between the lamp heads and the sky dome.
-        if (on_deck && v.py > lamp_h + 0.3f && v.py < 200.0f) ++overhead;
+        if (on_deck && rel_y > lamp_h + 0.3f && rel_y < 200.0f) ++overhead;
         // Anything standing in the drivable space has a collision box under it.
-        if (on_deck && v.py > 0.02f && v.py < lamp_h && !inside_obstacle(v.px, v.pz, 0.1f)) {
+        if (on_deck && rel_y > 0.02f && rel_y < lamp_h && !inside_obstacle(v.px, v.pz, 0.1f)) {
             ++floating;
         }
-        if (m == static_cast<int>(gfx::mat::FloorPaint) && (!on_deck || v.py > 0.02f)) ++stray_paint;
-        if (m == static_cast<int>(gfx::mat::Emissive) && std::hypot(v.px, v.pz) > 85.0f &&
-            v.py < 200.0f) {
+        if (m == static_cast<int>(gfx::mat::FloorPaint) && (!on_deck || rel_y > 0.02f)) ++stray_paint;
+        if (m == static_cast<int>(gfx::mat::Emissive) && std::hypot(v.px, v.pz) > 130.0f &&
+            rel_y < 200.0f) {
             ++city_windows;
         }
     }
@@ -490,14 +496,14 @@ TEST_CASE(geometry, the_roof_deck_matches_its_collision_world_and_has_no_ceiling
 
     // Every light the shader is fed has a lit head drawn at its position and height.
     for (std::size_t i = 0; i < g.lights.size(); ++i) {
-        const gfx::V3 c = gfx::from_plan(g.lights[i].x, g.lights[i].y, lamp_h);
+        const gfx::V3 c = gfx::from_plan(g.lights[i].x, g.lights[i].y, base_y + lamp_h);
         const float want = i == 13 ? gfx::mat::Flicker : gfx::mat::Emissive;
         const gfx::Color lens = gfx::lamp_rgb(drift::light_tone(g, i));
         int lit = 0;
         int wrong_tone = 0;
         for (const gfx::Vertex& v : deck) {
             if (v.mat == want && std::abs(v.px - c.x) < 0.7f && std::abs(v.pz - c.z) < 0.2f &&
-                v.py > lamp_h && v.py < lamp_h + 0.12f) {
+                v.py > base_y + lamp_h && v.py < base_y + lamp_h + 0.12f) {
                 ++lit;
                 if (v.r != lens.r || v.g != lens.g || v.b != lens.b) ++wrong_tone;
             }
@@ -513,16 +519,53 @@ TEST_CASE(geometry, every_covered_course_has_a_ceiling_and_only_parapets_on_open
     for (drift::Level level = drift::Level::Practice; level != drift::Level::TokyoB2;
          level = drift::next_level(level)) {
         const drift::Garage g = drift::make_garage(level);
-        const auto mesh = gfx::build_garage(g);
+        const auto mesh = gfx::build_single_floor(g);
         check_mesh_validity(mesh, drift::level_name(level));
+        const float ceil_y = static_cast<float>(g.base_z + g.ceiling_height);
         bool ceiling = false;
         bool skyline = false;
         for (const auto& v : mesh) {
-            if (std::abs(v.py - static_cast<float>(g.ceiling_height)) < 0.001f && v.ny < -0.9f) ceiling = true;
+            if (std::abs(v.py - ceil_y) < 0.002f && v.ny < -0.9f) ceiling = true;
             if (std::abs(v.px) > static_cast<float>(g.max_x + 8.0) ||
                 std::abs(v.pz) > static_cast<float>(g.max_y + 8.0)) skyline = true;
         }
         CHECK(ceiling);
         CHECK(skyline == (g.parapet_height > 0.0));
+    }
+}
+
+TEST_CASE(geometry, connected_tower_mesh_stacks_all_seven_floors_and_six_ramps) {
+    const auto tower = drift::shared_parking_tower();
+    const auto mesh = gfx::build_tower(*tower);
+    check_mesh_validity(mesh, "parking_tower");
+
+    // Verify drivable floor slab triangles exist at all 7 story elevations.
+    for (int f = 0; f < drift::ParkingTower::kFloorCount; ++f) {
+        const float fy = static_cast<float>(tower->floor(f).base_z);
+        bool found_slab = false;
+        for (const auto& v : mesh) {
+            if (v.mat == gfx::mat::Concrete && std::abs(v.py - fy) < 0.01f && v.ny > 0.99f) {
+                found_slab = true;
+                break;
+            }
+        }
+        CHECK_MSG(found_slab, "missing concrete floor slab for story %d at y=%.2f", f,
+                  static_cast<double>(fy));
+    }
+
+    // Verify sloped ramp surface triangles bridge every adjacent floor pair.
+    for (std::size_t i = 0; i < tower->ramps.size(); ++i) {
+        const drift::Ramp& r = tower->ramps[i];
+        const float mid_y = static_cast<float>(0.5 * (r.low_z + r.high_z));
+        bool found_ramp = false;
+        for (const auto& v : mesh) {
+            if (v.mat == gfx::mat::Concrete && v.px >= static_cast<float>(r.min_x) - 0.1f &&
+                v.px <= static_cast<float>(r.max_x) + 0.1f && std::abs(v.py - mid_y) < 0.6f &&
+                v.ny > 0.85f && v.ny < 0.999f) {
+                found_ramp = true;
+                break;
+            }
+        }
+        CHECK_MSG(found_ramp, "missing sloped concrete ramp mesh for ramp %zu", i);
     }
 }

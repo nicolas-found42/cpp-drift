@@ -50,7 +50,8 @@ struct FxRng {
 // --------------------------------------------------------------------------------------------
 struct WheelSlide {
     std::array<float, 4> intensity{};  ///< 0..1
-    std::array<V3, 4> contact{};       ///< render-space contact points
+    std::array<V3, 4> contact{};       ///< render-space contact points (includes elevation)
+    V3 road_normal{0, 1, 0};           ///< surface normal under the car
     float screech{0.0f};
     float pitch{0.5f};
 };
@@ -59,6 +60,12 @@ inline WheelSlide analyse_slide(const drift::CarState& c, const drift::VehiclePa
     WheelSlide out{};
     const double cy = std::cos(c.yaw);
     const double sy = std::sin(c.yaw);
+    const double sp = std::sin(c.road_pitch);
+    const double sr = std::sin(c.road_roll);
+    const M4 road_rot = gfx::rotate_y(static_cast<float>(c.yaw)) *
+                        gfx::rotate_z(static_cast<float>(c.road_pitch)) *
+                        gfx::rotate_x(static_cast<float>(c.road_roll));
+    out.road_normal = gfx::normalize(road_rot.transform_dir({0, 1, 0}));
     const drift::Vec2 vl{cy * c.vel.x + sy * c.vel.y, -sy * c.vel.x + cy * c.vel.y};
     const bool has_ack = std::abs(c.front_steer[0]) > 1e-9 || std::abs(c.front_steer[1]) > 1e-9;
     float rear = 0.0f;
@@ -79,7 +86,8 @@ inline WheelSlide analyse_slide(const drift::CarState& c, const drift::VehiclePa
                         std::clamp(static_cast<float>(slide - 1.5) / 5.5f, 0.0f, 1.0f);
         out.intensity[w] = k;
         const drift::Vec2 wp{c.pos.x + cy * r.x - sy * r.y, c.pos.y + sy * r.x + cy * r.y};
-        out.contact[w] = gfx::from_plan(wp.x, wp.y, 0.0f);
+        const float wy = static_cast<float>(c.pos_z + r.x * sp + r.y * sr);
+        out.contact[w] = gfx::from_plan(wp.x, wp.y, wy);
         if (w < 2) front = std::max(front, k); else rear = std::max(rear, k);
     }
     out.screech = std::max(rear, 0.75f * front);
@@ -94,9 +102,10 @@ class SkidMarks {
 public:
     static constexpr std::size_t kMaxSegments = 8192;  // rx7-garage's ring depth
     void update(const WheelSlide& ws) {
+        const V3 lift = ws.road_normal * gfx::layer::kSkid;
         for (std::size_t w = 0; w < 4; ++w) {
             const float k = ws.intensity[w];
-            const V3 p{ws.contact[w].x, gfx::layer::kSkid, ws.contact[w].z};
+            const V3 p = ws.contact[w] + lift;
             if (k > 0.10f) {
                 if (!active_[w]) {
                     active_[w] = true;
@@ -104,7 +113,7 @@ public:
                 } else {
                     const V3 diff = p - last_[w];
                     if (gfx::dot(diff, diff) > 0.18f * 0.18f) {
-                        add(last_[w], p, 0.55f * k + 0.15f);
+                        add(last_[w], p, ws.road_normal, 0.55f * k + 0.15f);
                         last_[w] = p;
                     }
                 }
@@ -131,10 +140,9 @@ private:
         static std::atomic<std::uint64_t> counter{1};
         return counter.fetch_add(1, std::memory_order_relaxed);
     }
-    void add(V3 a, V3 b, float alpha) {
+    void add(V3 a, V3 b, V3 n, float alpha) {
         const V3 d = gfx::normalize(b - a);
-        const V3 side = gfx::cross(d, V3{0, 1, 0}) * 0.11f;
-        const V3 n{0, 1, 0};
+        const V3 side = gfx::normalize(gfx::cross(d, n)) * 0.11f;
         const float m = gfx::mat::Skid;
         gfx::Vertex* dst = nullptr;
         if (verts_.size() < kMaxSegments * 6) {

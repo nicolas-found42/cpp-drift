@@ -27,15 +27,17 @@ once and use **Launch the native macOS app** in the macOS quick start.
 
 ## Courses
 
-| Course | Layout |
-|---|---|
-| B2 Garage | Low beams, narrow bays, a two-way pillar spine and Jersey barriers |
-| Roof Deck | Night skyline, median planters and a painted drift ring around the centre mast |
-| B2 Practice | Compact indoor course with a 5.5 m practice ring |
-| Gymkhana | Open central plaza and a 16-pillar perimeter for slalom runs |
-| Figure Eight | Covered deck with two low islands and long perimeter sweepers |
-| P2 Night Shift | Open-sided covered parking with 12 pillars and a wide central spine |
-| P3 Slalom | Two parallel rows of pillars around a long covered straight |
+All seven courses are extended to a unified 168 m × 124 m parking-structure footprint and stacked vertically into a single seven-story Tokyo parking tower (`B2F` through `RF`), linked by six alternating east/west express ramps (`N` or D-pad Up still jumps directly to any floor's start box).
+
+| Floor | Course | Layout |
+|---|---|---|
+| B2F | B2 Garage | Low beams, narrow bays, a two-way pillar spine, outer express rings and east ramp up |
+| B1F | B2 Practice | Extended indoor floor with the 5.56 m central practice ring and four outer corner drift rings |
+| 1F | Gymkhana | Open central plaza with a 9.85 m drift ring and flanking 16-pillar slalom wings |
+| 2F | Figure Eight | Open-sided elevated deck with twin median islands, outer sweeper islands and skyline views |
+| 3F | P2 Night Shift | Open-sided covered parking with a wide central spine and dual extended column bays |
+| 4F | P3 Slalom | Two 112 m parallel slalom pillar rows and sweeping return boulevards feeding the rooftop ramp |
+| RF | Roof Deck | Open-air rooftop with night skyline, median planters and a painted drift ring around the centre mast |
 
 ## Controls
 
@@ -71,15 +73,23 @@ self-alignment `VehicleParams::countersteer_assist` and direct analog stick stee
 to compare the default 2-Way LSD against 1.5-Way LSD, OEM Torsen T-1, and welded spool.
 
 **Scoring.** The combo grows with slip angle × speed and a multiplier that rises 0.5× every 2 s of
-unbroken drift (to 5×). Drifting with 1.5 m or less between the car and a pillar is a **pillar
-clip**: the combo and multiplier build 1.65× faster. Touching a wall, pillar or barrier pauses the
-score. Contact above 4.2 m/s normal approach speed cancels the combo, or above 3.2 m/s on Gymkhana. Catching the next drift within 1.2 s links it into the same combo;
-otherwise it banks into TOTAL. BEST keeps the session's best combo across resets.
+unbroken drift (to 5× on a single floor, or up to **8×** when chaining across multiple stories).
+Drifting with 1.5 m or less between the car and a fresh pillar is a **pillar clip**: the combo and
+multiplier build 1.65× faster. Carrying a drift chain up or down a connecting ramp onto a new floor
+(with an extended 2.5 s link grace window on ramps and a 25 s per-floor revisit cooldown that
+prevents ramp ping-pong) raises the multiplier cap by `+0.5×`, resets spatial heat, and awards an
+escalating `+1,000 × multiplier × (1 + 0.5 × (new_floors − 1))` floor chain bonus. Going in circles or camping a single pillar is penalized: continuous same-direction
+rotation beyond 243°, revisiting the same patch of concrete, or orbiting one pillar triggers
+`CIRCLING!`, halts scoring, and bleeds the multiplier and combo until you transition direction or
+sweep into fresh ground. Touching a wall, pillar or barrier pauses the score. Contact above 4.2 m/s
+normal approach speed cancels the combo, or above 3.2 m/s on Gymkhana. Catching the next drift
+within 1.2 s links it into the same combo; otherwise it banks into TOTAL. BEST keeps the session's
+best combo across resets.
 
 **HUD.** The score panel with a signed slip gauge (fills toward the side the tail hangs out), a centre
-banner (DRIFT / PILLAR CLIP / SCRAPING / LINK IT / banked points), load pads per tyre and a G-ball
-above the tachometer, a HANDBRAKE light, and AUDIO OFF when there is no audio device (MUTED is the
-`M` key).
+banner (DRIFT / PILLAR CLIP / CIRCLING / SCRAPING / LINK IT / banked points), floor/ramp status,
+load pads per tyre and a G-ball above the tachometer, a HANDBRAKE light, and AUDIO OFF when there is
+no audio device (MUTED is the `M` key).
 
 ## Verification and tools
 
@@ -101,6 +111,7 @@ at wide and portrait sizes. [Automated and hands-on checks](docs/VALIDATION.md)
 - `physics/` contains the 240 Hz vehicle simulation, combined-slip tyres, drivetrain, swept collisions and course layouts.
 - `game/` contains the SDL entry point, both renderers, procedural scenery, HUD and stereo DSP.
 - `tools/drift_bench.cpp` reports handling figures by engine map and differential. The `car_glb` build target exports the current car for comparison with `tools/glb_scan.py`.
-- `tools/drift_ai_train.cpp` and `tools/drift_ai_bench.cpp` train and benchmark the headless, muted neural drift AI (`physics/include/drift/drift_ai.hpp`) constrained strictly to legal 16-bit SDL2 gamepad inputs (`--ai` lets the trained policy drive in `rx7drift`).
+- `tools/drift_ai_train.cpp` and `tools/drift_ai_bench.cpp` train and benchmark the headless, muted neural drift AI (`physics/include/drift/drift_ai.hpp`) constrained strictly to legal 30 Hz 16-bit SDL2 gamepad inputs (`--ai` lets the trained policy drive in `rx7drift`). [RL training and telemetry research](docs/drift-ai-training-research.md)
+- `tools/drift_ai_tui.py` is a zero-dependency motorsport pit-wall TUI that visualizes live training (`--train`, `--watch-log`) and 15 Hz cockpit/tower replays (`--demo`, `--snapshot`) in plain gamer/car-enthusiast language.
 - The SDL-free `handling_bench` runs 500 scripted driving cases and pairs results against a frozen baseline. [Handling benchmark and tuning workflow](docs/HANDLING.md)
 - `tools/glb_bake.py` creates the baked mesh header from a donor GLB. [Model reference catalogue](docs/rx7-fd3s-reference-images.md), [third-party notes](docs/THIRD_PARTY.md)

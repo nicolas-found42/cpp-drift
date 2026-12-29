@@ -808,3 +808,155 @@ TEST_CASE(drift, opposite_steering_mirrors_the_trajectory) {
     CHECK_NEAR(left.state().pos.y, -right.state().pos.y, 1e-8);
     CHECK_NEAR(left.state().pos.x, right.state().pos.x, 1e-8);
 }
+
+TEST_CASE(drift, continuous_circling_and_pillar_camping_are_penalized_while_transitions_score) {
+    const VehicleParams vp{};
+    DriftScore donut{};
+    double theta = 0.0;
+    const double radius = 6.0;
+    const double omega = 1.6;  // rad/s (~3.9 s per full circle)
+    double peak_combo = 0.0;
+    bool flagged_circling = false;
+    for (int t = 0; t < static_cast<int>(10.0 * Simulation::kHz); ++t) {
+        theta += omega * Simulation::kDt;
+        CarState c = make_rest_state(vp, {radius * std::cos(theta), radius * std::sin(theta)},
+                                     theta + kPi * 0.5 + 0.55);
+        const Vec2 tang{-std::sin(theta), std::cos(theta)};
+        c.vel = tang * (radius * omega);
+        c.yaw_rate = omega;
+        update_drift_score(donut, c, Simulation::kDt, false, 0.8, false, /*pillar_id=*/4);
+        peak_combo = std::max(peak_combo, donut.combo);
+        if (donut.circling) flagged_circling = true;
+    }
+    CHECK(flagged_circling);
+    CHECK(donut.circle_penalty_rate > 0.9);
+    CHECK_MSG(donut.combo < peak_combo * 0.5,
+              "circling failed to bleed combo (end %.1f vs peak %.1f)", donut.combo, peak_combo);
+    // Draining a positive combo all the way to zero via circling must NOT flag combo_lost_to_impact.
+    for (int t = 0; t < static_cast<int>(10.0 * Simulation::kHz) && donut.combo > 0.0; ++t) {
+        theta += omega * Simulation::kDt;
+        CarState c = make_rest_state(vp, {radius * std::cos(theta), radius * std::sin(theta)},
+                                     theta + kPi * 0.5 + 0.55);
+        const Vec2 tang{-std::sin(theta), std::cos(theta)};
+        c.vel = tang * (radius * omega);
+        c.yaw_rate = omega;
+        update_drift_score(donut, c, Simulation::kDt, false, 0.8, false, /*pillar_id=*/4);
+        CHECK(!donut.combo_lost_to_impact);
+    }
+    CHECK(donut.combo == 0.0);
+    // Whereas an actual collision wiping a positive combo MUST set combo_lost_to_impact.
+    DriftScore crash_sc{};
+    CarState slide = make_rest_state(vp, {0.0, 0.0}, 0.5);
+    slide.vel = {14.0, 0.0};
+    for (int t = 0; t < 120; ++t) update_drift_score(crash_sc, slide, Simulation::kDt, false);
+    REQUIRE(crash_sc.combo > 0.0);
+    update_drift_score(crash_sc, slide, Simulation::kDt, /*impact=*/true);
+    CHECK(crash_sc.combo == 0.0);
+    CHECK(crash_sc.combo_lost_to_impact);
+
+    // Opposite-direction S-turn transitions sweeping across fresh concrete keep earning cleanly.
+    DriftScore slalom{};
+    Vec2 pos{0.0, 0.0};
+    for (int leg = 0; leg < 4; ++leg) {
+        const double sign = (leg % 2 == 0) ? 1.0 : -1.0;
+        for (int t = 0; t < static_cast<int>(2.0 * Simulation::kHz); ++t) {
+            pos += Vec2{16.0 * Simulation::kDt, sign * 5.0 * Simulation::kDt};
+            CarState c = make_rest_state(vp, pos, sign * 1.0);
+            c.vel = {16.0, sign * 5.0};
+            c.yaw_rate = sign * 0.9;
+            update_drift_score(slalom, c, Simulation::kDt, false, 0.9, false, /*pillar_id=*/leg);
+            CHECK(!slalom.circling);
+        }
+    }
+    CHECK_MSG(slalom.combo > 2000.0, "slalom combo=%.1f mult=%.1f", slalom.combo, slalom.multiplier);
+    CHECK(slalom.multiplier >= 4.0);
+}
+
+TEST_CASE(drift, climbing_to_a_new_floor_awards_escalating_bonus_and_raises_multiplier_cap) {
+    const VehicleParams vp{};
+    DriftScore sc{};
+    CarState c = make_rest_state(vp, {75.0, 0.0}, kPi * 0.5);
+    c.vel = {-6.0, 12.0};
+    c.yaw_rate = 1.2;
+    c.floor_index = 0;
+    // Build a 5.0x combo on the starting floor.
+    for (int t = 0; t < static_cast<int>(18.0 * Simulation::kHz); ++t) {
+        c.pos += c.vel * Simulation::kDt;
+        c.yaw_rate = 0.0;  // straight-slip virtual progression without circling
+        update_drift_score(sc, c, Simulation::kDt, false);
+    }
+    REQUIRE(sc.combo > 0.0);
+    CHECK_NEAR(sc.multiplier, 5.0, 1e-9);
+    sc.stale_heat = 0.75;
+    sc.same_dir_turn_rad = 4.0;
+
+    // 1st new floor: unlocks 5.5x cap, adds +1000 * 5.5 * 1.0 = +5500 pts, resets heat.
+    const double before_f1 = sc.combo;
+    c.floor_index = 1;
+    update_drift_score(sc, c, Simulation::kDt, false);
+    CHECK(sc.floor_changes == 1);
+    CHECK_NEAR(sc.multiplier, 5.5, 1e-9);
+    CHECK(sc.combo >= before_f1 + kFloorChangeBonus * 5.5);
+    CHECK(sc.stale_heat == 0.0);
+    CHECK(sc.same_dir_turn_rad == 0.0);
+
+    // 2nd new floor in the same chain: unlocks 6.0x cap and escalates +50% (+1000 * 6.0 * 1.5 = +9000).
+    const double before_f2 = sc.combo;
+    c.floor_index = 2;
+    update_drift_score(sc, c, Simulation::kDt, false);
+    CHECK(sc.floor_changes == 2);
+    CHECK_NEAR(sc.multiplier, 6.0, 1e-9);
+    CHECK(sc.combo >= before_f2 + kFloorChangeBonus * 6.0 * 1.5);
+
+    // Returning to an already-visited floor (floor 1) does NOT escalate floor_changes or cap,
+    // and does NOT award another new-floor chain bonus.
+    const double before_repeat = sc.combo;
+    c.floor_index = 1;
+    update_drift_score(sc, c, Simulation::kDt, false);
+    CHECK(sc.floor_changes == 2);
+    CHECK_NEAR(sc.multiplier, 6.0, 1e-9);
+    CHECK(sc.combo < before_repeat + 100.0);
+
+    // On a ramp, the link grace window extends past 1.2 s so floor-to-floor chains survive the climb.
+    CarState straight = make_rest_state(vp, {75.0, 10.0}, kPi * 0.5);
+    straight.vel = {0.0, 14.0};
+    straight.floor_index = 1;
+    straight.ramp_index = 1;
+    for (int t = 0; t < static_cast<int>(1.8 * Simulation::kHz); ++t) {
+        update_drift_score(sc, straight, Simulation::kDt, false);
+    }
+    CHECK(sc.combo > 0.0);
+
+    // Banking out and immediately ping-ponging back to floor 2 within the revisit cooldown must
+    // NOT farm another new-floor bonus (even with a short wheelspin).
+    DriftScore pp{};
+    pp.last_floor = 0;
+    CarState d = make_rest_state(vp, {75.0, 0.0}, kPi * 0.5);
+    d.vel = {-6.0, 12.0};
+    d.floor_index = 0;
+    for (int t = 0; t < static_cast<int>(2.0 * Simulation::kHz); ++t) {
+        d.pos += d.vel * Simulation::kDt;
+        update_drift_score(pp, d, Simulation::kDt, false);
+    }
+    d.floor_index = 1;
+    update_drift_score(pp, d, Simulation::kDt, false);
+    CHECK(pp.floor_changes == 1);
+    // Bank out on floor 1.
+    CarState idle = make_rest_state(vp, {75.0, 35.0}, kPi * 0.5);
+    idle.floor_index = 1;
+    for (int t = 0; t < static_cast<int>(1.5 * Simulation::kHz); ++t) {
+        update_drift_score(pp, idle, Simulation::kDt, false);
+    }
+    CHECK(pp.combo == 0.0);
+    // Short drift + immediate return to floor 0 within 25s cooldown: no new-floor bonus.
+    d.floor_index = 1;
+    for (int t = 0; t < static_cast<int>(1.5 * Simulation::kHz); ++t) {
+        d.pos += d.vel * Simulation::kDt;
+        update_drift_score(pp, d, Simulation::kDt, false);
+    }
+    const double before_back = pp.combo;
+    d.floor_index = 0;
+    update_drift_score(pp, d, Simulation::kDt, false);
+    CHECK(pp.floor_changes == 0);
+    CHECK(pp.combo < before_back + 100.0);
+}

@@ -1,5 +1,6 @@
 #include "drift/garage.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <initializer_list>
@@ -7,19 +8,23 @@
 namespace drift {
 namespace {
 
-Garage covered_course(Level level, double x, double y, double ceiling, double parapet, Vec2 spawn) {
+Garage covered_floor(Level level, double base_z, double ceiling, double parapet, Vec2 spawn) {
     Garage g{};
     g.level = level;
-    g.min_x = -x;
-    g.max_x = x;
-    g.min_y = -y;
-    g.max_y = y;
+    g.base_z = base_z;
+    g.min_x = -kTowerHalfX;
+    g.max_x = kTowerHalfX;
+    g.min_y = -kTowerHalfY;
+    g.max_y = kTowerHalfY;
     g.ceiling_height = ceiling;
     g.parapet_height = parapet;
     g.light_height = ceiling - 0.45;
     g.light_power = (g.light_height / 2.70) * (g.light_height / 2.70);
     g.spawn_pos = spawn;
-    g.walls = {{{1.0, 0.0}, -x}, {{-1.0, 0.0}, -x}, {{0.0, 1.0}, -y}, {{0.0, -1.0}, -y}};
+    g.walls = {{{1.0, 0.0}, -kTowerHalfX},
+               {{-1.0, 0.0}, -kTowerHalfX},
+               {{0.0, 1.0}, -kTowerHalfY},
+               {{0.0, -1.0}, -kTowerHalfY}};
     return g;
 }
 
@@ -47,12 +52,13 @@ void line(Garage& g, Vec2 a, Vec2 b, PaintColor col, double width = 0.12) {
     g.markings.push_back({a, b, width, col, false});
 }
 
-void ring(Garage& g, double radius, double width, int segments, PaintColor first, PaintColor second) {
+void ring_at(Garage& g, Vec2 center, double radius, double width, int segments, PaintColor first,
+             PaintColor second) {
     for (int i = 0; i < segments; ++i) {
         const double a = 2.0 * kPi * i / segments;
         const double b = 2.0 * kPi * (i + 1) / segments;
-        line(g, radius * Vec2{std::cos(a), std::sin(a)}, radius * Vec2{std::cos(b), std::sin(b)},
-             i % 2 == 0 ? first : second, width);
+        line(g, center + radius * Vec2{std::cos(a), std::sin(a)},
+             center + radius * Vec2{std::cos(b), std::sin(b)}, i % 2 == 0 ? first : second, width);
     }
 }
 
@@ -80,86 +86,171 @@ void spawn_box(Garage& g) {
     line(g, {b.x, a.y}, b, PaintColor::Yellow);
 }
 
-Garage practice() {
-    // RX7 Garage: compact B2F parking floor with a 5.5 m ring.
-    Garage g = covered_course(Level::Practice, 21.0, 13.0, 3.2, 0.0, {-16.0, 0.0});
+}  // namespace
+
+namespace detail {
+
+Garage build_practice_floor(double base_z) {
+    // B1F: Extended Tokyo practice floor — keeps the original central 5.56 m practice zone intact,
+    // surrounded by huge outer drift wings and four 10 m corner drift rings.
+    Garage g = covered_floor(Level::Practice, base_z, 3.8, 0.0, {-16.0, 0.0});
+    // Original core practice columns.
     pillars(g, {-14.0, -7.0, 0.0, 7.0, 14.0}, {-6.5, 6.5}, 0.35);
-    lights(g, {-15.0, -5.0, 5.0, 15.0}, {-9.0, 0.0, 9.0});
-    bays(g, 19.0, 7.6, 12.8, 2.6);
-    for (double y : {-2.5, 2.5}) line(g, {-19.5, y}, {19.5, y}, PaintColor::Yellow, 0.10);
-    ring(g, 5.56, 0.12, 48, PaintColor::White, PaintColor::White);
+    // Extended structural bay grid (wide 18 m aisles).
+    pillars(g, {-54.0, -36.0, -18.0, 0.0, 18.0, 36.0, 54.0}, {-46.0, -24.0, 24.0, 46.0}, 0.55);
+    pillars(g, {-54.0, -36.0, 36.0, 54.0}, {-6.5, 6.5}, 0.55);
+    lights(g, {-64.0, -48.0, -32.0, -16.0, 0.0, 16.0, 32.0, 48.0, 64.0},
+           {-50.0, -34.0, -16.0, 0.0, 16.0, 34.0, 50.0});
+    bays(g, 64.0, 55.0, 61.2, 3.2);
+    for (double y : {-2.5, 2.5}) line(g, {-62.0, y}, {62.0, y}, PaintColor::Yellow, 0.12);
+    for (double y : {-35.0, 35.0}) dashed_lane(g, 64.0, y, 7.0, 3.2);
+    ring_at(g, {0.0, 0.0}, 5.56, 0.14, 48, PaintColor::White, PaintColor::White);
+    for (double cx : {-45.0, 45.0}) {
+        for (double cy : {-35.0, 35.0}) {
+            ring_at(g, {cx, cy}, 8.5, 0.24, 36, PaintColor::Yellow, PaintColor::White);
+        }
+    }
+    for (double x : {-40.0, 0.0, 40.0}) {
+        g.markings.push_back({{x - 2.0, -52.0}, {x + 2.0, -52.0}, 1.0, PaintColor::White, true});
+        g.markings.push_back({{x + 2.0, 52.0}, {x - 2.0, 52.0}, 1.0, PaintColor::White, true});
+    }
     spawn_box(g);
     return g;
 }
 
-Garage plaza() {
-    // Tokyo RX-7 Drift: two inner slalom rows and an unobstructed gymkhana ring.
-    Garage g = covered_course(Level::Plaza, 42.0, 56.0, 5.2, 0.0, {0.0, -28.0});
+Garage build_plaza_floor(double base_z) {
+    // 1F: Grand Gymkhana Hall — massive open central drift plaza with the 9.85 m ring, flanked by
+    // dual slalom column rows and outer perimeter sweepers.
+    Garage g = covered_floor(Level::Plaza, base_z, 5.0, 0.0, {0.0, -28.0});
     g.combo_crash_speed = 3.2;
+    // Core 16 gymkhana pillars.
     pillars(g, {-30.0, -16.0, 16.0, 30.0}, {-38.0, -18.0, 18.0, 38.0}, 0.85);
-    lights(g, {-31.0, -15.5, 0.0, 15.5, 31.0}, {-42.0, -21.0, 0.0, 21.0, 42.0});
-    ring(g, 9.85, 0.50, 32, PaintColor::Yellow, PaintColor::Red);
-    bays(g, 37.0, 48.0, 55.0, 3.0);
-    dashed_lane(g, 39.0, -14.0, 7.0, 3.0);
-    dashed_lane(g, 39.0, 14.0, 7.0, 3.0);
+    // Extended east/west slalom wings (clear of the ramp galleries at |x| >= 69).
+    pillars(g, {-52.0, 52.0}, {-42.0, -18.0, 18.0, 42.0}, 0.80);
+    lights(g, {-64.0, -48.0, -32.0, -16.0, 0.0, 16.0, 32.0, 48.0, 64.0},
+           {-48.0, -24.0, 0.0, 24.0, 48.0});
+    ring_at(g, {0.0, 0.0}, 9.85, 0.50, 32, PaintColor::Yellow, PaintColor::Red);
+    bays(g, 64.0, 54.0, 61.0, 3.2);
+    for (double y : {-14.0, 14.0, -48.0, 48.0}) dashed_lane(g, 64.0, y, 7.0, 3.0);
+    for (double x : {-40.0, 0.0, 40.0}) {
+        g.markings.push_back({{x - 2.0, -50.0}, {x + 2.0, -50.0}, 1.0, PaintColor::White, true});
+        g.markings.push_back({{x + 2.0, 50.0}, {x - 2.0, 50.0}, 1.0, PaintColor::White, true});
+    }
     spawn_box(g);
     return g;
 }
 
-Garage figure_eight() {
-    // Drift Game: covered perimeter sweepers and two low median islands.
-    Garage g = covered_course(Level::FigureEight, 46.0, 32.0, 4.7, 1.15, {-31.0, -18.0});
+Garage build_figure_eight_floor(double base_z) {
+    // 2F: Open-sided elevated Figure-Eight deck with dual central median islands, outer twin
+    // sweeper islands, and skyline views over the parapets.
+    Garage g = covered_floor(Level::FigureEight, base_z, 4.8, 1.15, {-31.0, -18.0});
+    // Original core columns + central median islands.
     pillars(g, {-24.0, -8.0, 8.0, 24.0}, {-10.0, 10.0}, 0.85);
     for (double x : {-16.0, 16.0}) {
         g.obstacles.push_back({{{x, 0.0}, {3.2, 0.85}, 0.0}, ObstacleKind::Barrier});
     }
-    lights(g, {-36.0, -22.0, -8.0, 8.0, 22.0, 36.0}, {-20.0, 0.0, 20.0}, true);
-    bays(g, 38.0, 24.8, 29.6, 4.0);
-    for (double y : {-29.8, 29.8}) line(g, {-43.5, y}, {43.5, y}, PaintColor::Yellow, 0.22);
-    for (double x : {-43.8, 43.8}) line(g, {x, -29.9}, {x, 29.9}, PaintColor::Yellow, 0.22);
-    for (double y : {-20.0, 20.0}) dashed_lane(g, 35.5, y, 6.5, 3.0);
+    // Extended outer structural columns + outer sweeper islands.
+    pillars(g, {-48.0, -24.0, 0.0, 24.0, 48.0}, {-40.0, 40.0}, 0.80);
+    pillars(g, {-50.0, 50.0}, {-14.0, 14.0}, 0.80);
+    for (double y : {-34.0, 34.0}) {
+        g.obstacles.push_back({{{0.0, y}, {8.0, 0.85}, 0.0}, ObstacleKind::Barrier});
+    }
+    lights(g, {-64.0, -48.0, -32.0, -16.0, 0.0, 16.0, 32.0, 48.0, 64.0},
+           {-48.0, -24.0, 0.0, 24.0, 48.0}, true);
+    bays(g, 64.0, 54.0, 60.5, 4.0);
+    for (double y : {-52.0, 52.0}) line(g, {-66.0, y}, {66.0, y}, PaintColor::Yellow, 0.22);
+    for (double y : {-20.0, 20.0}) dashed_lane(g, 60.0, y, 6.5, 3.0);
     for (double y : {-6.2, 6.2}) line(g, {-6.0, y}, {6.0, y}, PaintColor::Yellow, 0.18);
     spawn_box(g);
     return g;
 }
 
-Garage night_shift() {
-    // Tokyo Drift: P2, open-sided covered parking with a wide north-south spine.
-    Garage g = covered_course(Level::NightShift, 42.0, 56.0, 5.65, 1.16, {0.0, 0.0});
+Garage build_night_shift_floor(double base_z) {
+    // 3F: Open-sided P2 Night Shift deck with wide north-south spine and dual extended bays.
+    Garage g = covered_floor(Level::NightShift, base_z, 5.4, 1.16, {0.0, 0.0});
+    // Core columns.
     pillars(g, {-28.0, -14.0, 14.0, 28.0}, {-28.0, 0.0, 28.0}, 0.70);
-    lights(g, {-28.0, -14.0, 0.0, 14.0, 28.0}, {-49.8, -33.8, -17.8, -1.8, 14.2, 30.2, 46.2});
-    bays(g, 35.0, 42.0, 53.0, 3.5);
-    for (double y : {-20.0, 20.0}) dashed_lane(g, 39.0, y, 6.0, 2.9);
-    spawn_box(g);
-    return g;
-}
-
-Garage slalom() {
-    // Tokyo Drift Metal: P3, a covered long straight between two rows of columns.
-    Garage g = covered_course(Level::Slalom, 44.0, 30.0, 6.325, 2.08, {-28.0, 0.0});
-    pillars(g, {-28.0, -14.0, 0.0, 14.0, 28.0}, {-16.0, 16.0}, 0.65);
-    lights(g, {-33.8, -21.8, -9.8, 2.2, 14.2, 26.2, 38.2}, {-23.0, -8.0, 8.0, 23.0}, true);
-    bays(g, 36.9, 18.0, 28.0, 4.1);
-    dashed_lane(g, 40.0, 0.0, 8.0, 3.2);
-    for (double x = -38.0; x < 40.0; x += 8.0) {
-        g.markings.push_back({{x - 0.6, 3.3}, {x + 1.7, 3.3}, 1.10, PaintColor::White, true});
+    // Extended east/west bay columns.
+    pillars(g, {-50.0, 50.0}, {-36.0, 0.0, 36.0}, 0.70);
+    lights(g, {-64.0, -48.0, -32.0, -16.0, 0.0, 16.0, 32.0, 48.0, 64.0},
+           {-50.0, -34.0, -17.0, 0.0, 17.0, 34.0, 50.0});
+    bays(g, 64.0, 53.0, 60.5, 3.5);
+    for (double y : {-44.0, -20.0, 20.0, 44.0}) dashed_lane(g, 64.0, y, 6.5, 3.0);
+    for (double y : {-28.0, 0.0, 28.0}) {
+        g.markings.push_back({{0.0, y - 2.2}, {0.0, y + 2.2}, 1.0, PaintColor::White, true});
     }
     spawn_box(g);
     return g;
 }
 
-}  // namespace
+Garage build_slalom_floor(double base_z) {
+    // 4F: Open-sided P3 Slalom expressway — 112 m long twin-row slalom corridor with sweeping
+    // north/south return boulevards feeding the final climb to the Roof Deck.
+    Garage g = covered_floor(Level::Slalom, base_z, 5.8, 1.80, {-28.0, 0.0});
+    // Extended 112 m twin slalom rows (9 pillars per side!).
+    pillars(g, {-56.0, -42.0, -28.0, -14.0, 0.0, 14.0, 28.0, 42.0, 56.0}, {-16.0, 16.0}, 0.65);
+    // Outer return-boulevard structural columns.
+    pillars(g, {-52.0, -26.0, 0.0, 26.0, 52.0}, {-44.0, 44.0}, 0.65);
+    lights(g, {-64.0, -48.0, -32.0, -16.0, 0.0, 16.0, 32.0, 48.0, 64.0},
+           {-50.0, -30.0, -8.0, 8.0, 30.0, 50.0}, true);
+    bays(g, 64.0, 53.0, 60.5, 4.0);
+    dashed_lane(g, 64.0, 0.0, 8.0, 3.2);
+    for (double y : {-32.0, 32.0}) dashed_lane(g, 64.0, y, 8.0, 3.2);
+    for (double x = -54.0; x <= 54.0; x += 12.0) {
+        g.markings.push_back({{x - 0.8, 3.3}, {x + 2.0, 3.3}, 1.10, PaintColor::White, true});
+    }
+    spawn_box(g);
+    return g;
+}
+
+}  // namespace detail
+
+int floor_index_for_level(Level level) noexcept {
+    switch (level) {
+        case Level::TokyoB2: return 0;
+        case Level::Practice: return 1;
+        case Level::Plaza: return 2;
+        case Level::FigureEight: return 3;
+        case Level::NightShift: return 4;
+        case Level::Slalom: return 5;
+        case Level::OpenDeck: return 6;
+        default: return 0;
+    }
+}
+
+Level level_for_floor_index(int floor_index) noexcept {
+    switch (floor_index) {
+        case 0: return Level::TokyoB2;
+        case 1: return Level::Practice;
+        case 2: return Level::Plaza;
+        case 3: return Level::FigureEight;
+        case 4: return Level::NightShift;
+        case 5: return Level::Slalom;
+        case 6: return Level::OpenDeck;
+        default: return Level::TokyoB2;
+    }
+}
+
+const char* floor_code(Level level) noexcept {
+    switch (level) {
+        case Level::TokyoB2: return "B2F";
+        case Level::Practice: return "B1F";
+        case Level::Plaza: return "1F";
+        case Level::FigureEight: return "2F";
+        case Level::NightShift: return "3F";
+        case Level::Slalom: return "4F";
+        case Level::OpenDeck: return "RF";
+        default: return "B2F";
+    }
+}
 
 Garage make_garage(Level level) {
-    switch (level) {
-        case Level::OpenDeck: return make_open_deck();
-        case Level::Practice: return practice();
-        case Level::Plaza: return plaza();
-        case Level::FigureEight: return figure_eight();
-        case Level::NightShift: return night_shift();
-        case Level::Slalom: return slalom();
-        default: return make_tokyo_garage();
-    }
+    const auto tower = shared_parking_tower();
+    const int idx = floor_index_for_level(level);
+    Garage g = tower->floor(idx);
+    g.tower = tower;
+    g.tower_ref = nullptr;  // callers own via `tower`, so `g.tower.reset()` detaches cleanly
+    return g;
 }
 
 Level next_level(Level level) noexcept {

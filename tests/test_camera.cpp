@@ -187,11 +187,60 @@ TEST_CASE(camera, chase_keeps_the_spawn_visible_on_every_course_in_portrait) {
         const drift::Simulation sim(drift::VehicleParams{}, g);
         CameraRig camera;
         camera.update(kFrame, sim.state(), g);
-        const V3 center = gfx::from_plan(g.spawn_pos.x, g.spawn_pos.y, 0.65f);
+        const V3 center = gfx::from_plan(g.spawn_pos.x, g.spawn_pos.y,
+                                         static_cast<float>(sim.state().pos_z) + 0.65f);
         const auto view = gfx::look_at(camera.eye(), camera.look(), {0, 1, 0}).transform_point(center);
         const auto projected = gfx::scene_projection(camera.fov(), 420.0f / 760.0f, 760.0f).transform_point(view);
         REQUIRE(view.z < -gfx::kSceneNearPlane);
         CHECK(std::abs(projected.x / view.z) < 0.9f);
         CHECK(std::abs(projected.y / view.z) < 0.9f);
     }
+}
+
+TEST_CASE(camera, camera_stays_inside_ramp_chute_and_above_road_while_climbing) {
+    const auto tower = drift::shared_parking_tower();
+    const drift::Ramp& r0 = tower->ramps[0];
+    for (const CameraRig::Mode m : {CameraRig::Chase, CameraRig::Low, CameraRig::Bonnet, CameraRig::Wide}) {
+        drift::Simulation sim(drift::VehicleParams{}, drift::make_tokyo_garage());
+        sim.set_floor(0, 0);
+        drift::CarState c = drift::make_rest_state(sim.params(),
+                                                   {0.5 * (r0.min_x + r0.max_x), r0.low_y + 4.0},
+                                                   drift::kPi * 0.5);
+        c.floor_index = 0;
+        c.ramp_index = 0;
+        c.vel = {0.0, 14.0};
+        sim.set_state(c);
+        CameraRig cam;
+        cam.set_mode(m);
+        for (int f = 0; f < 120; ++f) {
+            for (int i = 0; i < 4; ++i) sim.step({.throttle = 0.7});
+            cam.update(kFrame, sim.state(), sim.garage());
+            const V3 e = cam.eye();
+            CHECK(std::isfinite(e.x) && std::isfinite(e.y) && std::isfinite(e.z));
+            if (sim.state().ramp_index == 0) {
+                CHECK(e.x > static_cast<float>(r0.min_x) && e.x < static_cast<float>(r0.max_x));
+                CHECK(e.y >= static_cast<float>(sim.state().pos_z) + 0.15f);
+            }
+            if (sim.state().floor_index == 1 && sim.state().ramp_index < 0) break;
+        }
+    }
+
+    // Regression: after transitioning off the starting floor (B2F -> B1F), sim.garage() must still
+    // expose parking_tower() so CameraRig::constrain() uses ramp-aware height on subsequent ramps.
+    const drift::Ramp& r1 = tower->ramps[1];
+    drift::Simulation sim(drift::VehicleParams{}, drift::make_tokyo_garage());
+    sim.set_floor(1, 1);
+    drift::CarState c = drift::make_rest_state(sim.params(),
+                                               {0.5 * (r1.min_x + r1.max_x), r1.high_y + 4.0},
+                                               -drift::kPi * 0.5);
+    c.floor_index = 1;
+    c.ramp_index = 1;
+    c.vel = {0.0, -14.0};
+    sim.set_state(c);
+    REQUIRE(sim.garage().parking_tower() != nullptr);
+    CameraRig cam;
+    cam.update(kFrame, sim.state(), sim.garage());
+    CHECK_MSG(cam.eye().y > static_cast<float>(sim.state().pos_z) + 0.4f,
+              "camera dropped below B1F->1F ramp roadway (eye.y=%.3f car.z=%.3f)",
+              static_cast<double>(cam.eye().y), sim.state().pos_z);
 }

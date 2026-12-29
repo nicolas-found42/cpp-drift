@@ -2,6 +2,7 @@
 
 #if defined(__EMSCRIPTEN__)
 #include <GLES3/gl3.h>
+#include <emscripten.h>
 #define DRIFT_CLEAR_DEPTH(X) X(ClearDepthf)
 #define DRIFT_WEB_FUNCTIONS(X) X(ActiveTexture) X(BindTexture) X(DeleteTextures) X(FramebufferTexture2D) \
     X(GenTextures) X(TexImage2D) X(TexParameteri)
@@ -16,12 +17,30 @@
 #include <array>
 #include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 #include "effects.hpp"
 #include "opengl_shaders.hpp"
 #include "ppm.hpp"
 #include "shaders.hpp"
+
+#if defined(__EMSCRIPTEN__)
+// WebGL masks GL_RENDERER to "WebKit WebGL" in Chrome; inspect the unmasked renderer string to
+// detect CPU software rasterizers (SwiftShader / llvmpipe) without triggering a GL error.
+EM_JS(int, drift_is_software_webgl, (), {
+    try {
+        const canvas = (typeof Module !== 'undefined' && Module.canvas) || document.getElementById('canvas');
+        const gl = canvas ? canvas.getContext('webgl2') : null;
+        if (!gl) return 0;
+        const ext = gl.getExtension('WEBGL_debug_renderer_info');
+        const name = String(ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER));
+        return /swiftshader|llvmpipe|software|basic render/i.test(name) ? 1 : 0;
+    } catch (e) {
+        return 0;
+    }
+});
+#endif
 
 namespace gfx {
 namespace {
@@ -126,10 +145,13 @@ struct Renderer::Context {
 #if defined(__EMSCRIPTEN__)
     GLuint presentation{};
     GLuint present_vao{};
+    bool software_renderer{};
 #endif
     GLsizei width{}, height{}, max_size{}, samples{1};
     std::uint64_t errors{};
     Mesh garage{}, body{}, glass{}, shadow{};
+    const drift::ParkingTower* uploaded_tower{};
+    TowerDrawLayout garage_layout{};
     std::array<Mesh, 2> pods{};
     std::array<Mesh, 4> wheels{}, calipers{};
 
@@ -194,6 +216,10 @@ struct Renderer::Context {
         gl.GetIntegerv(GL_MAX_SAMPLES, &max_samples);
         gl.GetIntegerv(GL_MAX_RENDERBUFFER_SIZE, &max_size);
         samples = max_samples >= 4 ? 4 : 1;
+#if defined(__EMSCRIPTEN__)
+        software_renderer = drift_is_software_webgl() != 0;
+        if (software_renderer) samples = 1;
+#endif
 
         const std::string frame_source = std::string(kGlVersion) + kGlFrameBlock;
         scene = link(gl, frame_source + kGlSceneVertex, frame_source + kGlDialect +
@@ -249,7 +275,12 @@ struct Renderer::Context {
         gl.GenRenderbuffers(1, &resolved_color);
 #endif
 
-        garage = upload(build_garage(layout));
+        {
+            const TowerMesh tm = build_garage_layout(layout);
+            garage = upload(tm.verts);
+            garage_layout = tm.layout;
+            uploaded_tower = layout.parking_tower();
+        }
         body = upload_indexed(build_car_body_indexed(car));
         glass = upload_indexed(build_car_glass_indexed(car));
         shadow = upload(build_shadow_quad(2.50f, 1.30f));
@@ -324,31 +355,46 @@ struct Renderer::Context {
         gl.BindFramebuffer(GL_FRAMEBUFFER, scene_fbo);
         auto attach = [this](GLuint buffer, GLenum format, GLenum attachment) {
             gl.BindRenderbuffer(GL_RENDERBUFFER, buffer);
-            gl.RenderbufferStorageMultisample(GL_RENDERBUFFER, samples, format, width, height);
+            if (samples > 1) {
+                gl.RenderbufferStorageMultisample(GL_RENDERBUFFER, samples, format, width, height);
+            } else {
+                gl.RenderbufferStorage(GL_RENDERBUFFER, format, width, height);
+            }
             gl.FramebufferRenderbuffer(GL_FRAMEBUFFER, attachment, GL_RENDERBUFFER, buffer);
         };
-#if defined(__EMSCRIPTEN__)
-        attach(color, GL_RGBA8, GL_COLOR_ATTACHMENT0);
-#else
-        attach(color, GL_SRGB8_ALPHA8, GL_COLOR_ATTACHMENT0);
-#endif
-        attach(depth, GL_DEPTH_COMPONENT32F, GL_DEPTH_ATTACHMENT);
-        const bool scene_ok = gl.CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-
-        gl.BindFramebuffer(GL_FRAMEBUFFER, resolve_fbo);
 #if defined(__EMSCRIPTEN__)
         gl.ActiveTexture(GL_TEXTURE0);
         gl.BindTexture(GL_TEXTURE_2D, resolved_color);
         gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
         gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, resolved_color, 0);
+        gl.BindTexture(GL_TEXTURE_2D, 0);
+        bool resolve_ok = true;
+        if (samples > 1) {
+            attach(color, GL_RGBA8, GL_COLOR_ATTACHMENT0);
+            attach(depth, GL_DEPTH_COMPONENT32F, GL_DEPTH_ATTACHMENT);
+            const bool msaa_ok = gl.CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+            gl.BindFramebuffer(GL_FRAMEBUFFER, resolve_fbo);
+            gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, resolved_color, 0);
+            resolve_ok = msaa_ok && gl.CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        } else {
+            // Single-sample WebGL2 path: render directly into resolved_color (no MSAA resolve blit).
+            gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, resolved_color, 0);
+            attach(depth, GL_DEPTH_COMPONENT32F, GL_DEPTH_ATTACHMENT);
+            resolve_ok = gl.CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        }
+        const bool scene_ok = resolve_ok;
 #else
+        attach(color, GL_SRGB8_ALPHA8, GL_COLOR_ATTACHMENT0);
+        attach(depth, GL_DEPTH_COMPONENT32F, GL_DEPTH_ATTACHMENT);
+        const bool scene_ok = gl.CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+
+        gl.BindFramebuffer(GL_FRAMEBUFFER, resolve_fbo);
         gl.BindRenderbuffer(GL_RENDERBUFFER, resolved_color);
         gl.RenderbufferStorage(GL_RENDERBUFFER, GL_SRGB8_ALPHA8, width, height);
         gl.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, resolved_color);
-#endif
         const bool resolve_ok = gl.CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+#endif
         if (!check_error() || !scene_ok || !resolve_ok) {
             width = height = 0;
             return;
@@ -432,9 +478,53 @@ struct Renderer::Context {
         gl.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         gl.UseProgram(scene);
         gl.BindBuffer(GL_UNIFORM_BUFFER, frame_buffer);
+#if defined(__EMSCRIPTEN__)
+        constexpr std::size_t kSoftMaxLights = 6;
+        const int light_n = std::clamp(static_cast<int>(frame.frame.params[0] + 0.5f), 0,
+                                       static_cast<int>(kMaxLights));
+        if (software_renderer && static_cast<std::size_t>(light_n) > kSoftMaxLights) {
+            FrameUniforms soft_fu = frame.frame;
+            const float fx = 0.5f * (soft_fu.camera_pos[0] + soft_fu.head_pos[0]);
+            const float fy = 0.5f * (soft_fu.camera_pos[1] + soft_fu.head_pos[1]);
+            const float fz = 0.5f * (soft_fu.camera_pos[2] + soft_fu.head_pos[2]);
+            std::array<std::size_t, kMaxLights> order{};
+            for (int i = 0; i < light_n; ++i) order[static_cast<std::size_t>(i)] = static_cast<std::size_t>(i);
+            auto dist2 = [&](std::size_t i) {
+                const float dx = soft_fu.lights[i][0] - fx;
+                const float dy = soft_fu.lights[i][1] - fy;
+                const float dz = soft_fu.lights[i][2] - fz;
+                return dx * dx + dy * dy + dz * dz;
+            };
+            std::nth_element(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(kSoftMaxLights),
+                             order.begin() + static_cast<std::ptrdiff_t>(light_n),
+                             [&](std::size_t a, std::size_t b) { return dist2(a) < dist2(b); });
+            for (std::size_t i = 0; i < kSoftMaxLights; ++i) {
+                std::memcpy(soft_fu.lights[i], frame.frame.lights[order[i]], sizeof(soft_fu.lights[i]));
+                std::memcpy(soft_fu.light_colors[i], frame.frame.light_colors[order[i]],
+                            sizeof(soft_fu.light_colors[i]));
+            }
+            soft_fu.params[0] = static_cast<float>(kSoftMaxLights);
+            gl.BufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(soft_fu), &soft_fu);
+        } else {
+            gl.BufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(frame.frame), &frame.frame);
+        }
+#else
         gl.BufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(frame.frame), &frame.frame);
+#endif
 
-        draw(garage, identity);
+        {
+            std::array<MeshSlice, 16> slices{};
+            const std::size_t n_slices = garage_layout.visible_slices(
+                frame.frame.camera_pos, static_cast<std::uint32_t>(garage.count), slices);
+            if (garage.vao != 0 && n_slices > 0) {
+                gl.BindVertexArray(garage.vao);
+                gl.UniformMatrix4fv(model, 1, GL_FALSE, identity.m);
+                for (std::size_t si = 0; si < n_slices; ++si) {
+                    gl.DrawArrays(GL_TRIANGLES, static_cast<GLint>(slices[si].first),
+                                  static_cast<GLsizei>(slices[si].count));
+                }
+            }
+        }
         draw(body, frame.car_body);
         for (std::size_t i = 0; i < pods.size(); ++i) draw(pods[i], frame.headlight_pods[i]);
         for (std::size_t i = 0; i < wheels.size(); ++i) {
@@ -549,14 +639,23 @@ struct Renderer::Context {
 
 #if !defined(__EMSCRIPTEN__)
         gl.Disable(GL_FRAMEBUFFER_SRGB);
-#endif
         gl.BindFramebuffer(GL_READ_FRAMEBUFFER, scene_fbo);
         gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, resolve_fbo);
         gl.BlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
         gl.BindFramebuffer(GL_READ_FRAMEBUFFER, resolve_fbo);
         if (present) {
             gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-#if defined(__EMSCRIPTEN__)
+            gl.BlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            SDL_GL_SwapWindow(window);
+        }
+#else
+        if (samples > 1) {
+            gl.BindFramebuffer(GL_READ_FRAMEBUFFER, scene_fbo);
+            gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, resolve_fbo);
+            gl.BlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        }
+        if (present) {
+            gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
             gl.Disable(GL_DEPTH_TEST);
             gl.Disable(GL_BLEND);
             gl.UseProgram(presentation);
@@ -564,11 +663,13 @@ struct Renderer::Context {
             gl.ActiveTexture(GL_TEXTURE0);
             gl.BindTexture(GL_TEXTURE_2D, resolved_color);
             gl.DrawArrays(GL_TRIANGLES, 0, 3);
-#else
-            gl.BlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-#endif
+            gl.BindTexture(GL_TEXTURE_2D, 0);
             SDL_GL_SwapWindow(window);
         }
+        if (path != nullptr) {
+            gl.BindFramebuffer(GL_READ_FRAMEBUFFER, samples > 1 ? resolve_fbo : scene_fbo);
+        }
+#endif
         const bool should_check = path != nullptr || frame_count == 0 || (frame_count % 60 == 0);
         ++frame_count;
         if (should_check && !check_error()) {
@@ -650,7 +751,12 @@ void Renderer::shutdown() {
 }
 
 bool Renderer::set_garage(const drift::Garage& garage) {
-    const Mesh mesh = context_->upload(build_garage(garage));
+    const drift::ParkingTower* tw = garage.parking_tower();
+    if (tw != nullptr && tw == context_->uploaded_tower && context_->garage.buffer != 0) {
+        return true;
+    }
+    const TowerMesh tm = build_garage_layout(garage);
+    const Mesh mesh = context_->upload(tm.verts);
     if (!context_->check_error()) {
         context_->gl.DeleteVertexArrays(1, &mesh.vao);
         context_->gl.DeleteBuffers(1, &mesh.buffer);
@@ -659,6 +765,8 @@ bool Renderer::set_garage(const drift::Garage& garage) {
     context_->gl.DeleteVertexArrays(1, &context_->garage.vao);
     context_->gl.DeleteBuffers(1, &context_->garage.buffer);
     context_->garage = mesh;
+    context_->garage_layout = tm.layout;
+    context_->uploaded_tower = tw;
     return true;
 }
 

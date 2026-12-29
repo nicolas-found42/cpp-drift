@@ -1,9 +1,11 @@
-// drift/garage.hpp — level layouts shared by physics and the renderer.
+// drift/garage.hpp — level layouts and connected multi-story parking tower shared by physics and rendering.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <vector>
 
 #include "drift/collision.hpp"
@@ -34,22 +36,63 @@ enum class LightTone : std::uint8_t { Cool, Warm, Neon };
 /// The playable levels, in the order the level key cycles through them.
 enum class Level : std::uint8_t { TokyoB2, OpenDeck, Practice, Plaza, FigureEight, NightShift, Slalom, Count };
 
+/// Shared dimensions of the extended 7-story Tokyo parking structure.
+inline constexpr double kTowerHalfX = 84.0;          ///< 168 m wide per floor
+inline constexpr double kTowerHalfY = 62.0;          ///< 124 m deep per floor
+inline constexpr double kRampInnerEdgeX = 70.0;      ///< 14 m wide East/West ramp galleries
+inline constexpr double kRampDividerThick = 1.0;     ///< inner divider wall [69, 70] / [-70, -69]
+inline constexpr double kRampHalfY = 24.0;           ///< 48 m long ramp chute (y in [-24, +24])
+inline constexpr double kFloorSlabThickness = 0.60;  ///< structural deck slab thickness (m)
+
+/// One vertical ramp connecting `lower_floor` (at y = low_y, z = low_z) to `upper_floor`
+/// (at y = high_y, z = high_z) inside a 14 m wide walled ramp gallery.
+struct Ramp {
+    int lower_floor{0};
+    int upper_floor{1};
+    double min_x{0.0};
+    double max_x{0.0};
+    double low_y{0.0};
+    double high_y{0.0};
+    double low_z{0.0};
+    double high_z{0.0};
+    bool on_east{true};
+
+    /// Normalized progress t in [0, 1] from lower_floor (0) to upper_floor (1); unclamped.
+    double progress(double y) const noexcept;
+    /// Smooth C1 road elevation z and slope dz/dy at plan coordinate y.
+    void sample(double y, double& z_out, double& dz_dy_out) const noexcept;
+    bool contains_xy(Vec2 p) const noexcept;
+    Vec2 lower_portal() const noexcept { return {0.5 * (min_x + max_x), low_y}; }
+    Vec2 upper_portal() const noexcept { return {0.5 * (min_x + max_x), high_y}; }
+};
+
+struct ParkingTower;
+
 struct Garage {
     Level level{Level::TokyoB2};
     /// No ceiling slab: the renderer draws night sky and skyline above low parapets instead.
     bool open_air{false};
     double parapet_height{0.0};  ///< low perimeter on a covered, open-sided course; zero is enclosed
-    double light_height{2.70};  ///< m, centre of the light fixtures above the floor
-    double light_power{1.0};    ///< multiplier on the B2 tube intensity (higher fixtures need more)
+    double light_height{2.70};   ///< m, centre of the light fixtures above the floor
+    double light_power{1.0};     ///< multiplier on the B2 tube intensity (higher fixtures need more)
     double min_x{-42.0};
     double max_x{42.0};
     double min_y{-26.0};
     double max_y{26.0};
     double ceiling_height{3.2};
+    double base_z{0.0};                      ///< floor deck elevation in the vertical tower (m)
+    double slab_thickness{kFloorSlabThickness};
+    int floor_index{0};                      ///< 0 = bottom (B2F) .. 6 = top (RF)
+    bool connected_tower{false};             ///< true when part of the 7-floor connected tower
+    std::shared_ptr<const ParkingTower> tower;  ///< owning handle on make_garage() copies (null on flat pads)
+    const ParkingTower* tower_ref{nullptr};     ///< non-owning backpointer on tower-owned floors (avoids cycle)
+    const ParkingTower* parking_tower() const noexcept {
+        return tower != nullptr ? tower.get() : tower_ref;
+    }
     std::vector<Obstacle> obstacles;
     std::vector<Wall> walls;
     std::vector<Marking> markings;
-    std::vector<Vec2> lights;  ///< light fixture positions (x, y on plan)
+    std::vector<Vec2> lights;            ///< light fixture positions (x, y on plan)
     std::vector<LightTone> light_tones;  ///< one per light; a missing entry reads as Cool
     Vec2 spawn_pos{};
     double spawn_yaw{0.0};
@@ -57,14 +100,47 @@ struct Garage {
     bool surface_variation{false};  ///< enable B2F epoxy stall & damp sheen grip map
 };
 
-/// Deterministic, procedurally laid-out garage.
+/// Road surface elevation and world-plan gradient (dz/dx, dz/dy) at a point.
+struct SurfaceSample {
+    double z{0.0};
+    double dz_dx{0.0};
+    double dz_dy{0.0};
+};
+
+/// The complete 7-story vertically connected Tokyo parking structure.
+struct ParkingTower {
+    static constexpr int kFloorCount = static_cast<int>(Level::Count);
+    std::array<Garage, kFloorCount> floors{};
+    std::vector<Ramp> ramps;
+
+    const Garage& floor(int idx) const noexcept;
+    int floor_for_level(Level level) const noexcept;
+    /// Ramp going UP from `floor_idx`, or -1 on the Roof Deck.
+    int up_ramp_for_floor(int floor_idx) const noexcept;
+    /// Ramp going DOWN from `floor_idx`, or -1 on B2F.
+    int down_ramp_for_floor(int floor_idx) const noexcept;
+    SurfaceSample surface_at(Vec2 pos, int floor_idx, int ramp_idx) const noexcept;
+};
+
+/// Singleton immutable 7-floor connected Tokyo parking structure.
+std::shared_ptr<const ParkingTower> shared_parking_tower();
+
+/// Vertical floor index (0 = B2F bottom .. 6 = RF top) for a Level enum.
+int floor_index_for_level(Level level) noexcept;
+
+/// Level enum at vertical floor index (0..6).
+Level level_for_floor_index(int floor_index) noexcept;
+
+/// Short architectural floor code ("B2F", "B1F", "1F", "2F", "3F", "4F", "RF").
+const char* floor_code(Level level) noexcept;
+
+/// Deterministic, procedurally laid-out B2F floor (connected to the 7-story tower).
 Garage make_tokyo_garage();
 
-/// The open roof deck: the same footprint under the night sky, ringed by a low parapet, with two
-/// median islands, lamp posts to clip and a painted drift ring around the centre mast.
+/// The open roof deck at the top of the 7-story tower (RF, connected via West ramp to 4F).
 Garage make_open_deck();
 
-/// The layout for a level (TokyoB2 for anything out of range).
+/// The layout for a level (TokyoB2 for anything out of range), connected to the 7-story tower.
 Garage make_garage(Level level);
 
 /// The level after `level`, wrapping round.
@@ -82,6 +158,18 @@ double surface_grip_at(const Garage& g, Vec2 world_pt) noexcept;
 
 /// Deepest contact between the car box and any wall or obstacle (hit == false if none).
 Contact deepest_contact(const Garage& g, const OBB& car) noexcept;
+
+/// Deepest contact between the car box and the side chute walls of a connecting ramp.
+Contact deepest_contact_on_ramp(const Ramp& ramp, const OBB& car) noexcept;
+
+/// Gap in metres to the nearest pillar along with a stable pillar identifier (-1 if none).
+struct PillarClearance {
+    double gap{std::numeric_limits<double>::infinity()};
+    int pillar_id{-1};
+};
+
+PillarClearance pillar_clearance_info(const Garage& g, const OBB& car,
+                                      double within = std::numeric_limits<double>::infinity()) noexcept;
 
 /// Gap in metres between the car box and the nearest pillar (0 when touching or overlapping;
 /// +infinity in a garage without pillars). Jersey barriers and walls do not count. Pass `within`

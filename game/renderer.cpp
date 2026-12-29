@@ -138,7 +138,12 @@ bool Renderer::init_device_and_resources(const drift::Garage& garage,
     rpd_->depthAttachment()->setClearDepth(0.0);  // reverse-Z: 0 is the far plane
 
     // ---- geometry ----------------------------------------------------------------------------
-    garage_buf_ = upload_static(build_garage(garage), garage_count_);
+    {
+        const TowerMesh tm = build_garage_layout(garage);
+        garage_buf_ = upload_static(tm.verts, garage_count_);
+        garage_layout_ = tm.layout;
+        uploaded_tower_ = garage.parking_tower();
+    }
     body_buf_ = upload_indexed(build_car_body_indexed(car), body_idx_, body_count_);
     glass_buf_ = upload_indexed(build_car_glass_indexed(car), glass_idx_, glass_count_);
     pod_buf_[0] = upload_indexed(build_headlight_pod_indexed(false), pod_idx_[0], pod_count_[0]);
@@ -203,6 +208,8 @@ void Renderer::shutdown() {
     hud_static_capacity_.fill(0);
     hud_static_rev_.fill(0);
     release(garage_buf_);
+    uploaded_tower_ = nullptr;
+    garage_layout_ = {};
     release(body_buf_);
     release(body_idx_);
     release(glass_buf_);
@@ -235,13 +242,20 @@ void Renderer::shutdown() {
 
 bool Renderer::set_garage(const drift::Garage& garage) {
     if (device_ == nullptr) return false;
+    const drift::ParkingTower* tw = garage.parking_tower();
+    if (tw != nullptr && tw == uploaded_tower_ && garage_buf_ != nullptr) {
+        return true;
+    }
     NS::UInteger count = 0;
-    MTL::Buffer* buf = upload_static(build_garage(garage), count);
+    const TowerMesh tm = build_garage_layout(garage);
+    MTL::Buffer* buf = upload_static(tm.verts, count);
     if (buf == nullptr) return false;
     drain_in_flight();  // unretained command buffers may reference the previous garage buffer
     release(garage_buf_);
     garage_buf_ = buf;
     garage_count_ = count;
+    garage_layout_ = tm.layout;
+    uploaded_tower_ = tw;
     return true;
 }
 
@@ -558,7 +572,19 @@ bool Renderer::encode_frame(MTL::CommandBuffer* cmd, MTL::Texture* resolve_targe
     // ---- opaque --------------------------------------------------------------------------
     enc->setRenderPipelineState(scene_opaque_);
     enc->setDepthStencilState(depth_write_);
-    draw(garage_buf_, 0, garage_count_, 0);
+    {
+        std::array<MeshSlice, 16> slices{};
+        const std::size_t n_slices = garage_layout_.visible_slices(
+            f.frame.camera_pos, static_cast<std::uint32_t>(garage_count_), slices);
+        if (garage_buf_ != nullptr && n_slices > 0) {
+            enc->setVertexBuffer(garage_buf_, NS::UInteger(0), 0);
+            for (std::size_t si = 0; si < n_slices; ++si) {
+                enc->drawPrimitives(MTL::PrimitiveTypeTriangle,
+                                    static_cast<NS::UInteger>(slices[si].first),
+                                    static_cast<NS::UInteger>(slices[si].count));
+            }
+        }
+    }
     draw_indexed(body_buf_, body_idx_, body_count_, 1);
     draw_indexed(pod_buf_[0], pod_idx_[0], pod_count_[0], 2);
     draw_indexed(pod_buf_[1], pod_idx_[1], pod_count_[1], 3);

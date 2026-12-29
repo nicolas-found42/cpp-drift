@@ -47,7 +47,9 @@ struct HudState {
     bool drifting{false};
     bool near_pillar{false}; ///< "PILLAR CLIP" bonus running
     bool scraping{false};    ///< touching something: the slide earns nothing
+    bool circling{false};    ///< going in circles / donutting: penalized
     int links{0};            ///< drifts chained into the running combo
+    int floor_changes{0};    ///< floors climbed/descended during the running combo
     double banked{0};        ///< points of the last combo that banked
     double banked_age{1e9};  ///< seconds since it banked
     double fps{0};
@@ -72,6 +74,8 @@ struct HudState {
     double load_ref_n{3500}; ///< static per-wheel load: pads read green here, red at 1.7x
     const char* camera_name{"CHASE"};
     const char* level_name{"B2 GARAGE"};
+    const char* floor_code{nullptr};  ///< optional short floor badge ("B2F".."RF")
+    bool on_ramp{false};
     const char* paint_name{"VINTAGE RED"};
     const char* diff_name{"2-WAY LSD"};
     const char* engine_map_name{"STREET 325PS"};
@@ -169,6 +173,8 @@ private:
         bool fps_split{false};
         std::string camera_name;
         std::string level_name;
+        std::string floor_code;
+        bool on_ramp{false};
         std::string paint_name;
         std::string diff_name;
         std::string engine_map_name;
