@@ -208,6 +208,20 @@ if(DRIFT_BUILD_GAME)
         target_include_directories(rx7drift SYSTEM PRIVATE "${METAL_CPP_INCLUDE_DIR}")
         target_link_libraries(rx7drift PRIVATE
             ${METAL_FRAMEWORK} ${QUARTZCORE_FRAMEWORK} ${FOUNDATION_FRAMEWORK})
+
+        if(APPLE AND NOT EMSCRIPTEN)
+            # Offscreen Metal 4x MSAA top-down drone renderer for tools/drift_ai_tui.py (zero SDL).
+            add_executable(drift_drone_render
+                tools/drift_drone_render.cpp
+                game/meshgen.cpp
+                game/car_mesh.cpp
+                game/metal_impl.cpp)
+            target_include_directories(drift_drone_render PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/game")
+            target_include_directories(drift_drone_render SYSTEM PRIVATE "${METAL_CPP_INCLUDE_DIR}")
+            target_link_libraries(drift_drone_render PRIVATE
+                drift_physics ${METAL_FRAMEWORK} ${QUARTZCORE_FRAMEWORK} ${FOUNDATION_FRAMEWORK})
+            drift_strict(drift_drone_render)
+        endif()
     else()
         target_compile_definitions(rx7drift PRIVATE DRIFT_RENDER_OPENGL)
     endif()
