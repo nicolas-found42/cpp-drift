@@ -297,7 +297,7 @@ float obstacle_shadow(float3 P, float3 Lpos, float floor_y, constant ObstacleBox
 float drone_garage_ao(float3 P, float3 N, bool open_air, float floor_y,
                       constant ObstacleBox* obs, int n_obs) {
     float local_y = P.y - floor_y;
-    float d_wall = min(min(P.x + 84.0f, 84.0f - P.x), min(P.z + 62.0f, 62.0f - P.z));
+    float d_wall = min(min(P.x + 50.0f, 50.0f - P.x), min(P.z + 44.0f, 44.0f - P.z));
     float d_floor = max(local_y, 0.0f);
     float ao = (local_y < 1.2f) ? mix(0.46f, 1.0f, smoothstep(0.0f, 1.35f, max(d_wall, d_floor))) : 1.0f;
     // Only apply floor-base contact AO on the concrete slab itself (never darken elevated pillar caps!)
@@ -778,6 +778,11 @@ fragment float4 drone_blend_fs(VOut surface [[stage_in]],
     float floor_y = fu.extra.z;
     float ceil_h = max(fu.extra.w, 3.2f);
 
+    if (m == 25) {  // crisp unlit AI Vision HUD overlay (camera frustum sight rays, hit dots, slip cone, visible pillar halos, ramp beacon)
+        float alpha = saturate(surface.normal.x * surface.alpha_scale);
+        return float4(surface.color * 1.45f, alpha);
+    }
+
     if (m == 11) {  // grounded car underbody + 4-tire contact shadow
         float2 uv = surface.color.xy;
         float2 q_wide = abs(uv) - float2(0.76f, 0.56f);
@@ -1025,8 +1030,8 @@ std::vector<Vertex> build_drone_floor_verts(const drift::ParkingTower& tower, in
             if (!fl.open_air && a.ny < -0.5f && b.ny < -0.5f && c.ny < -0.5f && min_y > base_y + 1.5f) {
                 continue;
             }
-            // Drop distant exterior skyline ring (> 90 m out) to keep drone view clean on Roof Deck
-            if (std::abs(a.px) > 92.0f || std::abs(a.pz) > 70.0f) continue;
+            // Drop distant exterior skyline ring to keep drone view clean on Roof Deck
+            if (std::abs(a.px) > 58.0f || std::abs(a.pz) > 52.0f) continue;
             // Clamp tall vertical walls/pillars cleanly to the cutaway plane
             a.py = std::min(a.py, y_cut);
             b.py = std::min(b.py, y_cut);
@@ -1361,6 +1366,322 @@ struct DroneFrameInput {
     float smoke_q{1.0f};
     int reduced_motion{0};
     int paint_idx{0};
+    int ai_vision{0};
+    unsigned visited_mask{0};
+    float ai_cam_ex{0.0f}, ai_cam_ey{0.0f};
+    float ai_cam_lx{0.0f}, ai_cam_ly{0.0f};
+    float ai_cam_fov{1.38f};
+    int has_ai_cam{0};
+};
+
+// ---------------------------------------------------------------------------
+// Real-Pixel AI Vision Overlay (strict player-camera frustum, unoccluded sight rays,
+// visible-only pillars & open ramp portals — zero 360-deg x-ray or through-wall GPS!)
+// ---------------------------------------------------------------------------
+class DroneAiVision {
+public:
+    void clear() { verts_.clear(); }
+    const std::vector<Vertex>& vertices() const { return verts_; }
+
+    void build(const drift::Garage& fl, const drift::ParkingTower* tower,
+               const drift::VehicleParams& vp, const DroneFrameInput& in, double car_z) {
+        verts_.clear();
+        if (in.ai_vision == 0 || in.paint_idx < 0) return;
+
+        const float y_hud = static_cast<float>(car_z) + 0.085f;
+        const double cy = std::cos(in.yaw);
+        const double sy = std::sin(in.yaw);
+        const double max_ray = fl.open_air ? 42.0 : 34.0;
+
+        // Reconstruct active player camera eye, look direction, and exact 16:9 horizontal FOV.
+        double eye_x = static_cast<double>(in.x) - cy * 8.5;
+        double eye_y = static_cast<double>(in.y) - sy * 8.5;
+        double look_x = static_cast<double>(in.x);
+        double look_y = static_cast<double>(in.y);
+        double fov_y = 1.38;
+        if (in.has_ai_cam != 0) {
+            eye_x = static_cast<double>(in.ai_cam_ex);
+            eye_y = static_cast<double>(in.ai_cam_ey);
+            look_x = static_cast<double>(in.ai_cam_lx);
+            look_y = static_cast<double>(in.ai_cam_ly);
+            fov_y = std::clamp(static_cast<double>(in.ai_cam_fov), 0.85, 1.42);
+        }
+        double fx = look_x - eye_x;
+        double fy = look_y - eye_y;
+        const double flen = std::hypot(fx, fy);
+        if (flen > 1e-4) {
+            fx /= flen;
+            fy /= flen;
+        } else {
+            fx = cy;
+            fy = sy;
+        }
+        const double rx_dir = fy;
+        const double ry_dir = -fx;
+        const double tan_half_x = std::tan(0.5 * fov_y) * (16.0 / 9.0);
+
+        auto cast_ray = [&](double dx, double dy, int& hit_obs_idx) -> double {
+            double best = max_ray;
+            hit_obs_idx = -1;
+            for (const drift::Wall& w : fl.walls) {
+                const double denom = w.normal.x * dx + w.normal.y * dy;
+                if (denom >= -1e-6) continue;
+                const double dist_n = (w.normal.x * eye_x + w.normal.y * eye_y) - w.offset;
+                if (dist_n <= 0.0) { best = 0.0; return 0.0; }
+                const double t = dist_n / (-denom);
+                if (t > 0.0 && t < best) best = t;
+            }
+            for (std::size_t oi = 0; oi < fl.obstacles.size(); ++oi) {
+                const drift::Obstacle& o = fl.obstacles[oi];
+                const double rx = eye_x - o.box.center.x;
+                const double ry = eye_y - o.box.center.y;
+                const double rbound = o.box.bounding_radius();
+                const double proj = rx * dx + ry * dy;
+                if (proj > rbound) continue;
+                if (rx * rx + ry * ry > (best + rbound) * (best + rbound)) continue;
+                const double ca = std::cos(o.box.angle);
+                const double sa = std::sin(o.box.angle);
+                const double lox = rx * ca + ry * sa;
+                const double loy = -rx * sa + ry * ca;
+                const double ldx = dx * ca + dy * sa;
+                const double ldy = -dx * sa + dy * ca;
+                double tmin = 0.0;
+                double tmax = best;
+                auto slab = [&](double p, double d, double h) -> bool {
+                    if (std::abs(d) < 1e-8) return std::abs(p) <= h;
+                    const double inv = 1.0 / d;
+                    double t0 = (-h - p) * inv;
+                    double t1 = (h - p) * inv;
+                    if (t0 > t1) std::swap(t0, t1);
+                    tmin = std::max(tmin, t0);
+                    tmax = std::min(tmax, t1);
+                    return tmin <= tmax;
+                };
+                if (slab(lox, ldx, o.box.half.x) && slab(loy, ldy, o.box.half.y)) {
+                    if (tmin > 0.0 && tmin < best) {
+                        best = tmin;
+                        hit_obs_idx = static_cast<int>(oi);
+                    }
+                }
+            }
+            return best;
+        };
+
+        auto push_quad = [&](float ax, float ay_p, float bx, float by_p, float half_w,
+                             float r, float g, float b, float a) {
+            const float vx = bx - ax;
+            const float vy = by_p - ay_p;
+            const float len = std::hypot(vx, vy);
+            if (len < 1e-4f) return;
+            const float nx = (-vy / len) * half_w;
+            const float ny = (vx / len) * half_w;
+            const V3 p0 = gfx::from_plan(ax + nx, ay_p + ny, y_hud);
+            const V3 p1 = gfx::from_plan(ax - nx, ay_p - ny, y_hud);
+            const V3 p2 = gfx::from_plan(bx - nx, by_p - ny, y_hud);
+            const V3 p3 = gfx::from_plan(bx + nx, by_p + ny, y_hud);
+            constexpr float kMat = 25.0f;
+            verts_.push_back({p0.x, p0.y, p0.z, a, 1.0f, 0.0f, r, g, b, kMat});
+            verts_.push_back({p1.x, p1.y, p1.z, a, 1.0f, 0.0f, r, g, b, kMat});
+            verts_.push_back({p2.x, p2.y, p2.z, a, 1.0f, 0.0f, r, g, b, kMat});
+            verts_.push_back({p0.x, p0.y, p0.z, a, 1.0f, 0.0f, r, g, b, kMat});
+            verts_.push_back({p2.x, p2.y, p2.z, a, 1.0f, 0.0f, r, g, b, kMat});
+            verts_.push_back({p3.x, p3.y, p3.z, a, 1.0f, 0.0f, r, g, b, kMat});
+        };
+
+        auto push_dot = [&](float cx, float cy_p, float rad, float r, float g, float b, float a) {
+            constexpr int kSeg = 8;
+            constexpr float kMat = 25.0f;
+            const V3 ctr = gfx::from_plan(cx, cy_p, y_hud + 0.01f);
+            for (int i = 0; i < kSeg; ++i) {
+                const float a0 = static_cast<float>(i) * (6.2831853f / kSeg);
+                const float a1 = static_cast<float>(i + 1) * (6.2831853f / kSeg);
+                const V3 q0 = gfx::from_plan(cx + std::cos(a0) * rad, cy_p + std::sin(a0) * rad, y_hud + 0.01f);
+                const V3 q1 = gfx::from_plan(cx + std::cos(a1) * rad, cy_p + std::sin(a1) * rad, y_hud + 0.01f);
+                verts_.push_back({ctr.x, ctr.y, ctr.z, a, 1.0f, 0.0f, r, g, b, kMat});
+                verts_.push_back({q0.x, q0.y, q0.z, a * 0.45f, 1.0f, 0.0f, r, g, b, kMat});
+                verts_.push_back({q1.x, q1.y, q1.z, a * 0.45f, 1.0f, 0.0f, r, g, b, kMat});
+            }
+        };
+
+        auto push_ring = [&](float cx, float cy_p, float rad, float thick, float r, float g, float b, float a) {
+            constexpr int kSeg = 20;
+            for (int i = 0; i < kSeg; ++i) {
+                const float a0 = static_cast<float>(i) * (6.2831853f / kSeg);
+                const float a1 = static_cast<float>(i + 1) * (6.2831853f / kSeg);
+                push_quad(cx + std::cos(a0) * rad, cy_p + std::sin(a0) * rad,
+                          cx + std::cos(a1) * rad, cy_p + std::sin(a1) * rad,
+                          thick * 0.5f, r, g, b, a);
+            }
+        };
+
+        // 1. Strict Player-Camera FOV Cone + 24 Unoccluded Sight Rays from camera eye!
+        constexpr int kRays = 24;
+        std::array<float, kRays> hit_x{};
+        std::array<float, kRays> hit_y{};
+        std::vector<int> visible_pillars;
+        bool visible_up_ramp = false;
+        bool visible_dn_ramp = false;
+        const int up_r = (tower != nullptr) ? tower->up_ramp_for_floor(fl.floor_index) : -1;
+        const int dn_r = (tower != nullptr) ? tower->down_ramp_for_floor(fl.floor_index) : -1;
+
+        for (int i = 0; i < kRays; ++i) {
+            const double u = -1.0 + 2.0 * (static_cast<double>(i) + 0.5) / static_cast<double>(kRays);
+            const double ux = u * tan_half_x;
+            const double rdx = fx + ux * rx_dir;
+            const double rdy = fy + ux * ry_dir;
+            const double inv = 1.0 / std::hypot(rdx, rdy);
+            const double dx = rdx * inv;
+            const double dy = rdy * inv;
+            int hit_oi = -1;
+            const double raw_d = cast_ray(dx, dy, hit_oi);
+            const double draw_d = std::min(raw_d, 22.0);
+            const float ex = static_cast<float>(eye_x + dx * draw_d);
+            const float ey_p = static_cast<float>(eye_y + dy * draw_d);
+            hit_x[static_cast<std::size_t>(i)] = ex;
+            hit_y[static_cast<std::size_t>(i)] = ey_p;
+
+            if (hit_oi >= 0 && fl.obstacles[static_cast<std::size_t>(hit_oi)].kind == drift::ObstacleKind::Pillar) {
+                if (std::find(visible_pillars.begin(), visible_pillars.end(), hit_oi) == visible_pillars.end()) {
+                    visible_pillars.push_back(hit_oi);
+                }
+            }
+
+            // Check if this unoccluded camera ray sees directly into an open ramp portal.
+            auto check_ramp_ray = [&](int ridx, bool is_up) {
+                if (ridx < 0 || tower == nullptr) return;
+                const drift::Ramp& r = tower->ramps[static_cast<std::size_t>(ridx)];
+                const double py = is_up ? r.low_y : r.high_y;
+                const double edir = is_up ? ((r.high_y > r.low_y) ? 1.0 : -1.0)
+                                          : ((r.low_y > r.high_y) ? 1.0 : -1.0);
+                if (dy * edir <= 1e-6 || (eye_y - py) * edir > 0.5) return;
+                const double tp = (py - eye_y) / dy;
+                if (tp <= 0.25 || tp >= raw_d - 0.05) return;
+                const double hx = eye_x + tp * dx;
+                if (hx >= r.min_x + 0.2 && hx <= r.max_x - 0.2) {
+                    if (is_up) visible_up_ramp = true;
+                    else visible_dn_ramp = true;
+                }
+            };
+            check_ramp_ray(up_r, true);
+            check_ramp_ray(dn_r, false);
+
+            // Distance from the car to the hit point colors threat proximity accurately.
+            const double hit_car_d = std::hypot((eye_x + dx * raw_d) - in.x, (eye_y + dy * raw_d) - in.y);
+            float cr, cg, cb, ca, w_beam;
+            if (hit_car_d < 5.5) {
+                cr = 0.98f; cg = 0.28f; cb = 0.28f; ca = 0.62f; w_beam = 0.050f;
+            } else if (hit_car_d < 10.5) {
+                cr = 0.98f; cg = 0.72f; cb = 0.16f; ca = 0.36f; w_beam = 0.038f;
+            } else {
+                cr = 0.26f; cg = 0.78f; cb = 0.96f; ca = 0.18f; w_beam = 0.028f;
+            }
+            push_quad(static_cast<float>(eye_x), static_cast<float>(eye_y), ex, ey_p,
+                      w_beam, cr, cg, cb, ca);
+            if (raw_d < 21.8) {
+                push_dot(static_cast<float>(eye_x + dx * raw_d), static_cast<float>(eye_y + dy * raw_d),
+                         hit_car_d < 5.5 ? 0.24f : 0.16f, cr, cg, cb, std::min(0.90f, ca + 0.25f));
+            }
+        }
+
+        // Translucent light cone fill inside camera FOV so blind spots behind the camera stand out!
+        {
+            constexpr float kMat = 25.0f;
+            const V3 ctr = gfx::from_plan(eye_x, eye_y, y_hud - 0.01f);
+            for (int i = 0; i + 1 < kRays; ++i) {
+                const V3 p0 = gfx::from_plan(hit_x[static_cast<std::size_t>(i)],
+                                             hit_y[static_cast<std::size_t>(i)], y_hud - 0.01f);
+                const V3 p1 = gfx::from_plan(hit_x[static_cast<std::size_t>(i + 1)],
+                                             hit_y[static_cast<std::size_t>(i + 1)], y_hud - 0.01f);
+                verts_.push_back({ctr.x, ctr.y, ctr.z, 0.11f, 1.0f, 0.0f, 0.28f, 0.76f, 0.98f, kMat});
+                verts_.push_back({p0.x, p0.y, p0.z, 0.03f, 1.0f, 0.0f, 0.28f, 0.76f, 0.98f, kMat});
+                verts_.push_back({p1.x, p1.y, p1.z, 0.03f, 1.0f, 0.0f, 0.28f, 0.76f, 0.98f, kMat});
+            }
+            // Crisp left & right frustum edge rays + active camera eye marker!
+            push_quad(static_cast<float>(eye_x), static_cast<float>(eye_y),
+                      hit_x[0], hit_y[0], 0.06f, 0.42f, 0.86f, 1.0f, 0.78f);
+            push_quad(static_cast<float>(eye_x), static_cast<float>(eye_y),
+                      hit_x[kRays - 1], hit_y[kRays - 1], 0.06f, 0.42f, 0.86f, 1.0f, 0.78f);
+            push_ring(static_cast<float>(eye_x), static_cast<float>(eye_y), 0.55f, 0.12f,
+                      0.45f, 0.88f, 1.0f, 0.92f);
+            push_dot(static_cast<float>(eye_x), static_cast<float>(eye_y), 0.26f,
+                     1.0f, 1.0f, 1.0f, 0.95f);
+        }
+
+        // 2. Nose heading vs travel velocity vector + translucent drift-slip wedge
+        const float beta_rad = in.beta_deg * (3.14159265f / 180.0f);
+        const float vel_yaw = in.yaw + beta_rad;
+        const float nose_len = 4.4f;
+        const float vel_len = std::clamp(in.speed_ms * 0.40f, 2.2f, 6.8f);
+        const float nx_end = in.x + std::cos(in.yaw) * nose_len;
+        const float ny_end = in.y + std::sin(in.yaw) * nose_len;
+        const float vx_end = in.x + std::cos(vel_yaw) * vel_len;
+        const float vy_end = in.y + std::sin(vel_yaw) * vel_len;
+
+        if (std::abs(in.beta_deg) > 6.0f && in.speed_ms > 2.5f) {
+            constexpr int kWedge = 8;
+            constexpr float kMat = 25.0f;
+            const V3 ctr = gfx::from_plan(in.x, in.y, y_hud + 0.005f);
+            const float wr = in.drifting ? 0.20f : 0.30f;
+            const float wg = in.drifting ? 0.90f : 0.76f;
+            const float wb = in.drifting ? 0.54f : 0.98f;
+            const float wa = in.drifting ? 0.28f : 0.16f;
+            for (int i = 0; i < kWedge; ++i) {
+                const float a0 = in.yaw + beta_rad * (static_cast<float>(i) / kWedge);
+                const float a1 = in.yaw + beta_rad * (static_cast<float>(i + 1) / kWedge);
+                const V3 p0 = gfx::from_plan(in.x + std::cos(a0) * 4.0f, in.y + std::sin(a0) * 4.0f, y_hud + 0.005f);
+                const V3 p1 = gfx::from_plan(in.x + std::cos(a1) * 4.0f, in.y + std::sin(a1) * 4.0f, y_hud + 0.005f);
+                verts_.push_back({ctr.x, ctr.y, ctr.z, wa * 0.8f, 1.0f, 0.0f, wr, wg, wb, kMat});
+                verts_.push_back({p0.x, p0.y, p0.z, wa * 0.35f, 1.0f, 0.0f, wr, wg, wb, kMat});
+                verts_.push_back({p1.x, p1.y, p1.z, wa * 0.35f, 1.0f, 0.0f, wr, wg, wb, kMat});
+            }
+        }
+        push_quad(in.x + std::cos(in.yaw) * 2.15f, in.y + std::sin(in.yaw) * 2.15f,
+                  nx_end, ny_end, 0.045f, 0.92f, 0.95f, 1.0f, 0.72f);
+        if (in.speed_ms > 2.0f) {
+            const float vr = in.drifting ? 0.24f : 0.34f;
+            const float vg = in.drifting ? 0.96f : 0.80f;
+            const float vb = in.drifting ? 0.56f : 1.00f;
+            push_quad(in.x, in.y, vx_end, vy_end, 0.065f, vr, vg, vb, 0.82f);
+            const float a_l = vel_yaw + 2.55f;
+            const float a_r = vel_yaw - 2.55f;
+            push_quad(vx_end, vy_end, vx_end + std::cos(a_l) * 0.75f, vy_end + std::sin(a_l) * 0.75f,
+                      0.06f, vr, vg, vb, 0.85f);
+            push_quad(vx_end, vy_end, vx_end + std::cos(a_r) * 0.75f, vy_end + std::sin(a_r) * 0.75f,
+                      0.06f, vr, vg, vb, 0.85f);
+        }
+
+        // 3. Highlight ONLY pillars actually visible & unoccluded inside the camera frustum!
+        for (int oi : visible_pillars) {
+            const drift::Obstacle& o = fl.obstacles[static_cast<std::size_t>(oi)];
+            const double dist = std::hypot(o.box.center.x - in.x, o.box.center.y - in.y);
+            const double rad = std::max(o.box.half.x, o.box.half.y);
+            const bool clip = dist < (rad + 3.2);
+            const float pr = clip ? 0.28f : 0.34f;
+            const float pg = clip ? 0.96f : 0.78f;
+            const float pb = clip ? 0.56f : 1.00f;
+            push_ring(static_cast<float>(o.box.center.x), static_cast<float>(o.box.center.y),
+                      static_cast<float>(rad + 0.65), clip ? 0.14f : 0.09f,
+                      pr, pg, pb, clip ? 0.78f : 0.45f);
+        }
+
+        // 4. Highlight open ramp threshold bar ONLY when directly visible in the camera frustum!
+        auto draw_visible_portal = [&](int ridx, bool is_up) {
+            if (ridx < 0 || tower == nullptr) return;
+            const drift::Ramp& r = tower->ramps[static_cast<std::size_t>(ridx)];
+            const float ry = static_cast<float>(is_up ? r.low_y : r.high_y);
+            const float cr = is_up ? 0.24f : 0.36f;
+            const float cg = is_up ? 0.95f : 0.78f;
+            const float cb = is_up ? 0.60f : 1.00f;
+            push_quad(static_cast<float>(r.min_x + 0.4), ry,
+                      static_cast<float>(r.max_x - 0.4), ry, 0.18f, cr, cg, cb, 0.78f);
+        };
+        if (visible_up_ramp) draw_visible_portal(up_r, true);
+        if (visible_dn_ramp) draw_visible_portal(dn_r, false);
+        (void)vp;
+    }
+
+private:
+    std::vector<Vertex> verts_;
 };
 
 // ---------------------------------------------------------------------------
@@ -1518,6 +1839,9 @@ public:
                           in.beta_deg * 0.03f, static_cast<float>(fl.base_z), in.smoke_q,
                           in.reduced_motion != 0);
             smoke_.build();
+            vision_.build(fl, tower_.get(), vp, in, car_z);
+        } else {
+            vision_.clear();
         }
 
         // Straight-down drone camera (fixed North-up orientation, ~27 m horizontal span)
@@ -1625,15 +1949,19 @@ public:
         }
         fu.obs_count[0] = static_cast<float>(vis_obs);
 
-        // Upload dynamic skid & smoke vertices
+        // Upload dynamic skid, smoke & AI vision vertices
         const auto& skid_v = skids_.vertices();
         const auto& smoke_v = smoke_.vertices();
-        const std::size_t dyn_bytes = std::max<std::size_t>(1024, (skid_v.size() + smoke_v.size()) * sizeof(Vertex));
+        const auto& vis_v = vision_.vertices();
+        const std::size_t dyn_bytes = std::max<std::size_t>(
+            1024, (skid_v.size() + smoke_v.size() + vis_v.size()) * sizeof(Vertex));
         ensure_dyn_buf(dyn_bytes);
         auto* dyn_dst = static_cast<unsigned char*>(dyn_buf_->contents());
         if (!skid_v.empty()) std::memcpy(dyn_dst, skid_v.data(), skid_v.size() * sizeof(Vertex));
         const std::size_t smoke_off = skid_v.size() * sizeof(Vertex);
         if (!smoke_v.empty()) std::memcpy(dyn_dst + smoke_off, smoke_v.data(), smoke_v.size() * sizeof(Vertex));
+        const std::size_t vis_off = smoke_off + smoke_v.size() * sizeof(Vertex);
+        if (!vis_v.empty()) std::memcpy(dyn_dst + vis_off, vis_v.data(), vis_v.size() * sizeof(Vertex));
 
         // ---- Encode Pass 1: 4x MSAA Linear HDR Scene + Car Mask ----
         MTL::CommandBuffer* cmd = queue_->commandBuffer();
@@ -1712,7 +2040,7 @@ public:
             }
         }
 
-        // 3. Translucent pass: dark rubber skids -> car contact shadow -> car glass -> swirling smoke
+        // 3. Translucent pass: dark rubber skids -> AI vision overlay -> car contact shadow -> car glass -> swirling smoke
         enc->setRenderPipelineState(blend_pso_);
         enc->setDepthStencilState(depth_read_);
         if (show_car && !skid_v.empty()) {
@@ -1723,6 +2051,15 @@ public:
             enc->setVertexBytes(&ou, sizeof(ou), 2);
             enc->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(0),
                                 static_cast<NS::UInteger>(skid_v.size()));
+        }
+        if (show_car && !vis_v.empty()) {
+            DroneObjectUniforms ou{};
+            std::memcpy(ou.model, M4::identity().m, sizeof(ou.model));
+            ou.tint[0] = ou.tint[1] = ou.tint[2] = ou.tint[3] = 1.0f;
+            enc->setVertexBuffer(dyn_buf_, vis_off, 0);
+            enc->setVertexBytes(&ou, sizeof(ou), 2);
+            enc->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(0),
+                                static_cast<NS::UInteger>(vis_v.size()));
         }
         if (show_car) {
             draw_obj(shadow_buf_, nullptr, shadow_count_, car_ground, false);
@@ -1973,6 +2310,7 @@ private:
 
     DroneSkids skids_;
     DroneSmoke smoke_;
+    DroneAiVision vision_;
     int last_floor_{-1};
 };
 
@@ -2041,6 +2379,7 @@ int main(int argc, char** argv) {
         else if (a == "--brake") single.brake = next_f();
         else if (a == "--span") single.span_m = next_f();
         else if (a == "--paint") single.paint_idx = next_i();
+        else if (a == "--ai-vision") single.ai_vision = next_i();
     }
 
     DroneRenderer renderer;
@@ -2081,14 +2420,16 @@ int main(int argc, char** argv) {
             unsigned w = 0, h = 0;
             const int got = std::sscanf(
                 line + 2,
-                "%d %f %f %f %f %f %f %f %f %f %d %d %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %u %u %f %d %d %255s",
+                "%d %f %f %f %f %f %f %f %f %f %d %d %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %u %u %f %d %d %255s %d %u %f %f %f %f %f",
                 &in.floor_idx, &in.x, &in.y, &in.z, &in.yaw, &in.pitch, &in.roll,
                 &in.steer_stick, &in.wheel_spin, &in.brake, &in.drifting, &in.handbrake,
                 &in.speed_ms, &in.beta_deg, &in.ax_g, &in.ay_g,
                 &in.util[0], &in.util[1], &in.util[2], &in.util[3],
                 &in.cam_x, &in.cam_y, &in.cam_vx, &in.cam_vy,
                 &in.time_s, &in.dt, &in.span_m, &w, &h, &in.smoke_q, &in.reduced_motion, &in.paint_idx,
-                target);
+                target, &in.ai_vision, &in.visited_mask,
+                &in.ai_cam_ex, &in.ai_cam_ey, &in.ai_cam_lx, &in.ai_cam_ly, &in.ai_cam_fov);
+            if (got >= 40) in.has_ai_cam = 1;
             if (got < 33 || w < 32 || h < 32) {
                 std::printf("ERR parse %d\n", got);
                 std::fflush(stdout);

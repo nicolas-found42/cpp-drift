@@ -57,11 +57,12 @@ std::string usage(const char* program) {
            "\n"
            "keys: W/up throttle  S/down brake  A D/left right steer  space handbrake\n"
            "      shift clutch kick  Q/E shift down/up  T auto/manual  V differential\n"
-           "      B engine map  R reset  M mute  C camera  L headlights  K paint\n"
-           "      P/esc pause  F fullscreen  G telemetry  X stability assist  H help\n"
-           "      N cycle courses  cmd+Q/ctrl+Q quit\n"
-           "pad:  RT throttle  LT brake  left stick steer  A handbrake  X clutch\n"
-           "      LB/RB shift  B reset  Y camera  back mute  start pause  d-pad up level\n";
+           "      B engine map  R reset  M mute  C camera  ,/. look  -/= zoom  0 reset zoom\n"
+           "      L headlights  K paint  P/esc pause  F fullscreen  G telemetry\n"
+           "      X stability assist  H help  N cycle courses  cmd+Q/ctrl+Q quit\n"
+           "pad:  RT throttle  LT brake  left stick steer  right stick look & zoom\n"
+           "      A handbrake  X clutch  LB/RB shift  B reset  Y camera  back mute\n"
+           "      start pause  d-pad up level\n";
 }
 
 }  // namespace app

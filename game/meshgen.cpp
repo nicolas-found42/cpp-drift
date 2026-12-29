@@ -465,14 +465,14 @@ void build_tokyo_b2_into(MeshBuilder& mb, const drift::Garage& g, const drift::P
             mat::Matte);
     {
         char buf[16];
-        for (int i = 0; i < 44; ++i) {
-            const float x = -66.0f + 3.0f * static_cast<float>(i) + 1.5f;
+        for (int i = 0; i < 26; ++i) {
+            const float x = -39.0f + 3.0f * static_cast<float>(i) + 1.5f;
             if (i % 2 == 0) {
                 std::snprintf(buf, sizeof buf, "%02d", i + 1);
                 const float wtext = static_cast<float>(font::text_width(buf)) * 0.072f;
                 mb.text(buf, {x - 0.5f * wtext, 1.56f, zN + 0.032f}, {1, 0, 0}, {0, 1, 0}, 0.072f,
                         white, mat::Matte);
-                std::snprintf(buf, sizeof buf, "%02d", 88 - i);
+                std::snprintf(buf, sizeof buf, "%02d", 52 - i);
                 mb.text(buf, {x + 0.5f * wtext, 1.56f, zS - 0.032f}, {-1, 0, 0}, {0, 1, 0}, 0.072f,
                         white, mat::Matte);
             }
@@ -487,7 +487,7 @@ void build_tokyo_b2_into(MeshBuilder& mb, const drift::Garage& g, const drift::P
         }
     }
     // Flush galvanized drainage trench grates across turnaround thresholds.
-    for (const float gx : {-64.0f, -34.6f, 34.6f, 64.0f}) {
+    for (const float gx : {-34.6f, 34.6f}) {
         constexpr float gy = layer::kTrenchGrate;
         mb.quad({gx - 0.16f, gy, 20.6f}, {gx + 0.16f, gy, 20.6f},
                 {gx + 0.16f, gy, -20.6f}, {gx - 0.16f, gy, -20.6f}, {0.46f, 0.49f, 0.52f},
@@ -508,7 +508,7 @@ void build_tokyo_b2_into(MeshBuilder& mb, const drift::Garage& g, const drift::P
     }
     // Level zone signplate on the east wall north of the ramp gallery.
     {
-        const float sz = -44.0f;
+        const float sz = -30.0f;
         mb.box({x1 - 0.04f, 2.02f, sz}, {0.025f, 0.52f, 2.35f}, dark_plate, mat::Trim);
         mb.box({x1 - 0.068f, 2.495f, sz}, {0.008f, 0.035f, 2.30f}, yellow, mat::Matte);
         const float w_b2 = static_cast<float>(font::text_width("B2F")) * 0.085f;
@@ -538,18 +538,15 @@ void build_tokyo_b2_into(MeshBuilder& mb, const drift::Garage& g, const drift::P
                 lamp_rgb(drift::LightTone::Neon), mat::Emissive);
     }
 
-    // Ceiling beams (stopping clear of any East ceiling ramp cutout at x >= 69).
+    // Ceiling beams (stopping clear of any East ceiling ramp cutout).
     const Color beam{0.24f, 0.25f, 0.265f};
     const float beam_x1 = ceil_cut.active ? (ceil_cut.x0 - 0.5f) : x1;
-    for (const float py : {-38.0f, -13.5f, 0.0f, 13.5f, 38.0f}) {
-        const float bx1 = (std::abs(py) <= 25.0f) ? beam_x1 : x1;
+    for (const float py : {-30.0f, -13.5f, 0.0f, 13.5f, 30.0f}) {
+        const float bx1 = (std::abs(py) <= 19.0f) ? beam_x1 : x1;
         mb.box({0.5f * (x0 + bx1), 2.97f, -py}, {0.5f * (bx1 - x0), 0.22f, 0.25f}, beam, mat::Matte);
     }
-    for (int i = -5; i <= 5; ++i) {
+    for (int i = -6; i <= 6; ++i) {
         const float x = 6.0f * static_cast<float>(i);
-        mb.box({x, 3.0f, 0.5f * (zN + zS)}, {0.22f, 0.19f, 0.5f * (zS - zN)}, beam, mat::Matte);
-    }
-    for (const float x : {-72.0f, -54.0f, -42.0f, 42.0f, 54.0f, 66.0f}) {
         mb.box({x, 3.0f, 0.5f * (zN + zS)}, {0.22f, 0.19f, 0.5f * (zS - zN)}, beam, mat::Matte);
     }
 
@@ -560,22 +557,22 @@ void build_tokyo_b2_into(MeshBuilder& mb, const drift::Garage& g, const drift::P
     for (const float z : {zN + 0.55f, zS - 0.55f}) {
         mb.tube({0.5f * (x0 + x1), 2.695f, z}, {1, 0, 0}, {0, 1, 0}, 0.050f, 0.5f * (x1 - x0), 10,
                 fire_red, mat::Metal);
-        for (float bx = -69.0f; bx <= 69.0f; bx += 12.0f) {
+        for (float bx = -42.0f; bx <= 42.0f; bx += 12.0f) {
             mb.tube({bx, 2.695f, z}, {1, 0, 0}, {0, 1, 0}, 0.055f, 0.14f, 10, white, mat::Matte);
         }
         mb.tube({0.5f * (x0 + x1), 2.740f, z + (z < 0 ? 0.26f : -0.26f)}, {1, 0, 0}, {0, 1, 0},
                 0.055f, 0.5f * (x1 - x0), 10, galv, mat::Metal);
     }
     for (const float sx : {-27.0f, -9.0f, 9.0f, 27.0f}) {
-        mb.tube({sx, 2.710f, 0.0f}, {0, 0, 1}, {1, 0, 0}, 0.025f, 56.0f, 8, fire_red, mat::Metal);
-        for (const float sz : {-48.0f, -18.0f, -9.25f, 9.25f, 18.0f, 48.0f}) {
+        mb.tube({sx, 2.710f, 0.0f}, {0, 0, 1}, {1, 0, 0}, 0.025f, 38.0f, 8, fire_red, mat::Metal);
+        for (const float sz : {-34.0f, -18.0f, -9.25f, 9.25f, 18.0f, 34.0f}) {
             mb.box({sx, 2.670f, sz}, {0.014f, 0.025f, 0.014f}, galv, mat::Metal);
             mb.disc({sx, 2.644f, sz}, {0, -1, 0}, {1, 0, 0}, 0.032f, 8, {0.68f, 0.58f, 0.30f},
                     mat::Metal);
         }
     }
     for (const float dz : {-16.6f, 16.6f}) {
-        mb.box({-4.0f, 2.715f, dz}, {62.0f, 0.075f, 0.24f}, galv, mat::Metal);
+        mb.box({-2.0f, 2.715f, dz}, {38.0f, 0.075f, 0.24f}, galv, mat::Metal);
         for (float fx = -33.0f; fx <= 33.0f; fx += 6.0f) {
             mb.box({fx, 2.715f, dz}, {0.024f, 0.088f, 0.262f}, dark_steel, mat::Metal);
             mb.box({fx, 2.995f, dz - 0.25f}, {0.014f, 0.195f, 0.010f}, dark_steel, mat::Metal);
@@ -583,8 +580,8 @@ void build_tokyo_b2_into(MeshBuilder& mb, const drift::Garage& g, const drift::P
         }
     }
     for (const float cz : {-12.75f, 12.75f}) {
-        mb.box({-4.0f, 2.730f, cz}, {62.0f, 0.018f, 0.16f}, dark_steel, mat::Metal);
-        mb.box({-4.0f, 2.760f, cz}, {62.0f, 0.016f, 0.11f}, {0.04f, 0.045f, 0.05f}, mat::Trim);
+        mb.box({-2.0f, 2.730f, cz}, {38.0f, 0.018f, 0.16f}, dark_steel, mat::Metal);
+        mb.box({-2.0f, 2.760f, cz}, {38.0f, 0.016f, 0.11f}, {0.04f, 0.045f, 0.05f}, mat::Trim);
     }
 
     // Pillars & barriers.
@@ -1129,7 +1126,7 @@ std::size_t TowerDrawLayout::visible_slices(const float cam_pos[4], std::uint32_
         if (cy >= floor_base_z[static_cast<std::size_t>(f)] - 0.5f) cf = f;
     }
     const bool open_sides = floor_open_sides[static_cast<std::size_t>(cf)];
-    const bool near_ramp = std::abs(cx) >= 40.0f;
+    const bool near_ramp = std::abs(cx) >= static_cast<float>(drift::kRampInnerEdgeX) - 12.0f;
     const int f_lo = (open_sides || near_ramp) ? std::max(0, cf - 1) : cf;
     const int f_hi = (open_sides || near_ramp) ? std::min(kMaxFloors - 1, cf + 1) : cf;
 
@@ -1192,7 +1189,7 @@ TowerMesh build_tower_mesh(const drift::ParkingTower& tower) {
     // Single shared Tokyo night skyline + sky dome surrounding all 7 stories up through the Roof Deck.
     {
         const auto start = static_cast<std::uint32_t>(mb.verts.size());
-        add_night_skyline(mb, 148.0f,
+        add_night_skyline(mb, 118.0f,
                           static_cast<float>(tower.floor(drift::ParkingTower::kFloorCount - 1).base_z));
         tm.layout.skyline = {start, static_cast<std::uint32_t>(mb.verts.size()) - start};
     }

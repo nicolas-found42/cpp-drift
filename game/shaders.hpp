@@ -167,10 +167,10 @@ float3 environment_open(float3 R, float3 P, float fp) {
         }
     }
 
-    // Parapets (x = +-84, z = +-62), 1.1 m high, coping on top, red/white band at 0.44-0.66 m.
+    // Parapets (x = +-50, z = +-44), 1.1 m high, coping on top, red/white band at 0.44-0.66 m.
     {
-        RX7_LOCAL float tx = (84.0 - abs(P.x)) / max(abs(R.x), 1e-4);
-        RX7_LOCAL float tz = (62.0 - abs(P.z)) / max(abs(R.z), 1e-4);
+        RX7_LOCAL float tx = (50.0 - abs(P.x)) / max(abs(R.x), 1e-4);
+        RX7_LOCAL float tz = (44.0 - abs(P.z)) / max(abs(R.z), 1e-4);
         RX7_LOCAL float t = min(tx, tz);
         RX7_LOCAL float hy = P.y + R.y * t;
         if (hy > 0.0 && hy < 1.2) {
@@ -212,10 +212,10 @@ float3 environment(float3 R, float3 P_world, float perceptual_roughness, bool op
     float3 col = float3(0.017, 0.019, 0.023);
     float t_best = 1e9;
 
-    // ---- perimeter walls (x = +-84, z = +-62): grey field, teal dado, amber stripe, sign band ----
+    // ---- perimeter walls (x = +-50, z = +-44): grey field, teal dado, amber stripe, sign band ----
     {
-        RX7_LOCAL float tx = (84.0 - abs(P.x)) / max(abs(R.x), 1e-4);
-        RX7_LOCAL float tz = (62.0 - abs(P.z)) / max(abs(R.z), 1e-4);
+        RX7_LOCAL float tx = (50.0 - abs(P.x)) / max(abs(R.x), 1e-4);
+        RX7_LOCAL float tz = (44.0 - abs(P.z)) / max(abs(R.z), 1e-4);
         RX7_LOCAL float t = min(tx, tz);
         RX7_LOCAL float hy = P.y + R.y * t;
         if (hy > 0.0 && hy < ceil_h) {
@@ -367,8 +367,8 @@ float f_schlick_scalar(float u, float f0) {
 
 // Closed-form analytical crevice AO for the multi-story parking structure.
 float garage_ao(float3 P, float3 N, bool open_air, float floor_y, float ceil_h) {
-    if (abs(P.x) > 85.0 || abs(P.z) > 63.0) return 1.0;  // surrounding city skyline
-    RX7_LOCAL float d_wall = min(min(P.x + 84.0, 84.0 - P.x), min(P.z + 62.0, 62.0 - P.z));
+    if (abs(P.x) > 51.0 || abs(P.z) > 45.0) return 1.0;  // surrounding city skyline
+    RX7_LOCAL float d_wall = min(min(P.x + 50.0, 50.0 - P.x), min(P.z + 44.0, 44.0 - P.z));
     RX7_LOCAL float local_y = P.y - floor_y;
     RX7_LOCAL float d_floor = max(local_y, 0.0);
     if (open_air) {
@@ -994,16 +994,21 @@ fragment float4 scene_fs(VOut surface [[stage_in]], constant FrameUniforms& fu [
 struct HudVertex {
     packed_float2 pos;
     packed_float4 col;
+    packed_float2 uv;
+    float mode;
 };
 
 struct HudUniforms {
     float2 viewport;
     float2 pad;
+    float4 material;
 };
 
 struct HudOut {
     float4 position [[position]];
     float4 col;
+    float2 uv;
+    float mode;
 };
 
 vertex HudOut hud_vs(uint vid [[vertex_id]],
@@ -1014,11 +1019,25 @@ vertex HudOut hud_vs(uint vid [[vertex_id]],
     HudOut o;
     o.position = float4(p.x / u.viewport.x * 2.0 - 1.0, 1.0 - p.y / u.viewport.y * 2.0, 0.0, 1.0);
     o.col = float4(pow(c.rgb, float3(2.2)), c.a);
+    o.uv = float2(verts[vid].uv);
+    o.mode = verts[vid].mode;
     return o;
 }
 
-fragment float4 hud_fs(HudOut in [[stage_in]]) {
-    return in.col;
+fragment float4 hud_fs(HudOut in [[stage_in]],
+                       texture2d<float> atlas [[texture(0)]],
+                       constant HudUniforms& u [[buffer(1)]]) {
+    constexpr sampler hud_sampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    float4 col = in.col;
+    if (in.mode < 0.5) {
+        const float d = atlas.sample(hud_sampler, in.uv).a;
+        const float w = max(fwidth(d), 1e-4);
+        col.a *= smoothstep(0.5 - w * 0.75, 0.5 + w * 0.75, d);
+    } else {
+        const float2 muv = u.material.xy + fract(in.uv) * u.material.zw;
+        col.rgb *= atlas.sample(hud_sampler, muv).rgb;
+    }
+    return col;
 }
 )MSL";
 

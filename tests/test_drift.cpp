@@ -960,3 +960,93 @@ TEST_CASE(drift, climbing_to_a_new_floor_awards_escalating_bonus_and_raises_mult
     CHECK(pp.floor_changes == 0);
     CHECK(pp.combo < before_back + 100.0);
 }
+
+TEST_CASE(drift, straight_line_zigzag_and_ramp_fishtailing_are_penalized_while_committed_corners_score) {
+    const VehicleParams vp{};
+
+    // 1) Straight-line manji: rapid 0.7 s left-right-left reversals with low heading turn, even
+    // crossing briefly through beta == 0 between flips, must flag zigzagging & bleed combo.
+    DriftScore zz{};
+    Vec2 pos{0.0, 0.0};
+    double peak_combo = 0.0;
+    bool saw_zigzag = false;
+    for (int leg = 0; leg < 6; ++leg) {
+        const double sign = (leg % 2 == 0) ? 1.0 : -1.0;
+        for (int t = 0; t < static_cast<int>(0.70 * Simulation::kHz); ++t) {
+            pos.x += 16.0 * Simulation::kDt;
+            CarState c = make_rest_state(vp, pos, sign * 0.45);
+            c.vel = {16.0, 0.0};
+            c.yaw_rate = sign * 0.15;  // only ~6 deg turn per leg (straight-line wiggle)
+            update_drift_score(zz, c, Simulation::kDt, false);
+            peak_combo = std::max(peak_combo, zz.combo);
+            if (zz.zigzagging) saw_zigzag = true;
+            CHECK(!zz.combo_lost_to_impact);
+        }
+        // Brief 0.15 s zero-slip crossing between flips must NOT reset the anti-zigzag detector.
+        for (int t = 0; t < static_cast<int>(0.15 * Simulation::kHz); ++t) {
+            pos.x += 16.0 * Simulation::kDt;
+            CarState c = make_rest_state(vp, pos, 0.0);
+            c.vel = {16.0, 0.0};
+            update_drift_score(zz, c, Simulation::kDt, false);
+        }
+    }
+    CHECK(saw_zigzag);
+    CHECK_MSG(zz.rapid_flips >= 4, "expected >= 4 rapid flips, got %d", zz.rapid_flips);
+    CHECK_MSG(zz.combo < peak_combo * 0.5,
+              "straight-line zigzag failed to bleed combo (end %.1f vs peak %.1f)", zz.combo,
+              peak_combo);
+
+    // 2) Fish-tailing inside a straight ramp chute flags zigzagging and blocks the floor bonus.
+    DriftScore rzz{};
+    CarState rc = make_rest_state(vp, {45.0, -15.0}, kPi * 0.5);
+    rc.vel = {-6.0, 12.0};
+    rc.floor_index = 0;
+    rc.ramp_index = -1;
+    for (int t = 0; t < static_cast<int>(3.0 * Simulation::kHz); ++t) {
+        rc.pos += rc.vel * Simulation::kDt;
+        rc.yaw_rate = 0.5;
+        update_drift_score(rzz, rc, Simulation::kDt, false);
+    }
+    REQUIRE(rzz.combo > 100.0);
+    rc.ramp_index = 0;
+    // Flip direction inside the ramp chute.
+    rc.vel = {6.0, 12.0};
+    rc.yaw_rate = -0.2;
+    for (int t = 0; t < static_cast<int>(0.5 * Simulation::kHz); ++t) {
+        update_drift_score(rzz, rc, Simulation::kDt, false);
+    }
+    CHECK(rzz.zigzagging);
+    CHECK(rzz.rapid_flips >= 1);
+    const double pre_exit_combo = rzz.combo;
+    rc.ramp_index = -1;
+    rc.floor_index = 1;
+    update_drift_score(rzz, rc, Simulation::kDt, false);
+    CHECK(rzz.floor_changes == 0);
+    CHECK(rzz.combo < pre_exit_combo + 100.0);
+
+    // 3) Committed corner-to-corner S-turns (>= 1.8 s and >= 50 deg yaw per leg, even with a
+    // clean 0.18 s transition through 0 deg) earn cleanly with zero rapid flips and no penalty.
+    DriftScore clean{};
+    Vec2 cpos{0.0, 0.0};
+    for (int leg = 0; leg < 4; ++leg) {
+        const double sign = (leg % 2 == 0) ? 1.0 : -1.0;
+        for (int t = 0; t < static_cast<int>(1.8 * Simulation::kHz); ++t) {
+            cpos += Vec2{15.0 * Simulation::kDt, sign * 6.0 * Simulation::kDt};
+            CarState c = make_rest_state(vp, cpos, sign * 0.95);
+            c.vel = {15.0, sign * 6.0};
+            c.yaw_rate = sign * 0.70;  // ~72 deg real corner arc per leg
+            update_drift_score(clean, c, Simulation::kDt, false, 0.9, false, /*pillar_id=*/leg);
+            CHECK(!clean.zigzagging);
+            CHECK(!clean.circling);
+        }
+        for (int t = 0; t < static_cast<int>(0.18 * Simulation::kHz); ++t) {
+            cpos.x += 15.0 * Simulation::kDt;
+            CarState c = make_rest_state(vp, cpos, 0.0);
+            c.vel = {15.0, 0.0};
+            update_drift_score(clean, c, Simulation::kDt, false);
+        }
+    }
+    CHECK(clean.rapid_flips == 0);
+    CHECK(clean.links == 3);
+    CHECK_MSG(clean.combo > 1200.0, "clean S-turn combo=%.1f", clean.combo);
+}

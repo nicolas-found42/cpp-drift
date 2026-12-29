@@ -100,18 +100,39 @@ void main() {
 inline constexpr const char* kGlHudVertex = R"GLSL(
 layout(location = 0) in vec2 a_position;
 layout(location = 1) in vec4 a_color;
+layout(location = 2) in vec2 a_uv;
+layout(location = 3) in float a_mode;
 uniform vec2 viewport;
 out vec4 v_color;
+out vec2 v_uv;
+out float v_mode;
 void main() {
     gl_Position = vec4(a_position / viewport * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0);
     v_color = a_color;
+    v_uv = a_uv;
+    v_mode = a_mode;
 }
 )GLSL";
 
 inline constexpr const char* kGlHudFragment = R"GLSL(
 in vec4 v_color;
+in vec2 v_uv;
+in float v_mode;
+uniform sampler2D hud_atlas;
+uniform vec4 material_rect;
 out vec4 frag_color;
-void main() { frag_color = v_color; }
+void main() {
+    vec4 col = v_color;
+    if (v_mode < 0.5) {
+        float d = texture(hud_atlas, v_uv).a;
+        float fw = max(fwidth(d), 1e-4);
+        col.a *= smoothstep(0.5 - fw * 0.75, 0.5 + fw * 0.75, d);
+    } else {
+        vec2 uv = material_rect.xy + fract(v_uv) * material_rect.zw;
+        col.rgb *= texture(hud_atlas, uv).rgb;
+    }
+    frag_color = col;
+}
 )GLSL";
 
 #if defined(__EMSCRIPTEN__)

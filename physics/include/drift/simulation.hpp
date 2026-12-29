@@ -25,13 +25,17 @@ struct DriftScore {
     bool near_pillar{false};  ///< drifting within kPillarClipGap of a fresh pillar ("PILLAR CLIP")
     bool scraping{false};     ///< touching a wall, pillar or barrier: the slide earns nothing
     bool circling{false};     ///< going in circles / donutting in the same zone: penalized
+    bool zigzagging{false};   ///< rapid straight-line fish-tailing ("manji"): penalized
     bool combo_lost_to_impact{false};  ///< true only on the tick a collision wipes a running combo
     int links{0};             ///< drifts chained into the running combo after the first
     int floor_changes{0};     ///< distinct new floors reached during the current drift chain
-    double circle_penalty_rate{0.0};  ///< 0 = fresh line, 1 = full anti-circle penalty active
+    int rapid_flips{0};       ///< shallow/rapid left-right drift reversals detected in this run
+    double circle_penalty_rate{0.0};  ///< 0 = fresh line, 1 = full anti-circle / anti-zigzag penalty
 
-    // Internal anti-circle / spatial-freshness state (value-typed for deterministic equality):
+    // Internal anti-circle / anti-zigzag / spatial-freshness state (value-typed for equality):
     double same_dir_turn_rad{0.0};    ///< accumulated signed yaw (rad) in current drift direction
+    double same_dir_drift_time{0.0};  ///< continuous seconds drifting in current turn_sign
+    double zigzag_heat{0.0};          ///< 0..1 heat from rapid/shallow drift direction reversals
     int turn_sign{0};                 ///< -1 (right), 0 (none), +1 (left)
     Vec2 last_track_pos{};
     bool has_track_pos{false};
@@ -60,8 +64,9 @@ inline constexpr double kPillarClipBonus = 1.65;
 inline constexpr double kFloorChangeBonus = 1000.0;
 inline constexpr double kFloorMultiplierBoost = 0.5;
 inline constexpr double kMaxTowerMultiplier = 8.0;
-/// Extended combo link grace window while climbing/descending a ramp (vs 1.2 s on flat floors).
-inline constexpr double kRampGraceSeconds = 2.5;
+/// Extended combo link grace window while climbing/descending a ramp (vs 1.2 s on flat floors)
+/// so a clean, straight ramp climb keeps the unbroken floor chain alive without ramp fish-tailing.
+inline constexpr double kRampGraceSeconds = 4.5;
 
 /// Advances the score for one step. An impact cancels the running combo; `contact` (any touch
 /// this step) pauses scoring without cancelling; `pillar_gap` is pillar_clearance() for the car;

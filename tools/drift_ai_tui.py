@@ -544,6 +544,9 @@ class DroneVideoEngine:
         smoke_q: float,
         reduced_motion: bool,
         show_car: bool,
+        ai_vision: bool = False,
+        visited_mask: int = 0,
+        ai_cam: tuple[float, float, float, float, float] | None = None,
     ) -> str | None:
         if self.proc is None or self.proc.stdin is None or self.proc.stdout is None:
             return None
@@ -566,6 +569,11 @@ class DroneVideoEngine:
             assert self.tmp_rgb_path is not None
             target_str = f"file:{self.tmp_rgb_path}"
 
+        cam_extra = (
+            f" {ai_cam[0]:.3f} {ai_cam[1]:.3f} {ai_cam[2]:.3f} {ai_cam[3]:.3f} {ai_cam[4]:.3f}"
+            if ai_cam is not None
+            else ""
+        )
         cmd = (
             f"F {floor_idx} {x:.4f} {y:.4f} 0.0000 {yaw:.5f} 0.0000 0.0000 "
             f"{steer_stick:.4f} {wheel_spin:.4f} {brake:.4f} {drifting} {handbrake} "
@@ -573,7 +581,8 @@ class DroneVideoEngine:
             f"{util[0]:.4f} {util[1]:.4f} {util[2]:.4f} {util[3]:.4f} "
             f"{cam_x:.4f} {cam_y:.4f} {cam_vx:.4f} {cam_vy:.4f} "
             f"{time_s:.4f} {dt:.5f} {span_m:.3f} {rw} {rh} {smoke_q:.3f} "
-            f"{1 if reduced_motion else 0} {paint_idx} {target_str}\n"
+            f"{1 if reduced_motion else 0} {paint_idx} {target_str} "
+            f"{1 if ai_vision else 0} {visited_mask}{cam_extra}\n"
         )
         try:
             self.proc.stdin.write(cmd)
@@ -1099,9 +1108,37 @@ class DisplayFrame:
     dr: int
     cl: int
     ci: int
+    zz: int
     fc: int
     vm: int
     frame_idx: int
+    # Extended chassis, drivetrain, tire load, and line-quality telemetry
+    fl_s: float = 0.0
+    wsp: float = 0.0
+    sat: float = 0.0
+    dlk: float = 0.0
+    mu: float = 1.0
+    wl: tuple[float, float, float, float] = (25.0, 25.0, 25.0, 25.0)
+    sa: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    df: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    zzh: float = 0.0
+    sth: float = 0.0
+    igr: float = 0.0
+    flp: int = 0
+    # Active player camera viewpoint & right-stick controls
+    rsx: float = 0.0
+    rsy: float = 0.0
+    cam_ex: float = -41.0
+    cam_ey: float = -19.0
+    cam_ez: float = 2.5
+    cam_lx: float = -33.0
+    cam_ly: float = -19.0
+    cam_lz: float = 0.2
+    cam_fov: float = 1.38
+    cam_yaw_deg: float = 0.0
+    cam_zoom: float = 0.0
+    cam_mode: str = "WIDE"
+    has_cam: bool = False
 
 
 @dataclass
@@ -1138,8 +1175,8 @@ class HudState:
         self.meta: dict[str, Any] = {}
         self.floors_by_idx: dict[int, dict[str, Any]] = {}
         self.ramps: list[dict[str, Any]] = []
-        self.half_x = 84.0
-        self.half_y = 62.0
+        self.half_x = 50.0
+        self.half_y = 44.0
 
         # Live training metrics (only real in LIVE mode; never fabricated in REPLAY)
         self.upd = 0
@@ -1156,6 +1193,23 @@ class HudState:
         self.crashes = 0
         self.ramps_entered = 0
         self.fchg_batch = 0
+        self.zz_flips_batch = 0
+        self.zz_frac_batch = 0.0
+        self.circ_frac_batch = 0.0
+        self.drift_frac_batch = 0.0
+        self.mean_kmh_batch = 0.0
+        self.mean_beta_batch = 0.0
+        self.actor_params = 0
+        self.critic_params = 0
+        self.obs_dim = 0
+        self.envs_count = 0
+        self.threads_count = 0
+        self.setup: dict[str, str] = {
+            "camera": "WIDE",
+            "diff": "2-WAY LSD",
+            "engine": "STREET 325PS",
+            "trans": "AUTO",
+        }
         self.plr = [1.0 / 7.0] * 7
         self.phase = "ppo"
 
@@ -1170,7 +1224,8 @@ class HudState:
         self.play_t = 0.0
         self.paused = False
         self.reduced_motion = False
-        self.view = "main"  # "main", "details", "help"
+        self.ai_vision = (mode == "LIVE")  # ON by default when watching training; toggle with V
+        self.view = "main"  # "main", "brain", "details", "help"
         self.focus_floor: int | None = None  # None = follow car
         self.finished = False
 
@@ -1316,8 +1371,12 @@ class HudState:
         self.smooth_yaw = out_yaw
 
     def ingest_demo_payload(self, payload: dict[str, Any]) -> None:
-        self.half_x = float(payload.get("half_x", 84.0))
-        self.half_y = float(payload.get("half_y", 62.0))
+        self.half_x = float(payload.get("half_x", 50.0))
+        self.half_y = float(payload.get("half_y", 44.0))
+        self.actor_params = int(payload.get("actor_params", self.actor_params))
+        self.obs_dim = int(payload.get("obs_dim", self.obs_dim))
+        if isinstance(payload.get("setup"), dict):
+            self.setup.update({str(k): str(v) for k, v in payload["setup"].items()})
         self.ramps = list(payload.get("ramps", []))
         for fl in payload.get("floors", []):
             self.floors_by_idx[int(fl["idx"])] = fl
@@ -1338,8 +1397,15 @@ class HudState:
         if rtype == "meta":
             self.meta = rec
             self.total_updates = max(1, int(rec.get("updates", 1)))
-            self.half_x = float(rec.get("half_x", 84.0))
-            self.half_y = float(rec.get("half_y", 62.0))
+            self.half_x = float(rec.get("half_x", 50.0))
+            self.half_y = float(rec.get("half_y", 44.0))
+            self.actor_params = int(rec.get("actor_params", self.actor_params))
+            self.critic_params = int(rec.get("critic_params", self.critic_params))
+            self.obs_dim = int(rec.get("obs_dim", self.obs_dim))
+            self.envs_count = int(rec.get("envs", self.envs_count))
+            self.threads_count = int(rec.get("threads", self.threads_count))
+            if isinstance(rec.get("setup"), dict):
+                self.setup.update({str(k): str(v) for k, v in rec["setup"].items()})
             self.ramps = list(rec.get("ramps", []))
             for fl in rec.get("floors", []):
                 self.floors_by_idx[int(fl["idx"])] = fl
@@ -1364,6 +1430,12 @@ class HudState:
             self.crashes = int(rec.get("crashes", self.crashes))
             self.ramps_entered = int(rec.get("ramps", self.ramps_entered))
             self.fchg_batch = int(rec.get("fchg", self.fchg_batch))
+            self.zz_flips_batch = int(rec.get("zz_flips", self.zz_flips_batch))
+            self.zz_frac_batch = float(rec.get("zz_frac", self.zz_frac_batch))
+            self.circ_frac_batch = float(rec.get("circ_frac", self.circ_frac_batch))
+            self.drift_frac_batch = float(rec.get("drift_frac", self.drift_frac_batch))
+            self.mean_kmh_batch = float(rec.get("mean_kmh", self.mean_kmh_batch))
+            self.mean_beta_batch = float(rec.get("mean_beta", self.mean_beta_batch))
             if "plr" in rec:
                 self.plr = list(rec["plr"])
             if self.kl_stop:
@@ -1487,7 +1559,7 @@ class HudState:
                 kmh=0.0, rpm=950.0, beta=0.0, st=0.0, th=0.0, br=0.0, bst=0.0,
                 ax=0.0, ay=0.0, u=(0.0, 0.0, 0.0, 0.0),
                 fl=0, rmp=-1, gear=1, hb=0, cmb=0.0, tot=0.0, mult=1.0,
-                dr=0, cl=0, ci=0, fc=0, vm=1, frame_idx=0,
+                dr=0, cl=0, ci=0, zz=0, fc=0, vm=1, frame_idx=0,
             )
         i0, i1, u = self._find_bracket(self.play_t)
         f0 = self.trace[i0]
@@ -1576,6 +1648,31 @@ class HudState:
 
         u0 = f0.get("u", [0.0, 0.0, 0.0, 0.0])
         u1 = f1.get("u", u0)
+        wl0 = f0.get("wl", [25.0, 25.0, 25.0, 25.0])
+        wl1 = f1.get("wl", wl0)
+        sa0 = f0.get("sa", [0.0, 0.0, 0.0, 0.0])
+        sa1 = f1.get("sa", sa0)
+        df0 = f0.get("df", [0.0, 0.0, 0.0, 0.0])
+        df1 = f1.get("df", df0)
+        ce0 = f0.get("ce")
+        ck0 = f0.get("ck")
+        has_cam = isinstance(ce0, list) and len(ce0) >= 3 and isinstance(ck0, list) and len(ck0) >= 3
+        if has_cam:
+            ce1 = f1.get("ce", ce0) if isinstance(f1.get("ce"), list) else ce0
+            ck1 = f1.get("ck", ck0) if isinstance(f1.get("ck"), list) else ck0
+            cam_ex = lerp(float(ce0[0]), float(ce1[0]), uu)
+            cam_ey = lerp(float(ce0[1]), float(ce1[1]), uu)
+            cam_ez = lerp(float(ce0[2]), float(ce1[2]), uu)
+            cam_lx = lerp(float(ck0[0]), float(ck1[0]), uu)
+            cam_ly = lerp(float(ck0[1]), float(ck1[1]), uu)
+            cam_lz = lerp(float(ck0[2]), float(ck1[2]), uu)
+        else:
+            cam_ex = ix_pos - math.cos(iyaw) * 8.5
+            cam_ey = iy_pos - math.sin(iyaw) * 8.5
+            cam_ez = 2.5
+            cam_lx = ix_pos
+            cam_ly = iy_pos
+            cam_lz = 0.2
         return DisplayFrame(
             t=lerp(t0, t1, uu),
             x=ix_pos,
@@ -1609,9 +1706,50 @@ class HudState:
             dr=int(f0.get("dr", 0)),
             cl=int(f0.get("cl", 0)),
             ci=int(f0.get("ci", 0)),
+            zz=int(f0.get("zz", 0)),
             fc=int(f0.get("fc", 0)),
             vm=int(f0.get("vm", 1 << fl0)),
             frame_idx=i0,
+            fl_s=lerp(float(f0.get("fl_s", 0.0)), float(f1.get("fl_s", 0.0)), uu),
+            wsp=lerp(float(f0.get("wsp", 0.0)), float(f1.get("wsp", 0.0)), uu),
+            sat=lerp(float(f0.get("sat", 0.0)), float(f1.get("sat", 0.0)), uu),
+            dlk=lerp(float(f0.get("dlk", 0.0)), float(f1.get("dlk", 0.0)), uu),
+            mu=lerp(float(f0.get("mu", 1.0)), float(f1.get("mu", 1.0)), uu),
+            wl=(
+                lerp(float(wl0[0]), float(wl1[0]), uu),
+                lerp(float(wl0[1]), float(wl1[1]), uu),
+                lerp(float(wl0[2]), float(wl1[2]), uu),
+                lerp(float(wl0[3]), float(wl1[3]), uu),
+            ),
+            sa=(
+                lerp(float(sa0[0]), float(sa1[0]), uu),
+                lerp(float(sa0[1]), float(sa1[1]), uu),
+                lerp(float(sa0[2]), float(sa1[2]), uu),
+                lerp(float(sa0[3]), float(sa1[3]), uu),
+            ),
+            df=(
+                lerp(float(df0[0]), float(df1[0]), uu),
+                lerp(float(df0[1]), float(df1[1]), uu),
+                lerp(float(df0[2]), float(df1[2]), uu),
+                lerp(float(df0[3]), float(df1[3]), uu),
+            ),
+            zzh=lerp(float(f0.get("zzh", 0.0)), float(f1.get("zzh", 0.0)), uu),
+            sth=lerp(float(f0.get("sth", 0.0)), float(f1.get("sth", 0.0)), uu),
+            igr=lerp(float(f0.get("igr", 0.0)), float(f1.get("igr", 0.0)), uu),
+            flp=int(f0.get("flp", 0)),
+            rsx=lerp(float(f0.get("rsx", 0.0)), float(f1.get("rsx", 0.0)), uu),
+            rsy=lerp(float(f0.get("rsy", 0.0)), float(f1.get("rsy", 0.0)), uu),
+            cam_ex=cam_ex,
+            cam_ey=cam_ey,
+            cam_ez=cam_ez,
+            cam_lx=cam_lx,
+            cam_ly=cam_ly,
+            cam_lz=cam_lz,
+            cam_fov=lerp(float(f0.get("cfov", 1.38)), float(f1.get("cfov", 1.38)), uu),
+            cam_yaw_deg=lerp(float(f0.get("cyaw", 0.0)), float(f1.get("cyaw", 0.0)), uu),
+            cam_zoom=lerp(float(f0.get("czm", 0.0)), float(f1.get("czm", 0.0)), uu),
+            cam_mode=str(f0.get("cm", st_cam_default := self.setup.get("camera", "WIDE"))),
+            has_cam=has_cam,
         )
 
     def _rear_wheels(self, x: float, y: float, yaw: float) -> tuple[float, float, float, float]:
@@ -1778,6 +1916,257 @@ class HudState:
 
 
 # ---------------------------------------------------------------------------
+# AI Perception & Plain-English Decision Explainer (100% strict camera-frustum vision)
+# ---------------------------------------------------------------------------
+@dataclass
+class AiPerception:
+    front_m: float
+    left_m: float
+    right_m: float
+    path_m: float
+    path_in_fov: bool
+    fov_h_rad: float
+    cam_rel_rad: float
+    rays_fov: list[tuple[float, float]]  # (rel_angle_from_cam_rad, hit_dist_m)
+    pillar_dist_m: float
+    pillar_rel_rad: float
+    pillar_txt: str
+    ramp_dist_m: float
+    ramp_rel_rad: float
+    ramp_label: str
+    ramp_bearing_txt: str
+    cam_status_txt: str
+    action_txt: str
+    reason_txt: str
+    decision_col: RGB
+
+
+def _bearing_words(rel_rad: float) -> str:
+    deg = math.degrees(wrap_angle(rel_rad))
+    a = abs(deg)
+    if a < 14.0:
+        return "center screen"
+    if a < 42.0:
+        return "screen left" if deg > 0 else "screen right"
+    return "far left" if deg > 0 else "far right"
+
+
+def analyze_ai_perception(st: HudState, df: DisplayFrame) -> AiPerception:
+    """Compute strict player-camera-frustum clearances, visible landmarks, and decision reason."""
+    hx, hy = st.half_x, st.half_y
+    ex, ey = df.cam_ex, df.cam_ey
+    fx, fy = df.cam_lx - ex, df.cam_ly - ey
+    flen = math.hypot(fx, fy)
+    if flen > 1e-4:
+        fx /= flen
+        fy /= flen
+    else:
+        fx, fy = math.cos(df.yaw), math.sin(df.yaw)
+    cam_yaw = math.atan2(fy, fx)
+    cam_rel = wrap_angle(cam_yaw - df.yaw)
+    rx_dir, ry_dir = fy, -fx  # screen right
+    fovy = clamp(df.cam_fov, 0.85, 1.42)
+    tan_hx = math.tan(0.5 * fovy) * (16.0 / 9.0)
+    fov_h = 2.0 * math.atan(tan_hx)
+
+    pillars = st.floors_by_idx.get(df.fl, {}).get("pillars", ())
+    max_r = 45.0
+
+    def cast_from_eye(dx: float, dy: float) -> tuple[float, tuple[float, float] | None]:
+        best = max_r
+        hit_p: tuple[float, float] | None = None
+        if dx > 1e-6:
+            best = min(best, max(0.0, (hx - ex) / dx))
+        elif dx < -1e-6:
+            best = min(best, max(0.0, (-hx - ex) / dx))
+        if dy > 1e-6:
+            best = min(best, max(0.0, (hy - ey) / dy))
+        elif dy < -1e-6:
+            best = min(best, max(0.0, (-hy - ey) / dy))
+        p_rad = 0.55
+        for px, py in pillars:
+            rx, ry = px - ex, py - ey
+            proj = rx * dx + ry * dy
+            if proj <= 0.0 or proj >= best + p_rad:
+                continue
+            perp2 = rx * rx + ry * ry - proj * proj
+            if perp2 < p_rad * p_rad:
+                t_hit = proj - math.sqrt(max(0.0, p_rad * p_rad - perp2))
+                if 0.0 < t_hit < best:
+                    best = t_hit
+                    hit_p = (px, py)
+        return best, hit_p
+
+    # 24 unoccluded rays strictly inside the camera's horizontal FOV [-fov_h/2 .. +fov_h/2]
+    rays_fov: list[tuple[float, float]] = []
+    vis_p_dist = 99.0
+    vis_p_rel = 0.0
+    vis_r_dist = 99.0
+    vis_r_rel = 0.0
+    vis_r_lbl = "None in view"
+    vis_r_bear = ""
+    floor_ramps = [r for r in st.ramps if r["lo"] == df.fl or r["hi"] == df.fl]
+
+    n_rays = 24
+    for i in range(n_rays):
+        u = -1.0 + 2.0 * (i + 0.5) / n_rays
+        ux = u * tan_hx
+        rdx = fx + ux * rx_dir
+        rdy = fy + ux * ry_dir
+        rl = math.hypot(rdx, rdy)
+        dx, dy = rdx / rl, rdy / rl
+        rel_ang = wrap_angle(math.atan2(dy, dx) - cam_yaw)
+        d_hit, hit_p = cast_from_eye(dx, dy)
+        rays_fov.append((rel_ang, d_hit))
+        if hit_p is not None:
+            d_car = math.hypot(hit_p[0] - df.x, hit_p[1] - df.y)
+            if d_car < vis_p_dist:
+                vis_p_dist = d_car
+                vis_p_rel = rel_ang
+        for r in floor_ramps:
+            is_up = (r["lo"] == df.fl)
+            py = r["low_y"] if is_up else r["high_y"]
+            edir = (1.0 if r["high_y"] > r["low_y"] else -1.0) if is_up else (1.0 if r["low_y"] > r["high_y"] else -1.0)
+            if dy * edir <= 1e-6 or (ey - py) * edir > 0.5:
+                continue
+            tp = (py - ey) / dy
+            if 0.25 < tp < d_hit - 0.05:
+                hx_p = ex + tp * dx
+                if r["min_x"] + 0.2 <= hx_p <= r["max_x"] - 0.2:
+                    if tp < vis_r_dist:
+                        vis_r_dist = tp
+                        vis_r_rel = rel_ang
+                        dest = r["hi"] if is_up else r["lo"]
+                        side = "East" if r.get("east", True) else "West"
+                        vis_r_lbl = f"{side} Ramp {'Up' if is_up else 'Down'} → {FLOOR_CODES.get(dest, '')}"
+                        vis_r_bear = _bearing_words(rel_ang)
+
+    # Subtract camera-to-car distance so displayed clearances read naturally from the car!
+    cam_to_car = math.hypot(df.x - ex, df.y - ey)
+    left_m = max(0.0, min(r[1] for r in rays_fov[:8]) - cam_to_car * 0.5)
+    front_m = max(0.0, min(r[1] for r in rays_fov[8:16]) - cam_to_car)
+    right_m = max(0.0, min(r[1] for r in rays_fov[16:]) - cam_to_car * 0.5)
+
+    # Slide-path clearance ONLY when travel vector lies inside the camera FOV!
+    vel_ang = df.yaw + math.radians(df.beta)
+    vel_rel_cam = wrap_angle(vel_ang - cam_yaw)
+    path_in_fov = abs(vel_rel_cam) <= (0.5 * fov_h)
+    if path_in_fov:
+        d_path, _ = cast_from_eye(math.cos(vel_ang), math.sin(vel_ang))
+        path_m = max(0.0, d_path - cam_to_car)
+    else:
+        path_m = 0.0
+
+    if vis_p_dist < 40.0:
+        p_gap = max(0.0, vis_p_dist - 1.6)
+        p_txt = f"Pillar {p_gap:.1f}m ({_bearing_words(vis_p_rel)})"
+    else:
+        p_txt = "No pillar in view"
+
+    # Camera rotation & bounded zoom status
+    if abs(df.cam_yaw_deg) >= 4.0:
+        look_s = f"pan {'L' if df.cam_yaw_deg > 0 else 'R'} {abs(df.cam_yaw_deg):.0f}°"
+    else:
+        look_s = "centered"
+    zoom_s = f"zoom {df.cam_zoom:+.1f}" if abs(df.cam_zoom) >= 0.1 else "zoom 0.0"
+    cam_status_txt = f"{df.cam_mode} {int(round(math.degrees(fov_h)))}° FOV · {look_s} · {zoom_s}"
+
+    # Exact plain-English Action description from real 30 Hz gamepad outputs
+    st_pct = int(round(abs(df.st) * 100))
+    th_pct = int(round(df.th * 100))
+    br_pct = int(round(df.br * 100))
+    countersteering = (df.dr == 1 and abs(df.st) >= 0.12 and (df.beta * df.st) < -1.2)
+    if abs(df.st) < 0.08:
+        steer_act = "Wheel straight"
+    elif countersteering:
+        steer_act = f"Counter-steering {'left' if df.st < 0 else 'right'} {st_pct}%"
+    else:
+        steer_act = f"Steering {'left' if df.st < 0 else 'right'} {st_pct}%"
+
+    if df.hb:
+        pedal_act = f"handbrake + {th_pct}% gas"
+    elif br_pct >= 18:
+        pedal_act = f"{br_pct}% brake" + (f" + {th_pct}% gas" if th_pct >= 20 else "")
+    elif th_pct >= 88:
+        pedal_act = f"full gas ({th_pct}%)"
+    elif th_pct >= 15:
+        pedal_act = f"{th_pct}% gas"
+    else:
+        pedal_act = "coasting"
+    cam_act = ""
+    if abs(df.cam_yaw_deg) >= 8.0:
+        cam_act = f" · looking {'left' if df.cam_yaw_deg > 0 else 'right'} {abs(df.cam_yaw_deg):.0f}°"
+    action_txt = f"{steer_act} + {pedal_act}{cam_act}"
+
+    # Plain-English Causal Reason strictly grounded in visible camera perception + HUD
+    abs_b = abs(df.beta)
+    turn_dir = "left" if df.beta < 0 else "right"
+    if df.zz:
+        reason = "HUD shows ZIG-ZAG! — holding one smooth corner arc"
+        col = C_RED
+    elif df.ci:
+        reason = "HUD shows CIRCLING! — opening drift line down aisle"
+        col = C_RED
+    elif df.rmp >= 0 and df.rmp < len(st.ramps):
+        r = st.ramps[df.rmp]
+        going_up = (df.fl == r["lo"])
+        dest_name = FLOOR_NAMES.get(r["hi"] if going_up else r["lo"], "next floor")
+        reason = f"{'climbing' if going_up else 'descending'} ramp cleanly to {dest_name}"
+        col = C_ACCENT
+    elif df.kmh < 4.0:
+        reason = f"launching off the start line on {FLOOR_NAMES.get(df.fl, 'floor')}"
+        col = C_WHITE
+    elif br_pct >= 20 and front_m < 7.5:
+        reason = f"braking for wall/pillar {front_m:.1f}m ahead in camera view"
+        col = C_AMBER
+    elif df.dr == 1 and countersteering:
+        if vis_p_dist < 4.5:
+            reason = f"holding {abs_b:.0f}° {turn_dir} drift past visible pillar ({max(0.0, vis_p_dist - 1.6):.1f}m)"
+        elif vis_r_dist < 30.0:
+            reason = f"spotting {vis_r_lbl} in camera view ({vis_r_dist:.0f}m)"
+        else:
+            reason = f"balancing {abs_b:.0f}° {turn_dir} drift from {df.cam_mode} view ({df.mult:.1f}x)"
+        col = C_GREEN
+    elif df.dr == 1:
+        if vis_r_dist < 32.0:
+            reason = f"angling {abs_b:.0f}° {turn_dir} slide toward visible {vis_r_lbl}"
+        else:
+            reason = f"deepening {turn_dir} slide ({abs_b:.0f}°) through visible aisle"
+        col = C_GREEN
+    elif vis_r_dist < 35.0:
+        reason = f"spotted {vis_r_lbl} ({vis_r_dist:.0f}m, {vis_r_bear})"
+        col = C_ACCENT
+    elif df.cmb > 10.0 and df.dr == 0:
+        reason = f"HUD shows LINK IT — linking next corner before +{fmt_int(df.cmb)} banks"
+        col = C_AMBER
+    else:
+        reason = f"building speed ({int(round(df.kmh))} km/h) scanning ahead ({cam_status_txt})"
+        col = C_WHITE
+
+    return AiPerception(
+        front_m=front_m,
+        left_m=left_m,
+        right_m=right_m,
+        path_m=path_m,
+        path_in_fov=path_in_fov,
+        fov_h_rad=fov_h,
+        cam_rel_rad=cam_rel,
+        rays_fov=rays_fov,
+        pillar_dist_m=vis_p_dist,
+        pillar_rel_rad=vis_p_rel,
+        pillar_txt=p_txt,
+        ramp_dist_m=vis_r_dist,
+        ramp_rel_rad=vis_r_rel,
+        ramp_label=vis_r_lbl,
+        ramp_bearing_txt=vis_r_bear,
+        cam_status_txt=cam_status_txt,
+        action_txt=action_txt,
+        reason_txt=reason,
+        decision_col=col,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Headline Status Line
 # ---------------------------------------------------------------------------
 def build_headline(st: HudState, df: DisplayFrame) -> tuple[str, RGB]:
@@ -1785,6 +2174,8 @@ def build_headline(st: HudState, df: DisplayFrame) -> tuple[str, RGB]:
         return "Paused — press Space to resume", C_AMBER
     if st.event_hold_rem > 0.0 and st.event_headline:
         return st.event_headline, st.event_col
+    if df.zz:
+        return f"Zig-zagging penalty active on {FLOOR_NAMES.get(df.fl, 'floor')} — hold your corner drift", C_RED
     if df.ci:
         return f"Circling penalty active on {FLOOR_NAMES.get(df.fl, 'floor')} — widen the line", C_RED
     if df.rmp >= 0 and df.rmp < len(st.ramps):
@@ -1942,10 +2333,12 @@ def render_gauges_panel(buf: ScreenBuffer, st: HudState, df: DisplayFrame,
     # 3. High-Res Braille Drift Angle Arc Gauge + Plain Status
     arc_h = 3 if compact else 4
     if cy + arc_h + 7 <= y + h:
-        draw_drift_arc(buf, ix, cy, iw, arc_h, df.beta, df.dr == 1, df.ci == 1, BG_PANEL)
+        draw_drift_arc(buf, ix, cy, iw, arc_h, df.beta, df.dr == 1, (df.ci == 1 or df.zz == 1), BG_PANEL)
         cy += arc_h
     abs_b = abs(df.beta)
-    if df.ci:
+    if df.zz:
+        st_lbl, st_col = "zig-zagging", C_RED
+    elif df.ci:
         st_lbl, st_col = "circling", C_RED
     elif df.dr:
         st_lbl, st_col = "drifting", C_GREEN
@@ -2268,6 +2661,27 @@ def render_map_panel(buf: ScreenBuffer, st: HudState, df: DisplayFrame,
     hdr_bg = (22, 42, 64) if in_trans else BG_GLOW
     buf.fill_rect(x, y, w, h, BG_GLOW)
     buf.fill_rect(x, y, w, 1, hdr_bg)
+
+    if st.mode == "LIVE" and not st.trace:
+        st.last_video_rect = None
+        buf.text(x + 2, y, "Live training arena", C_ACCENT, hdr_bg, bold=True, max_w=w - 4)
+        buf.fill_rect(x + 1, y + 1, w - 2, h - 2, BG_PANEL)
+        cy = y + max(2, h // 2 - 4)
+        ix = x + 4
+        iw = max(20, w - 8)
+        n_env = st.envs_count or 98
+        buf.text(ix, cy, f"Training {n_env} parallel RX-7 cars across all 7 floors…", C_WHITE, BG_PANEL, bold=True, max_w=iw)
+        cy += 2
+        buf.text(ix, cy, f"Update {st.upd}/{st.total_updates} · {st.sps/1000.0:.0f}k physics ticks/sec · Elapsed {fmt_hms(st.wall_s)}", C_ACCENT, BG_PANEL, max_w=iw)
+        cy += 1
+        if st.ev is not None:
+            sig_s = f"±{int(round(st.sig[0] * 100))}%" if st.sig else "--"
+            buf.text(ix, cy, f"Score accuracy {int(round(clamp(st.ev, 0.0, 1.0) * 100))}% · Exploration {sig_s} · Avg {st.mean_kmh_batch:.0f} km/h ({st.mean_beta_batch:.0f}° slide)", C_GRAY, BG_PANEL, max_w=iw)
+            cy += 2
+        buf.text(ix, cy, "Live drone replay + AI Vision rays will appear automatically at the first checkpoint.", C_MUTED, BG_PANEL, max_w=iw)
+        buf.text(ix, cy + 1, "Press B anytime for the full AI Brain & Vision explainer.", C_GRAY, BG_PANEL, max_w=iw)
+        return
+
     view_fl = df.fl if st.focus_floor is None else st.focus_floor
     inspecting_other = st.focus_floor is not None and st.focus_floor != df.fl
 
@@ -2285,10 +2699,11 @@ def render_map_panel(buf: ScreenBuffer, st: HudState, df: DisplayFrame,
                 C_WHITE, hdr_bg, bold=True, max_w=w - 4,
             )
         else:
+            vis_tag = " · AI Vision ON" if st.ai_vision else ""
             mode_tag = (
                 f"inspecting {fl_code} · press A to follow"
                 if inspecting_other
-                else f"floor {view_fl + 1} of 7 · overhead drone view"
+                else f"floor {view_fl + 1} of 7 · drone view{vis_tag}"
             )
             buf.text(x + 2, y, f"{fl_name}", C_ACCENT, hdr_bg, bold=True, max_w=w - 4)
             tag_x = x + 2 + len(fl_name) + 2
@@ -2303,7 +2718,7 @@ def render_map_panel(buf: ScreenBuffer, st: HudState, df: DisplayFrame,
         buf.fill_rect(vid_x, vid_y, vid_cw, vid_ch, BG_BASE)
         st.last_video_rect = (vid_x, vid_y, vid_cw, vid_ch)
 
-        # External Minimap & Legend Strip directly below (OUTSIDE) the drone video image
+        # External Minimap & Legend / AI Vision Strip directly below (OUTSIDE) the drone video image
         sy = vid_y + vid_ch
         buf.fill_rect(x, sy, w, strip_h, BG_PANEL)
         mm_cw = 20 if w >= 60 else 15
@@ -2323,43 +2738,81 @@ def render_map_panel(buf: ScreenBuffer, st: HudState, df: DisplayFrame,
             x + 1, sy, mm_cw, mm_ch,
         )
 
-        # Clean plain-English legend matching the real drone camera view (OUTSIDE image, zero duplication)
+        # Plain-English strip: AI Vision Sight & Decision readout (when V=ON) or clean drone legend (when V=OFF)
         lx = x + 2 + mm_cw + 1
         lw = max(10, x + w - 1 - lx)
-        buf.text(lx, sy, "Map legend", C_ACCENT, BG_PANEL, bold=True, max_w=lw)
-        north_s = "North up"
-        if lw >= len("Map legend") + len(north_s) + 2:
-            buf.text(lx + lw - len(north_s), sy, north_s, C_MUTED, BG_PANEL)
-        if strip_h >= 2:
-            px_cursor = buf.text(lx, sy + 1, "■ ", C_RX7_RED, BG_PANEL, bold=True)
-            line1 = (
-                "Red RX-7: car (headlights & brake glow)"
-                if lw >= 42
-                else "Red RX-7 (lights & steering)"
-            )
-            buf.text(px_cursor, sy + 1, line1, C_WHITE, BG_PANEL, max_w=max(0, lx + lw - px_cursor))
-        if strip_h >= 3:
-            px_cursor = buf.text(lx, sy + 2, "■ ", (96, 106, 122), BG_PANEL)
-            line2 = (
-                "Dark rubber: tire tracks · Smoke: slip"
-                if lw >= 42
-                else "Rubber tracks · Tire smoke"
-            )
-            buf.text(px_cursor, sy + 2, line2, C_GRAY, BG_PANEL, max_w=max(0, lx + lw - px_cursor))
-        if strip_h >= 4:
-            px_cursor = buf.text(lx, sy + 3, "□ ", C_ACCENT, BG_PANEL, bold=True)
-            line3 = (
-                "Minimap: blue box = view · dot = car"
-                if lw >= 40
-                else "Minimap: view box · car"
-            )
-            buf.text(px_cursor, sy + 3, line3, C_GRAY, BG_PANEL, max_w=max(0, lx + lw - px_cursor))
-        if strip_h >= 5:
-            p0 = buf.text(lx, sy + 4, "■ ", C_GREEN, BG_PANEL)
-            p1 = buf.text(p0, sy + 4, "Up ramp   ", C_MUTED, BG_PANEL, max_w=max(0, lx + lw - p0))
-            if p1 + 11 <= lx + lw:
-                p2 = buf.text(p1, sy + 4, "■ ", C_ACCENT, BG_PANEL)
-                buf.text(p2, sy + 4, "Down ramp", C_MUTED, BG_PANEL, max_w=max(0, lx + lw - p2))
+        if st.ai_vision:
+            perc = analyze_ai_perception(st, df)
+            hdr_v = "What the AI sees & decides (V)" if lw >= 34 else "AI Vision (V)"
+            buf.text(lx, sy, hdr_v, C_ACCENT, BG_PANEL, bold=True, max_w=lw)
+            if lw >= len(hdr_v) + 10:
+                buf.text(lx + lw - 8, sy, "North up", C_MUTED, BG_PANEL)
+            if strip_h >= 2:
+                p0 = buf.text(lx, sy + 1, "Sees: ", C_GRAY, BG_PANEL, bold=True)
+                f_col = C_RED if perc.front_m < 3.5 else (C_AMBER if perc.front_m < 8.0 else C_WHITE)
+                ramp_short = (
+                    f" · Ramp {perc.ramp_dist_m:.0f}m ({perc.ramp_bearing_txt})"
+                    if perc.ramp_dist_m < 90.0
+                    else " · No ramp in FOV"
+                )
+                sees_txt = (
+                    f"{df.cam_mode} {int(round(math.degrees(perc.fov_h_rad)))}° · Fwd {perc.front_m:.0f}m{ramp_short}"
+                    if lw >= 46
+                    else f"{df.cam_mode} Fwd {perc.front_m:.0f}m L{perc.left_m:.0f} R{perc.right_m:.0f}"
+                )
+                buf.text(p0, sy + 1, sees_txt, f_col, BG_PANEL, max_w=max(0, lx + lw - p0))
+            if strip_h >= 3:
+                p0 = buf.text(lx, sy + 2, "Does: ", C_GRAY, BG_PANEL, bold=True)
+                buf.text(p0, sy + 2, perc.action_txt, C_WHITE, BG_PANEL, bold=True, max_w=max(0, lx + lw - p0))
+            if strip_h >= 4:
+                p0 = buf.text(lx, sy + 3, "Why:  ", C_GRAY, BG_PANEL, bold=True)
+                buf.text(p0, sy + 3, perc.reason_txt, perc.decision_col, BG_PANEL, max_w=max(0, lx + lw - p0))
+            if strip_h >= 5:
+                p0 = buf.text(lx, sy + 4, "Cone: ", C_MUTED, BG_PANEL)
+                p1 = buf.text(p0, sy + 4, "━ ", C_ACCENT, BG_PANEL)
+                p2 = buf.text(p1, sy + 4, "FOV ", C_MUTED, BG_PANEL, max_w=max(0, lx + lw - p1))
+                p3 = buf.text(p2, sy + 4, "━ ", C_RED, BG_PANEL)
+                p4 = buf.text(p3, sy + 4, "Close ", C_MUTED, BG_PANEL, max_w=max(0, lx + lw - p3))
+                p5 = buf.text(p4, sy + 4, "○ ", C_ACCENT, BG_PANEL)
+                p6 = buf.text(p5, sy + 4, "Cam/Pillar ", C_MUTED, BG_PANEL, max_w=max(0, lx + lw - p5))
+                if p6 + 10 <= lx + lw:
+                    p7 = buf.text(p6, sy + 4, "━ ", C_GREEN, BG_PANEL)
+                    buf.text(p7, sy + 4, "Ramp", C_MUTED, BG_PANEL, max_w=max(0, lx + lw - p7))
+        else:
+            buf.text(lx, sy, "Map legend", C_ACCENT, BG_PANEL, bold=True, max_w=lw)
+            north_s = "North up"
+            if lw >= len("Map legend") + len(north_s) + 2:
+                buf.text(lx + lw - len(north_s), sy, north_s, C_MUTED, BG_PANEL)
+            if strip_h >= 2:
+                px_cursor = buf.text(lx, sy + 1, "■ ", C_RX7_RED, BG_PANEL, bold=True)
+                line1 = (
+                    "Red RX-7: car (headlights & brake glow)"
+                    if lw >= 42
+                    else "Red RX-7 (lights & steering)"
+                )
+                buf.text(px_cursor, sy + 1, line1, C_WHITE, BG_PANEL, max_w=max(0, lx + lw - px_cursor))
+            if strip_h >= 3:
+                px_cursor = buf.text(lx, sy + 2, "■ ", (96, 106, 122), BG_PANEL)
+                line2 = (
+                    "Dark rubber: tire tracks · Smoke: slip"
+                    if lw >= 42
+                    else "Rubber tracks · Tire smoke"
+                )
+                buf.text(px_cursor, sy + 2, line2, C_GRAY, BG_PANEL, max_w=max(0, lx + lw - px_cursor))
+            if strip_h >= 4:
+                px_cursor = buf.text(lx, sy + 3, "□ ", C_ACCENT, BG_PANEL, bold=True)
+                line3 = (
+                    "Minimap: blue box = view · dot = car"
+                    if lw >= 40
+                    else "Minimap: view box · car"
+                )
+                buf.text(px_cursor, sy + 3, line3, C_GRAY, BG_PANEL, max_w=max(0, lx + lw - px_cursor))
+            if strip_h >= 5:
+                p0 = buf.text(lx, sy + 4, "■ ", C_GREEN, BG_PANEL)
+                p1 = buf.text(p0, sy + 4, "Up ramp   ", C_MUTED, BG_PANEL, max_w=max(0, lx + lw - p0))
+                if p1 + 11 <= lx + lw:
+                    p2 = buf.text(p1, sy + 4, "■ ", C_ACCENT, BG_PANEL)
+                    buf.text(p2, sy + 4, "Down ramp", C_MUTED, BG_PANEL, max_w=max(0, lx + lw - p2))
         return
 
     st.last_video_rect = None
@@ -2425,8 +2878,8 @@ def render_map_panel(buf: ScreenBuffer, st: HudState, df: DisplayFrame,
         if out_y:
             continue
         on_wall_y = awy >= hy - wall_t * 0.5
-        in_bay_y = (54.0 <= awy <= 60.5) or (awy <= 4.8)
-        on_grid_y = abs((wy + 60.0) % 12.0 - 6.0) < grid_t
+        in_bay_y = (hy - 7.5 <= awy <= hy - 1.5) or (awy <= 4.8)
+        on_grid_y = abs((wy + hy) % 12.0 - 6.0) < grid_t
 
         for px in range(pw):
             wx = cam_x + (px - cx_p) * m_per_px
@@ -2482,12 +2935,12 @@ def render_map_panel(buf: ScreenBuffer, st: HudState, df: DisplayFrame,
                 continue
 
             # Subtle driving aisle vs bay depth + faint floor markings
-            col = MAP_AISLE if (10.0 <= awy <= 24.0 or 42.0 <= awy <= 53.0) else MAP_ASPHALT
-            if on_grid_y or abs((wx + 84.0) % 12.0 - 6.0) < grid_t:
+            col = MAP_AISLE if (8.0 <= awy <= 18.0 or (hy - 16.0) <= awy <= (hy - 8.0)) else MAP_ASPHALT
+            if on_grid_y or abs((wx + hx) % 12.0 - 6.0) < grid_t:
                 col = MAP_GRID
-            elif in_bay_y and abs((wx + 66.0) % 3.0) < grid_t * 0.85 and awx <= 66.0:
+            elif in_bay_y and abs((wx + (hx - 10.0)) % 3.0) < grid_t * 0.85 and awx <= hx - 10.0:
                 col = MAP_GRID
-            elif abs(awy - 18.0) < grid_t * 0.7 and (int(math.floor(wx / 4.0)) & 1) == 0 and awx < 64.0:
+            elif abs(awy - 14.0) < grid_t * 0.7 and (int(math.floor(wx / 4.0)) & 1) == 0 and awx < hx - 10.0:
                 col = MAP_GRID
             px_arr[row_off + px] = col
 
@@ -2599,8 +3052,29 @@ def render_map_panel(buf: ScreenBuffer, st: HudState, df: DisplayFrame,
                     falloff = (1.0 - d / rad) ** 1.35
                     can.blend_px(px, py, smoke_col, alpha_c * falloff)
 
-    # 6. Rotated Scale RX-7 Car (drawn over smoke so car is always brightest & clearest)
+    # 6. Optional AI Vision camera-frustum rays on half-block map + Rotated Scale RX-7 Car
     if df.fl == view_fl:
+        if st.ai_vision and not inspecting_other:
+            perc = analyze_ai_perception(st, df)
+            e_px, e_py = world_to_px(df.cam_ex, df.cam_ey)
+            cam_yaw = math.atan2(df.cam_ly - df.cam_ey, df.cam_lx - df.cam_ex)
+            for rel_a, hit_m in perc.rays_fov:
+                wa = cam_yaw + rel_a
+                draw_d = min(hit_m, 22.0)
+                ex, ey = world_to_px(df.cam_ex + math.cos(wa) * draw_d, df.cam_ey + math.sin(wa) * draw_d)
+                rc = C_RED if hit_m < 7.0 else (C_AMBER if hit_m < 14.0 else C_GREEN)
+                ra = 0.65 if hit_m < 7.0 else (0.38 if hit_m < 14.0 else 0.20)
+                can.line(e_px, e_py, ex, ey, rc, ra)
+            # Draw left/right FOV boundary rays + camera eye dot
+            half_fov = 0.5 * perc.fov_h_rad
+            for edge_a in (cam_yaw - half_fov, cam_yaw + half_fov):
+                fx, fy = world_to_px(df.cam_ex + math.cos(edge_a) * 18.0, df.cam_ey + math.sin(edge_a) * 18.0)
+                can.line(e_px, e_py, fx, fy, C_ACCENT, 0.70)
+            if perc.ramp_dist_m < 45.0:
+                ra = cam_yaw + perc.ramp_rel_rad
+                bd = min(perc.ramp_dist_m, 18.0)
+                bx, by = world_to_px(df.cam_ex + math.cos(ra) * bd, df.cam_ey + math.sin(ra) * bd)
+                can.line(e_px, e_py, bx, by, C_ACCENT, 0.78)
         draw_rx7_car(can, df, cam_x, cam_y, m_per_px)
 
     # 7. Crisp Ramp Labels overlaid beside visible ramp corridors (kept in view while on/near ramp)
@@ -2761,11 +3235,15 @@ def render_tower_panel(buf: ScreenBuffer, st: HudState, df: DisplayFrame,
             sc = float(c.get("score", 0.0))
             imp = int(c.get("imp", 0))
             circ = float(c.get("circ", 0.0))
+            zz = float(c.get("zz", 0.0))
             sc_str = f"{fmt_int(sc):>6s}"
             exc_str = ""
             exc_col = C_RED
             if imp > 0:
                 exc_str = f" {imp}!"
+                exc_col = C_RED
+            elif zz > 5.0:
+                exc_str = " zz"
                 exc_col = C_RED
             elif circ > 5.0:
                 exc_str = " circ"
@@ -3031,6 +3509,255 @@ def render_chart_panel(buf: ScreenBuffer, st: HudState, df: DisplayFrame,
 
 
 # ---------------------------------------------------------------------------
+# AI Brain & Vision View (B) — Plain-English Explainer of Sensors, Decisions & Learning
+# ---------------------------------------------------------------------------
+def render_brain_view(buf: ScreenBuffer, st: HudState, df: DisplayFrame,
+                      x: int, y: int, w: int, h: int) -> None:
+    gap = 2
+    col_w = (w - gap) // 2
+    lx, rx = x, x + col_w + gap
+    rw = w - col_w - gap
+    buf.fill_rect(lx, y, col_w, h, BG_PANEL)
+    buf.fill_rect(rx, y, rw, h, BG_PANEL)
+
+    perc = analyze_ai_perception(st, df)
+
+    # ---- Left Column: What the AI Sees Right Now (Strict Camera-Frustum Radar + 5 Player Sensor Groups) ----
+    cx = lx + 2
+    iw = max(24, col_w - 4)
+    cy = y + 1
+    n_obs = st.obs_dim if st.obs_dim > 0 else 256
+    buf.text(cx, cy, f"Player-camera view ({n_obs} inputs)" if iw < 58 else f"What the AI sees — strict player camera view ({n_obs} inputs)", C_ACCENT, BG_PANEL, bold=True, max_w=iw)
+    cy += 1
+    buf.text(cx, cy, f"UP = camera aim ({perc.cam_status_txt}) · behind = blind spot" if iw >= 62 else f"UP = {df.cam_mode} cam · behind = blind spot", C_MUTED, BG_PANEL, max_w=iw)
+    cy += 2
+
+    # High-res Camera-Frustum Radar (Braille canvas — ONLY forward FOV cone lit, behind is dark blind spot!)
+    rad_ch = 9 if h >= 32 else 7
+    rad_cw = min(28, max(20, int(round(rad_ch * 2.5))))
+    rad = BrailleCanvas(rad_cw, rad_ch, (12, 16, 23))
+    r_cx = (rad.pw - 1) * 0.5
+    r_cy = float(rad.ph - 5)  # camera eye near bottom-center looking UP into its FOV cone
+    r_max_x = r_cx - 2.0
+    r_max_y = r_cy - 1.5
+    max_range_m = 28.0
+
+    # Faint distance arcs ONLY inside the active camera horizontal FOV
+    half_fov = 0.5 * perc.fov_h_rad
+    for ring_m, ring_c in ((8.0, (44, 54, 72)), (16.0, (34, 44, 62)), (24.0, (26, 34, 48))):
+        rf = ring_m / max_range_m
+        for step_k in range(-20, 21):
+            a = half_fov * (step_k / 20.0)
+            rad.dot(int(round(r_cx - math.sin(a) * r_max_x * rf)),
+                    int(round(r_cy - math.cos(a) * r_max_y * rf)), ring_c, prio=0.4)
+
+    # Crisp left & right FOV boundary lines (showing exact edge of monitor!)
+    for edge_a in (-half_fov, +half_fov):
+        ex = int(round(r_cx - math.sin(edge_a) * r_max_x))
+        ey = int(round(r_cy - math.cos(edge_a) * r_max_y))
+        rad.line(int(round(r_cx)), int(round(r_cy)), ex, ey, C_ACCENT_SOFT, prio=1.6)
+
+    # 24 unoccluded camera-frustum sight rays strictly inside [-half_fov .. +half_fov]
+    pts_contour: list[tuple[int, int, RGB]] = []
+    for rel_a, hit_m in perc.rays_fov:
+        rf = clamp(hit_m / max_range_m, 0.06, 1.0)
+        ex = int(round(r_cx - math.sin(rel_a) * r_max_x * rf))
+        ey = int(round(r_cy - math.cos(rel_a) * r_max_y * rf))
+        rc = C_RED if hit_m < 8.5 else (C_AMBER if hit_m < 14.0 else C_GREEN)
+        rad.line(int(round(r_cx)), int(round(r_cy)), ex, ey, blend_rgb(BG_PANEL, rc, 0.52), prio=1.2)
+        rad.dot(ex, ey, rc, prio=3.5)
+        pts_contour.append((ex, ey, rc))
+    for i in range(len(pts_contour) - 1):
+        x0, y0, c0 = pts_contour[i]
+        x1, y1, _ = pts_contour[i + 1]
+        rad.line(x0, y0, x1, y1, c0, prio=2.5)
+
+    # Visible ramp marker ONLY if unoccluded inside camera FOV
+    if perc.ramp_dist_m < 90.0:
+        rf = clamp(perc.ramp_dist_m / max_range_m, 0.20, 0.96)
+        rx_p = int(round(r_cx - math.sin(perc.ramp_rel_rad) * r_max_x * rf))
+        ry_p = int(round(r_cy - math.cos(perc.ramp_rel_rad) * r_max_y * rf))
+        rad.put_text(max(0, min(rad_cw - 1, rx_p >> 1)), max(0, min(rad_ch - 1, ry_p >> 2)), "R", C_GREEN, None, bold=True)
+
+    # Visible closest pillar marker ONLY if unoccluded inside camera FOV
+    if perc.pillar_dist_m < max_range_m:
+        pf = clamp(perc.pillar_dist_m / max_range_m, 0.14, 0.94)
+        px_p = int(round(r_cx - math.sin(perc.pillar_rel_rad) * r_max_x * pf))
+        py_p = int(round(r_cy - math.cos(perc.pillar_rel_rad) * r_max_y * pf))
+        rad.put_text(max(0, min(rad_cw - 1, px_p >> 1)), max(0, min(rad_ch - 1, py_p >> 2)), "P", C_AMBER, None, bold=True)
+
+    # Camera eye marker at apex of FOV cone + blind-spot label behind it
+    rad.put_text(rad_cw // 2, max(0, int(r_cy) >> 2), "◎", C_ACCENT, None, bold=True)
+    rad.put_text(max(0, rad_cw // 2 - 4), 0, f"FOV {int(round(math.degrees(perc.fov_h_rad)))}°", C_MUTED, None)
+    rad.put_text(max(0, rad_cw // 2 - 5), rad_ch - 1, "BLIND SPOT", (74, 82, 98), None)
+    rad.blit(buf, cx, cy)
+
+    # Radar sidebar key & live clearances
+    sx = cx + rad_cw + 2
+    sw = max(14, iw - rad_cw - 2)
+    sy = cy
+    buf.text(sx, sy, "In-FOV clearances", C_WHITE, BG_PANEL, bold=True, max_w=sw)
+    sy += 1
+    path_lbl = f"{perc.path_m:4.1f} m" if perc.path_in_fov else "BLIND"
+    for lbl, dist_txt, dist_v in (
+        ("Center:", f"{perc.front_m:4.1f} m", perc.front_m),
+        ("Slide:", path_lbl, perc.path_m if perc.path_in_fov else 0.0),
+        ("Left FOV:", f"{perc.left_m:4.1f} m", perc.left_m),
+        ("Right FOV:", f"{perc.right_m:4.1f} m", perc.right_m),
+    ):
+        if sy >= cy + rad_ch - 1:
+            break
+        dc = C_RED if dist_v < 3.5 else (C_AMBER if dist_v < 8.0 else C_GREEN)
+        if dist_txt == "BLIND":
+            dc = C_AMBER
+        buf.text(sx, sy, f"{lbl:<10s} {dist_txt}", dc, BG_PANEL, max_w=sw)
+        sy += 1
+    if sy + 1 < cy + rad_ch:
+        sy += 1
+        buf.text(sx, sy, "◎ Cam  R Ramp  P Pillar", C_MUTED, BG_PANEL, max_w=sw)
+    if sy + 1 < cy + rad_ch:
+        buf.text(sx, sy + 1, "Zero 360° / X-ray vision", C_ACCENT, BG_PANEL, max_w=sw)
+
+    cy += rad_ch + 1
+    buf.text(cx, cy, "─" * iw, C_DIVIDER, BG_PANEL)
+    cy += 1
+    buf.text(cx, cy, "Strictly gamer-visible inputs (0 hidden state)", C_ACCENT, BG_PANEL, bold=True, max_w=iw)
+    cy += 1
+
+    rear_grip_used = int(round(max(df.u[2], df.u[3]) * 100))
+    front_grip_used = int(round(max(df.u[0], df.u[1]) * 100))
+    compact_s = iw < 62
+    setup_s = f"{st.setup.get('camera','WIDE')} · {st.setup.get('diff','2-WAY LSD')} · {st.setup.get('trans','AUTO')}"
+    sensor_groups = [
+        ("1. Camera FOV (188)",
+         f"48-col depth/pillar/barrier + unoccluded ramp doors ({int(round(math.degrees(perc.fov_h_rad)))}°)"
+         if not compact_s else f"48-col {df.cam_mode} frustum + visible doors"),
+        ("2. Visible sights",
+         f"{perc.ramp_label} · {perc.pillar_txt}"
+         if not compact_s else f"{perc.ramp_label} · {perc.pillar_txt}"),
+        ("3. In-game HUD (32)",
+         f"{int(round(df.kmh))} km/h · {abs(df.beta):.1f}° slip · G{df.gear} · Bonus +{fmt_int(df.cmb)} ({df.mult:.1f}x)"
+         if not compact_s else f"{int(round(df.kmh))} km/h · {abs(df.beta):.0f}° · +{fmt_int(df.cmb)} ({df.mult:.1f}x)"),
+        ("4. G-Telemetry (20)",
+         f"4-corner load & grip (F {front_grip_used}% / R {rear_grip_used}%) · LSD {abs(df.dlk):.0f} Nm"),
+        ("5. Pad & Setup (16)",
+         f"{setup_s} · R-Stick {df.cam_yaw_deg:+.0f}° / zoom {df.cam_zoom:+.1f}"
+         if not compact_s else f"{setup_s} · pan {df.cam_yaw_deg:+.0f}°"),
+    ]
+    for g_title, g_val in sensor_groups:
+        if cy + 1 >= y + h:
+            break
+        buf.text(cx, cy, g_title, C_WHITE, BG_PANEL, bold=True, max_w=iw)
+        cy += 1
+        buf.text(cx + 3, cy, g_val, C_GRAY, BG_PANEL, max_w=iw - 3)
+        cy += 1
+
+    # ---- Right Column: How It Decides + Live Learning Process ----
+    rcx = rx + 2
+    riw = max(24, rw - 4)
+    ry = y + 1
+    n_params = st.actor_params if st.actor_params > 0 else 199047
+    buf.text(rcx, ry, "How it decides right now", C_ACCENT, BG_PANEL, bold=True, max_w=riw)
+    ry += 1
+    pipe_txt = (
+        f"{n_obs} sensors ─▶ Brain ({n_params // 1000}k) ─▶ Gamepad"
+        if riw < 58
+        else f"{n_obs} sensors  ──▶  Neural brain ({fmt_int(n_params)} weights)  ──▶  Gamepad"
+    )
+    buf.text(rcx, ry, pipe_txt, C_WHITE, BG_PANEL, max_w=riw)
+    ry += 2
+
+    # Highlighted live decision card
+    card_bg = BG_PANEL_HI
+    buf.fill_rect(rcx - 1, ry, riw + 2, 3, card_bg)
+    buf.text(rcx, ry, f"Decision:  {perc.action_txt}", C_WHITE, card_bg, bold=True, max_w=riw)
+    buf.text(rcx, ry + 1, f"Why:       {perc.reason_txt}", perc.decision_col, card_bg, bold=True, max_w=riw)
+    if riw < 60:
+        hb_s = " · HB" if df.hb else ""
+        pad_s = f"L {df.st:+.2f} · R {df.rsx:+.2f}/{df.rsy:+.1f} · Gas {int(round(df.th*100))}%{hb_s} · G{df.gear}"
+    elif df.hb:
+        pad_s = f"L-Stick {df.st:+.2f} · R-Stick {df.rsx:+.2f}/{df.rsy:+.1f} · RT {int(round(df.th*100))}% · LT {int(round(df.br*100))}% · HB"
+    else:
+        pad_s = f"L-Stick {df.st:+.2f} · R-Stick {df.rsx:+.2f}/{df.rsy:+.1f} · RT {int(round(df.th*100))}% · LT {int(round(df.br*100))}% · G{df.gear}"
+    buf.text(rcx, ry + 2, f"Gamepad:   {pad_s}", C_GRAY, card_bg, max_w=riw)
+    ry += 4
+
+    buf.text(rcx, ry, "─" * riw, C_DIVIDER, BG_PANEL)
+    ry += 1
+
+    # Live Training Process (or explanation in replay mode)
+    if st.mode == "LIVE":
+        buf.text(rcx, ry, "How it is learning live (PPO reinforcement learning)", C_ACCENT, BG_PANEL, bold=True, max_w=riw)
+        ry += 2
+        n_env = st.envs_count or 98
+        ev_pct = int(round(clamp(st.ev, 0.0, 1.0) * 100)) if st.ev is not None else 0
+        sig_pct = int(round(st.sig[0] * 100)) if st.sig else 0
+        stab = "Trimmed (protecting good habits)" if st.kl_stop else ("Smooth" if st.kl_k3 < 0.016 else "Fast step")
+        compact_r = riw < 62
+        steps_info = [
+            ("1. Practice in parallel",
+             f"{n_env} cars · {st.sps/1000.0:.0f}k ticks/s ({st.sps/240.0:.0f}x real-time)"
+             if compact_r else f"{n_env} cars driving at once · {st.sps/1000.0:.0f}k sim ticks/sec ({st.sps/240.0:.0f}x real-time)"),
+            ("2. Score every move",
+             f"{st.mean_kmh_batch:.0f} km/h · {st.mean_beta_batch:.0f}° · {st.fchg_batch} climbs · {st.crashes} hit · {st.zz_flips_batch} flp"
+             if compact_r else f"Batch avg {st.mean_kmh_batch:.0f} km/h · {st.mean_beta_batch:.0f}° slide · {st.fchg_batch} climbs · {st.crashes} crashes · {st.zz_flips_batch} flips"),
+            ("3. Critic grades lines", f"Predicts future 10 s score {ev_pct}% accurately (EV {st.ev or 0.0:.2f})"),
+            ("4. Update the brain", f"Update {st.upd}/{st.total_updates} · Exploration ±{sig_pct}% · Step: {stab}"),
+        ]
+        for s_t, s_d in steps_info:
+            if ry + 1 >= y + h - 8:
+                break
+            buf.text(rcx, ry, s_t, C_WHITE, BG_PANEL, bold=True, max_w=riw)
+            ry += 1
+            buf.text(rcx + 3, ry, s_d, C_GRAY, BG_PANEL, max_w=riw - 3)
+            ry += 1
+
+        # Adaptive Floor Practice Focus (PLR) — visually shows WHICH floor the AI is studying hardest!
+        if ry + 8 <= y + h:
+            ry += 1
+            plr_hdr = (
+                "Practice focus (hardest floors get more reps)"
+                if compact_r
+                else "Where it is focusing practice right now (hardest floors get more reps)"
+            )
+            buf.text(rcx, ry, plr_hdr, C_ACCENT, BG_PANEL, bold=True, max_w=riw)
+            ry += 1
+            max_p = max(st.plr) if st.plr else 0.2
+            max_p = max(max_p, 0.05)
+            # Map C++ Level order (0=B2,1=Roof,2=B2P,3=Gym,4=F8,5=P2,6=P3) into top-down floor order
+            floor_to_level = {v: k for k, v in LEVEL_TO_FLOOR.items()}
+            bar_w = max(8, riw - 24)
+            for fidx, _code, name in FLOOR_ORDER_TOP_DOWN:
+                if ry >= y + h:
+                    break
+                lv = floor_to_level.get(fidx, 0)
+                p = st.plr[lv] if lv < len(st.plr) else (1.0 / 7.0)
+                pct_i = int(round(p * 100))
+                is_hot = p >= max_p * 0.88 and p > 0.16
+                c_txt = C_AMBER if is_hot else C_GRAY
+                buf.text(rcx, ry, f"{name:<15s}", C_WHITE if is_hot else C_GRAY, BG_PANEL, bold=is_hot)
+                buf.hbar(rcx + 15, ry, bar_w, p / max_p, C_ACCENT_SOFT, C_AMBER if is_hot else C_ACCENT, C_BAR_EMPTY, BG_PANEL)
+                buf.text(rcx + 16 + bar_w, ry, f"{pct_i:2d}%", c_txt, BG_PANEL, bold=is_hot)
+                ry += 1
+    else:
+        buf.text(rcx, ry, "How this AI learned to drive", C_ACCENT, BG_PANEL, bold=True, max_w=riw)
+        ry += 2
+        expl = [
+            ("1. Trial & error", "Started knowing nothing, driving 98 virtual RX-7s simultaneously at 400x speed."),
+            ("2. Pure score goal", "Rewarded for real drift points & clean multi-floor chains; penalized for crashes, circling & zig-zags."),
+            ("3. Same controls", "Uses only a standard 30 Hz Xbox/PS gamepad — no hidden physics cheats or auto-steering."),
+            ("4. Watch it learn", "Run with `--train` or `--watch-log` to watch live score curves and practice focus update in real time."),
+        ]
+        for s_t, s_d in expl:
+            if ry + 2 >= y + h:
+                break
+            buf.text(rcx, ry, s_t, C_WHITE, BG_PANEL, bold=True, max_w=riw)
+            ry += 1
+            buf.text(rcx + 3, ry, s_d, C_GRAY, BG_PANEL, max_w=riw - 3)
+            ry += 2
+
+
+# ---------------------------------------------------------------------------
 # Details View (D) — Everything Moved Off Default View, Nothing Deleted!
 # ---------------------------------------------------------------------------
 def render_details_view(buf: ScreenBuffer, st: HudState, df: DisplayFrame,
@@ -3050,40 +3777,46 @@ def render_details_view(buf: ScreenBuffer, st: HudState, df: DisplayFrame,
     buf.text(cx, cy, "Vehicle telemetry details", C_ACCENT, BG_PANEL, bold=True)
     cy += 2
 
-    # 4-Corner Tire Grip
-    buf.text(cx, cy, "Tire grip load (0% = free, 100% = sliding)", C_GRAY, BG_PANEL, max_w=iw)
+    # 4-Corner Tire Grip, Weight Load, Slip Angle & Carcass Deflection
+    wide_tire = iw >= 56
+    hdr = "4-corner tires (grip% · wt% · slip° · flex mm)" if wide_tire else "Tire grip & weight (grip% / wt%)"
+    buf.text(cx, cy, hdr, C_GRAY, BG_PANEL, max_w=iw)
     cy += 1
-    tire_names = [("Front left ", df.u[0]), ("Front right", df.u[1]),
-                  ("Rear left  ", df.u[2]), ("Rear right ", df.u[3])]
-    bar_w = max(10, iw - 29)
-    for tname, val in tire_names:
+    tire_names = [("FL", df.u[0], df.wl[0], df.sa[0], df.df[0]),
+                  ("FR", df.u[1], df.wl[1], df.sa[1], df.df[1]),
+                  ("RL", df.u[2], df.wl[2], df.sa[2], df.df[2]),
+                  ("RR", df.u[3], df.wl[3], df.sa[3], df.df[3])]
+    bar_w = max(8, iw - (38 if wide_tire else 24))
+    for tname, val, w_pct, sa_d, defl_mm in tire_names:
         v = clamp(val, 0.0, 1.0)
         if v >= 0.96:
-            tc, tag = C_RED, "sliding"
+            tc = C_RED
         elif v >= 0.80:
-            tc, tag = C_AMBER, "near limit"
+            tc = C_AMBER
         else:
-            tc, tag = C_GREEN, "gripping"
-        buf.text(cx, cy, tname, C_GRAY, BG_PANEL)
-        buf.hbar(cx + 12, cy, bar_w, v, C_GREEN_DIM, tc, (40, 49, 66), BG_PANEL)
-        buf.text(cx + 13 + bar_w, cy, f"{int(round(v * 100)):3d}% {tag}", tc, BG_PANEL, max_w=16)
+            tc = C_GREEN
+        buf.text(cx, cy, tname, C_WHITE, BG_PANEL, bold=True)
+        buf.hbar(cx + 3, cy, bar_w, v, C_GREEN_DIM, tc, (40, 49, 66), BG_PANEL)
+        if wide_tire:
+            info = f"{int(round(v * 100)):3d}% {int(round(w_pct)):2d}%w {sa_d:+5.1f}° {defl_mm:+5.1f}mm"
+        else:
+            info = f"{int(round(v * 100)):3d}% {int(round(w_pct)):2d}%w {sa_d:+4.0f}°"
+        buf.text(cx + 4 + bar_w, cy, info, tc, BG_PANEL, max_w=iw - 4 - bar_w)
         cy += 1
     cy += 1
 
-    # G-Force Friction Circle (high-res Braille with 0.5G / 1.0G rings) + Turbo Boost
+    # G-Force Friction Circle (high-res Braille with 0.5G / 1.0G rings) + Turbo & Chassis
     g_mag = math.hypot(df.ax, df.ay)
-    buf.text(cx, cy, f"G-force: {g_mag:.2f} G (fwd {df.ax:+.2f} / lat {df.ay:+.2f})", C_WHITE, BG_PANEL, max_w=iw)
+    buf.text(cx, cy, f"G-force: {g_mag:.2f} G (fwd {df.ax:+.2f} / lat {df.ay:+.2f}) · μ {df.mu:.2f}", C_WHITE, BG_PANEL, max_w=iw)
     cy += 1
     gg_w, gg_h = 15, 4
     gg = BrailleCanvas(gg_w, gg_h, (13, 17, 24))
     gx0, gy0 = (gg.pw - 1) * 0.5, (gg.ph - 1) * 0.5
     grx, gry = (gg.pw - 4) * 0.5, (gg.ph - 2) * 0.5
-    # Crosshair axes
     for px in range(1, gg.pw - 1, 2):
         gg.dot(px, int(round(gy0)), (44, 56, 76), prio=0.5)
     for py in range(1, gg.ph - 1, 2):
         gg.dot(int(round(gx0)), py, (44, 56, 76), prio=0.5)
-    # 0.5G and 1.0G concentric friction rings
     for ring_f, ring_c in ((0.5 / 1.4, (42, 54, 72)), (1.0 / 1.4, (64, 82, 108))):
         for deg in range(0, 360, 10):
             ra = math.radians(deg)
@@ -3096,47 +3829,63 @@ def render_details_view(buf: ScreenBuffer, st: HudState, df: DisplayFrame,
             gg.dot(dot_x + dx, dot_y + dy, C_WHITE if (dx == 0 and dy == 0) else C_ACCENT, prio=5.0)
     gg.blit(buf, cx, cy)
 
-    # Sequential Twin-Turbo Boost beside G-force box
+    # Sequential Twin-Turbo Boost + Drivetrain beside G-force box
     tx = cx + gg_w + 3
     tw = max(12, iw - gg_w - 3)
     psi = df.bst * 10.0
-    stage = "twin turbos" if df.rpm >= 4500 else "primary turbo"
-    buf.text(tx, cy, f"Turbo boost: {psi:.1f} psi", C_WHITE, BG_PANEL, max_w=tw)
-    buf.text(tx, cy + 1, f"({stage}, display scale 0–10)", C_MUTED, BG_PANEL, max_w=tw)
-    buf.hbar(tx, cy + 2, min(20, tw), df.bst, C_ACCENT_SOFT, C_ACCENT, C_BAR_EMPTY, BG_PANEL)
-    buf.text(tx, cy + 3, f"Steering jitter: {st.steer_rms:.3f} RMS", C_GRAY, BG_PANEL, max_w=tw)
-    cy += gg_h + 2
+    stage = "twin" if df.rpm >= 4500 else "primary"
+    buf.text(tx, cy, f"Turbo: {psi:.1f} psi ({stage})", C_WHITE, BG_PANEL, max_w=tw)
+    buf.hbar(tx, cy + 1, min(20, tw), df.bst, C_ACCENT_SOFT, C_ACCENT, C_BAR_EMPTY, BG_PANEL)
+    buf.text(tx, cy + 2, f"Wheel: {df.fl_s:+4.1f}° · SAT {df.sat:+4.0f} Nm", C_GRAY, BG_PANEL, max_w=tw)
+    buf.text(tx, cy + 3, f"2-Way LSD: {abs(df.dlk):3.0f} Nm · Spin +{df.wsp:3.0f} km/h", C_GRAY, BG_PANEL, max_w=tw)
+    cy += gg_h + 1
 
-    # Simulation & Control Rates
-    buf.text(cx, cy, "Simulation and control loop", C_ACCENT, BG_PANEL, bold=True)
-    cy += 1
-    buf.text(cx, cy, "Physics: 240 Hz · Controller: 30 Hz virtual gamepad", C_GRAY, BG_PANEL, max_w=iw)
-    cy += 1
-    smoke_pct = int(round(st.smoke_quality * 100))
-    mot_s = "Low motion" if st.reduced_motion else f"Smoke {smoke_pct}%"
-    if st.video_protocol != "halfblock":
-        px_tag = f"{st.video_px_w}×{st.video_px_h}" if st.video_px_w > 0 else "Retina"
-        disp_s = f"Map: {st.video_label} ({px_tag}) · {int(round(st.measured_fps))} fps · {mot_s}"
-    else:
-        disp_s = f"Map: Half-block (30 fps) · {mot_s}"
-    buf.text(cx, cy, disp_s, C_MUTED, BG_PANEL, max_w=iw)
-    cy += 2
+    # Line Quality & Combo Grace Telemetry
+    if cy + 3 < y + h:
+        buf.text(cx, cy, "Line quality & anti-zigzag telemetry", C_ACCENT, BG_PANEL, bold=True)
+        cy += 1
+        zz_c = C_RED if df.zzh > 0.50 else (C_AMBER if df.zzh > 0.25 else C_GREEN)
+        ci_c = C_RED if df.sth > 0.50 else (C_AMBER if df.sth > 0.25 else C_GREEN)
+        buf.text(cx, cy,
+                 f"Zig-zag {int(round(df.zzh * 100)):2d}% (flips {df.flp}) · Circle {int(round(df.sth * 100)):2d}% · Grace {int(round(df.igr * 100)):2d}%",
+                 zz_c if df.zzh > 0.25 else (ci_c if df.sth > 0.25 else C_WHITE), BG_PANEL, max_w=iw)
+        cy += 1
+        buf.text(cx, cy, f"Steering smoothness: {st.steer_rms:.3f} RMS (lower = smoother)", C_GRAY, BG_PANEL, max_w=iw)
+        cy += 2
+
+    # Simulation, Model & Control Loop
+    if cy + 3 < y + h:
+        buf.text(cx, cy, "Simulation, AI model & control loop", C_ACCENT, BG_PANEL, bold=True)
+        cy += 1
+        p_str = f" · {fmt_int(st.actor_params)} params ({st.obs_dim} sensors)" if st.actor_params > 0 else ""
+        buf.text(cx, cy, f"240 Hz physics · 30 Hz gamepad{p_str}", C_GRAY, BG_PANEL, max_w=iw)
+        cy += 1
+        smoke_pct = int(round(st.smoke_quality * 100))
+        mot_s = "Low motion" if st.reduced_motion else f"Smoke {smoke_pct}%"
+        if st.video_protocol != "halfblock":
+            px_tag = f"{st.video_px_w}×{st.video_px_h}" if st.video_px_w > 0 else "Retina"
+            disp_s = f"Map: {st.video_label} ({px_tag}) · {int(round(st.measured_fps))} fps · {mot_s}"
+        else:
+            disp_s = f"Map: Half-block (30 fps) · {mot_s}"
+        buf.text(cx, cy, disp_s, C_MUTED, BG_PANEL, max_w=iw)
+        cy += 2
 
     # Live Training Diagnostics (only real in LIVE mode — never fabricated in REPLAY!)
-    if st.mode == "LIVE":
-        buf.text(cx, cy, "Live PPO training diagnostics", C_ACCENT, BG_PANEL, bold=True)
-        cy += 1
-        ev_s = f"{int(round(clamp(st.ev, 0.0, 1.0) * 100))}%" if st.ev is not None else "--"
-        sig_s = f"{st.sig[0]:.2f}" if st.sig else "--"
-        buf.text(cx, cy, f"Update {st.upd}/{st.total_updates} · {st.sps/1000.0:.0f}k ticks/s · {fmt_hms(st.wall_s)}", C_WHITE, BG_PANEL, max_w=iw)
-        cy += 1
-        buf.text(cx, cy, f"Critic EV: {ev_s} · KL: {st.kl_k3:.4f} · Explore σ: {sig_s}", C_GRAY, BG_PANEL, max_w=iw)
-        cy += 1
-        buf.text(cx, cy, f"Crashes: {st.crashes} · Ramps: {st.ramps_entered} · Floor jumps: {st.fchg_batch}", C_MUTED, BG_PANEL, max_w=iw)
-    else:
-        buf.text(cx, cy, "Replay info", C_ACCENT, BG_PANEL, bold=True)
-        cy += 1
-        buf.text(cx, cy, "Pre-trained AI replay (live PPO stats in --train).", C_GRAY, BG_PANEL, max_w=iw)
+    if cy + 3 < y + h:
+        if st.mode == "LIVE":
+            buf.text(cx, cy, "Live PPO training diagnostics", C_ACCENT, BG_PANEL, bold=True)
+            cy += 1
+            ev_s = f"{int(round(clamp(st.ev, 0.0, 1.0) * 100))}%" if st.ev is not None else "--"
+            sig_s = f"{st.sig[0]:.2f}" if st.sig else "--"
+            buf.text(cx, cy, f"Upd {st.upd}/{st.total_updates} · {st.sps/1000.0:.0f}k ticks/s · {fmt_hms(st.wall_s)}", C_WHITE, BG_PANEL, max_w=iw)
+            cy += 1
+            buf.text(cx, cy, f"EV {ev_s} · KL {st.kl_k3:.4f} · σ {sig_s} · {st.mean_kmh_batch:.0f} km/h ({st.mean_beta_batch:.0f}°)", C_GRAY, BG_PANEL, max_w=iw)
+            cy += 1
+            buf.text(cx, cy, f"Crash {st.crashes} · Ramps {st.ramps_entered} · FlChg {st.fchg_batch} · ZZflips {st.zz_flips_batch}", C_MUTED, BG_PANEL, max_w=iw)
+        else:
+            buf.text(cx, cy, "Replay info", C_ACCENT, BG_PANEL, bold=True)
+            cy += 1
+            buf.text(cx, cy, "Pre-trained AI replay (live PPO stats in --train).", C_GRAY, BG_PANEL, max_w=iw)
 
     # Right column: Per-floor detailed metrics + Raw event log
     rcx = rx + 2
@@ -3144,7 +3893,11 @@ def render_details_view(buf: ScreenBuffer, st: HudState, df: DisplayFrame,
     ry = y + 1
     buf.text(rcx, ry, "Per-floor 60-second breakdown", C_ACCENT, BG_PANEL, bold=True)
     ry += 2
-    buf.text(rcx, ry, f"{'Floor':<15s}{'Score':>7s} {'km/h':>5s} {'Flrs':>5s} {'Circ':>5s} {'Crash':>6s}", C_GRAY, BG_PANEL, max_w=riw)
+    wide_tbl = riw >= 54
+    if wide_tbl:
+        buf.text(rcx, ry, f"{'Floor':<15s}{'Score':>7s} {'km/h':>5s} {'Flrs':>5s} {'Circ':>5s} {'ZZ':>4s} {'Flp':>4s} {'Imp':>4s}", C_GRAY, BG_PANEL, max_w=riw)
+    else:
+        buf.text(rcx, ry, f"{'Floor':<15s}{'Score':>7s} {'km/h':>5s} {'Flrs':>4s} {'ZZ':>4s} {'Imp':>4s}", C_GRAY, BG_PANEL, max_w=riw)
     ry += 1
     by_floor = {LEVEL_TO_FLOOR.get(int(c.get("idx", i)), i): c for i, c in enumerate(st.courses)}
     for fidx, _, name in FLOOR_ORDER_TOP_DOWN:
@@ -3155,9 +3908,14 @@ def render_details_view(buf: ScreenBuffer, st: HudState, df: DisplayFrame,
         kmh = f"{float(c.get('kmh', 0.0)):4.0f}"
         flrs = f"{int(c.get('flrs', 1))}/7"
         circ = f"{float(c.get('circ', 0.0)):4.1f}%"
+        zz = f"{float(c.get('zz', 0.0)):3.0f}%"
+        flp = int(c.get("flips", 0))
         imp = int(c.get("imp", 0))
         row_c = C_ACCENT if fidx == df.fl else C_WHITE
-        buf.text(rcx, ry, f"{name:<15s}{sc:>7s} {kmh:>5s} {flrs:>5s} {circ:>5s} {imp:>5d}", row_c, BG_PANEL, max_w=riw)
+        if wide_tbl:
+            buf.text(rcx, ry, f"{name:<15s}{sc:>7s} {kmh:>5s} {flrs:>5s} {circ:>5s} {zz:>4s} {flp:>4d} {imp:>4d}", row_c, BG_PANEL, max_w=riw)
+        else:
+            buf.text(rcx, ry, f"{name:<15s}{sc:>7s} {kmh:>5s} {flrs:>4s} {zz:>4s} {imp:>4d}", row_c, BG_PANEL, max_w=riw)
         ry += 1
 
     ry += 1
@@ -3192,6 +3950,7 @@ def render_help_view(buf: ScreenBuffer, st: HudState, x: int, y: int, w: int, h:
         ("Multiplier", "Builds up to 5x on one floor, or up to 8x by carrying an unbroken drift onto new floors."),
         ("Floor bonus", "Carrying a live drift up or down a ramp onto a new floor awards a large chain bonus."),
         ("Circling penalty", "Orbiting one spot or pillar halts scoring and drains the bonus until you widen your line."),
+        ("Zig-zag penalty", "Rapid straight-line fish-tailing or ramp weaving halts scoring and drains the bonus."),
         ("Score chart", "In Replay mode, charts this 60 s run's real score (replays contain no training history)."),
         ("Live training", "Run `python3 tools/drift_ai_tui.py --train` to chart real improvement across updates."),
     ]
@@ -3234,8 +3993,8 @@ def render_help_view(buf: ScreenBuffer, st: HudState, x: int, y: int, w: int, h:
     if cy < y + h - 1:
         buf.text(ix, cy, "Controls", C_ACCENT, BG_PANEL, bold=True)
         cy += 1
-        ctl_a = "Space Pause/Resume   R Restart   1-7 Inspect floor (B2..Roof)   A Follow car"
-        ctl_b = "D Details view   M Reduced motion   ? Toggle help   Q Quit"
+        ctl_a = "Space Pause/Resume   R Restart   V AI Vision overlay   B AI Brain & Radar"
+        ctl_b = "1-7 Floor   A Follow   D Details   M Reduced motion   ? Help   Q Quit"
         if iw >= len(ctl_a) + len(ctl_b) + 3:
             buf.text(ix, cy, f"{ctl_a}   {ctl_b}", C_WHITE, BG_PANEL, max_w=iw)
         else:
@@ -3266,7 +4025,17 @@ def compose_screen(st: HudState, cols: int, rows: int) -> ScreenBuffer:
     # ---- Area 1: Header (3 rows, opaque elevated strip) --------------------
     buf.fill_rect(0, 0, cols, 3, BG_PANEL)
     buf.text(2, 0, "Mazda RX-7 Drift AI", C_ACCENT, BG_PANEL, bold=True)
-    buf.text(2, 1, "An AI driving a simulated Mazda RX-7 through a 7-floor Tokyo parking garage.", C_GRAY, BG_PANEL)
+    if st.mode == "LIVE" and st.upd > 0:
+        n_env = st.envs_count or 98
+        ev_s = f"{int(round(clamp(st.ev, 0.0, 1.0) * 100))}%" if st.ev is not None else "--"
+        sig_s = f"±{int(round(st.sig[0] * 100))}%" if st.sig else "--"
+        sub_line = (
+            f"Training {n_env} cars live · {st.sps/1000.0:.0f}k ticks/s · "
+            f"Score accuracy {ev_s} · Exploration {sig_s} · Batch {st.mean_kmh_batch:.0f} km/h ({st.zz_flips_batch} flips)"
+        )
+        buf.text(2, 1, sub_line, C_GRAY, BG_PANEL, max_w=cols - 4)
+    else:
+        buf.text(2, 1, "An AI driving a simulated Mazda RX-7 through a 7-floor Tokyo parking garage.", C_GRAY, BG_PANEL, max_w=cols - 4)
 
     # Top-right: Replay OR Live progress (never both!)
     if st.mode == "LIVE":
@@ -3299,6 +4068,9 @@ def compose_screen(st: HudState, cols: int, rows: int) -> ScreenBuffer:
     if st.view == "help":
         st.last_video_rect = None
         render_help_view(buf, st, 1, body_y, cols - 2, body_h)
+    elif st.view == "brain":
+        st.last_video_rect = None
+        render_brain_view(buf, st, df, 1, body_y, cols - 2, body_h)
     elif st.view == "details":
         st.last_video_rect = None
         render_details_view(buf, st, df, 1, body_y, cols - 2, body_h)
@@ -3326,19 +4098,21 @@ def compose_screen(st: HudState, cols: int, rows: int) -> ScreenBuffer:
     keys = [
         ("Space", "Resume" if st.paused else "Pause"),
         ("R", "Restart"),
+        ("V", "Vision: on" if st.ai_vision else "Vision"),
+        ("B", "Main" if st.view == "brain" else "AI Brain"),
+        ("D", "Main" if st.view == "details" else "Details"),
         ("1-7", "Floor"),
         ("A", "Follow"),
-        ("D", "Main" if st.view == "details" else "Details"),
-        ("M", "Motion: low" if st.reduced_motion else "Motion"),
-        ("?", "Close help" if st.view == "help" else "Help"),
+        ("M", "Low" if st.reduced_motion else "Motion"),
+        ("?", "Help"),
         ("Q", "Quit"),
     ]
     kx = 2
     for k, desc in keys:
-        if kx + len(k) + len(desc) + 4 >= cols:
+        if kx + len(k) + len(desc) + 3 >= cols:
             break
         kx = buf.text(kx, fy, k, C_WHITE, BG_FOOTER, bold=True)
-        kx = buf.text(kx, fy, f" {desc}   ", C_GRAY, BG_FOOTER)
+        kx = buf.text(kx, fy, f" {desc}  ", C_GRAY, BG_FOOTER)
 
     return buf
 
@@ -3392,6 +4166,10 @@ def handle_key(ch: str, st: HudState) -> bool:
         st.focus_floor = None
     elif ch in ("d", "D"):
         st.view = "main" if st.view == "details" else "details"
+    elif ch in ("b", "B"):
+        st.view = "main" if st.view == "brain" else "brain"
+    elif ch in ("v", "V"):
+        st.ai_vision = not st.ai_vision
     elif ch in ("m", "M"):
         st.reduced_motion = not st.reduced_motion
         if st.reduced_motion:
@@ -3657,6 +4435,7 @@ def run_interactive(
                         px_w,
                         px_h,
                         st.reduced_motion,
+                        st.ai_vision,
                         round(drone.render_scale, 2),
                     )
                     need_img = (not st.paused) or (not drone.active_image_placed) or (render_key != drone.last_render_key)
@@ -3697,6 +4476,9 @@ def run_interactive(
                             smoke_q=st.smoke_quality,
                             reduced_motion=st.reduced_motion,
                             show_car=(not inspecting_other),
+                            ai_vision=st.ai_vision,
+                            visited_mask=df.vm,
+                            ai_cam=(df.cam_ex, df.cam_ey, df.cam_lx, df.cam_ly, df.cam_fov) if df.has_cam else None,
                         )
                         if seq:
                             img_seq = seq
@@ -3871,7 +4653,8 @@ def main() -> int:
     parser.add_argument("--plain", action="store_true", help="Strip ANSI colors in --snapshot output")
     parser.add_argument("--frame-index", type=int, default=-1, help="Replay frame index for --snapshot")
     parser.add_argument("--time", type=float, default=-1.0, help="Replay time in seconds for --snapshot")
-    parser.add_argument("--view", choices=("main", "details", "help"), default="main", help="View for --snapshot")
+    parser.add_argument("--view", choices=("main", "brain", "details", "help"), default="main", help="View for --snapshot / startup")
+    parser.add_argument("--vision", action="store_true", help="Enable AI Vision sensor overlay on startup")
     parser.add_argument("--paused", action="store_true", help="Render paused state in --snapshot")
     parser.add_argument("--reduced-motion", action="store_true", help="Start with reduced motion enabled")
     parser.add_argument("--256color", dest="force_256", action="store_true", help="Force 256-color palette")
@@ -3901,6 +4684,8 @@ def main() -> int:
             st = HudState("LIVE")
             JsonlTailer(args.snapshot).poll(st)
         st.reduced_motion = args.reduced_motion
+        if args.vision:
+            st.ai_vision = True
         st.view = args.view
         if st.trace:
             if args.time >= 0.0:
@@ -3934,6 +4719,8 @@ def main() -> int:
             payload = json.loads(proc.stdout)
         st = HudState("REPLAY")
         st.reduced_motion = args.reduced_motion
+        if args.vision:
+            st.ai_vision = True
         st.view = args.view
         st.ingest_demo_payload(payload)
         if args.paused:
@@ -3950,6 +4737,7 @@ def main() -> int:
     if args.watch_log is not None:
         st = HudState("LIVE")
         st.reduced_motion = args.reduced_motion
+        st.view = args.view
         return run_interactive(
             st, JsonlTailer(args.watch_log), None, truecolor=truecolor,
             forced_renderer=args.renderer,
@@ -3975,6 +4763,7 @@ def main() -> int:
 
     st = HudState("LIVE")
     st.reduced_motion = args.reduced_motion
+    st.view = args.view
     child = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     try:
         return run_interactive(

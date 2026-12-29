@@ -91,6 +91,7 @@ if(DRIFT_BUILD_TESTS)
         game/meshgen.cpp
         game/car_mesh.cpp
         game/hud.cpp
+        game/hud_atlas.cpp
         game/synth.cpp
         game/cli.cpp)
     target_include_directories(drift_tests PRIVATE
@@ -120,11 +121,22 @@ if(DRIFT_BUILD_TESTS)
     drift_strict(car_glb)
 
     # Headless AI trainer and evaluator (zero SDL/audio dependencies).
-    add_executable(drift_ai_train tools/drift_ai_train.cpp)
+    set(DRIFT_AI_TRAIN_SOURCES tools/drift_ai_train.cpp)
+    if(APPLE AND NOT EMSCRIPTEN AND DRIFT_RENDERER STREQUAL "Metal")
+        enable_language(OBJCXX)
+        list(APPEND DRIFT_AI_TRAIN_SOURCES tools/drift_ai_metal.mm)
+        set_source_files_properties(tools/drift_ai_metal.mm PROPERTIES
+            COMPILE_OPTIONS "-fobjc-arc;-O3")
+    endif()
+    add_executable(drift_ai_train ${DRIFT_AI_TRAIN_SOURCES})
     target_link_libraries(drift_ai_train PRIVATE drift_physics)
     if(APPLE)
         target_link_libraries(drift_ai_train PRIVATE "-framework Accelerate")
         target_compile_definitions(drift_ai_train PRIVATE DRIFT_HAS_ACCELERATE=1 ACCELERATE_NEW_LAPACK=1)
+        if(NOT EMSCRIPTEN AND DRIFT_RENDERER STREQUAL "Metal")
+            target_link_libraries(drift_ai_train PRIVATE "-framework Metal" "-framework Foundation")
+            target_compile_definitions(drift_ai_train PRIVATE DRIFT_HAS_METAL_TRAIN=1)
+        endif()
     endif()
     drift_strict(drift_ai_train)
 
@@ -182,6 +194,7 @@ if(DRIFT_BUILD_GAME)
         game/meshgen.cpp
         game/car_mesh.cpp
         game/hud.cpp
+        game/hud_atlas.cpp
         game/synth.cpp
         game/audio.cpp
         game/cli.cpp)
@@ -191,7 +204,7 @@ if(DRIFT_BUILD_GAME)
         target_compile_options(rx7drift PRIVATE -sUSE_SDL=2 -fexceptions)
         target_link_options(rx7drift PRIVATE -sUSE_SDL=2 -fexceptions
             -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sASYNCIFY=1
-            -sALLOW_MEMORY_GROWTH=1 -sSINGLE_FILE=1
+            -sALLOW_MEMORY_GROWTH=1 -sSINGLE_FILE=1 -sSINGLE_FILE_BINARY_ENCODE=0
             "-sEXPORTED_RUNTIME_METHODS=['callMain']"
             --shell-file "${CMAKE_CURRENT_SOURCE_DIR}/hub/play-shell.html")
         set_target_properties(rx7drift PROPERTIES OUTPUT_NAME play SUFFIX .html

@@ -72,4 +72,21 @@ TireForce compute_tire_force(const Slip& slip, double fz, const TireParams& p,
 double compute_tire_kx_secant(const Slip& slip, double fz, const TireParams& p,
                               double grip_scale = 1.0) noexcept;
 
+/// Precomputed per-wheel tire envelope shared between predictor kx_secant and final force step.
+struct PreparedTireWheel {
+    bool valid{false};
+    double max_fx{0.0};
+    double max_fy{0.0};
+    double ta_peak{0.15};
+    double kappa_peak{0.11};
+    double pneumatic_trail{0.036};
+    double c{1.36};
+    double e{-0.50};
+    double b{0.0};
+};
+
+PreparedTireWheel prepare_tire_wheel(double fz, const TireParams& p, double grip_scale = 1.0) noexcept;
+double compute_tire_kx_secant_prepared(const Slip& slip, const PreparedTireWheel& w) noexcept;
+TireForce compute_tire_force_prepared(const Slip& slip, const PreparedTireWheel& w) noexcept;
+
 }  // namespace drift

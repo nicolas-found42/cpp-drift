@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="160" height="64" viewBox="0 0 160 64">
+  <title>RX-7 Drift — HUD pictogram sheet</title>
+  <desc>Hand-built 24px technical pictograms for the RX-7 Drift instrument cluster. Rendered through VectorCraft into the HUD signed-distance-field atlas.</desc>
+  <g fill="none" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+    <!-- 0,0 rotor: 13B-REW Reuleaux triangle -->
+    <g transform="translate(4 4)">
+      <path d="M12 2.6c4.2 0 7.8 2.6 9.2 6.9.4 1.2.4 2.5 0 3.7-.1.5-.3.8-.4 1.2-1.4 4.3-4.8 6.9-8.8 6.9s-7.4-2.6-8.8-6.9c-.2-.3-.3-.7-.4-1.2-.4-1.2-.4-2.5 0-3.7C4.2 5.2 7.8 2.6 12 2.6Z"/>
+      <circle cx="12" cy="11.8" r="2.6"/>
+      <path d="M12 9.2V4.1M10 13.3l-3.6 3.8M14 13.3l3.6 3.8"/>
+    </g>
+    <!-- 1,0 steering wheel -->
+    <g transform="translate(36 4)">
+      <circle cx="12" cy="12" r="9.2"/>
+      <circle cx="12" cy="12" r="2.3"/>
+      <path d="M3.1 11.4h6.7M14.2 12.6l4.4 3.7M9.8 12.6l-4.4 3.7M14.2 11.4h6.7"/>
+    </g>
+    <!-- 2,0 volume on -->
+    <g transform="translate(68 4)">
+      <path d="M4 9.2h3.4L12 5.1v13.8l-4.6-4.1H4Z"/>
+      <path d="M15.2 8.6a4.8 4.8 0 0 1 0 6.8M17.9 6a8.6 8.6 0 0 1 0 12"/>
+    </g>
+    <!-- 3,0 volume muted -->
+    <g transform="translate(100 4)">
+      <path d="M4 9.2h3.4L12 5.1v13.8l-4.6-4.1H4Z"/>
+      <path d="m15.8 9 5.2 6M21 9l-5.2 6"/>
+    </g>
+    <!-- 4,0 reset -->
+    <g transform="translate(132 4)">
+      <path d="M5.1 8.4A8.3 8.3 0 1 1 4.2 14"/>
+      <path d="M4.7 3.8v4.9h4.9"/>
+    </g>
+    <!-- 0,1 pause -->
+    <g transform="translate(4 36)">
+      <rect x="6.2" y="4.6" width="3.4" height="14.8" rx="1"/>
+      <rect x="14.4" y="4.6" width="3.4" height="14.8" rx="1"/>
+    </g>
+    <!-- 1,1 play -->
+    <g transform="translate(36 36)">
+      <path d="M7.2 4.8 19 12 7.2 19.2Z"/>
+    </g>
+    <!-- 2,1 camera viewfinder -->
+    <g transform="translate(68 36)">
+      <path d="M3.2 8V4.5h3.9M16.9 4.5h3.9V8M20.8 16v3.5h-3.9M7.1 19.5H3.2V16"/>
+      <circle cx="12" cy="12" r="4.1"/>
+      <circle cx="12" cy="12" r="1.2" fill="#ffffff" stroke="none"/>
+    </g>
+    <!-- 3,1 checkered flag -->
+    <g transform="translate(100 36)">
+      <path d="M5.1 21.2V3.2"/>
+      <path d="M5.1 4.4h13.8v10.2H5.1Z"/>
+      <path d="M8.6 4.4v3.4h3.4V4.4ZM15.4 4.4v3.4h3.5V4.4ZM5.1 11.2h3.5v3.4H5.1Zm6.9-3.4h3.4v3.4H12Zm6.9 0v3.4h-3.5v3.4h3.5Z" fill="#ffffff" stroke="none"/>
+    </g>
+    <!-- 4,1 tachometer gauge -->
+    <g transform="translate(132 36)">
+      <path d="M3.4 15.8a9.4 9.4 0 1 1 17.2 0"/>
+      <path d="M6.5 15.2h11"/>
+      <path d="m12 14.6 4.5-5.7"/>
+      <circle cx="12" cy="14.6" r="1.4" fill="#ffffff" stroke="none"/>
+    </g>
+  </g>
+</svg>

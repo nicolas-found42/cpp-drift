@@ -346,8 +346,8 @@ TEST_CASE(collision, the_roof_deck_layout_is_consistent) {
         CHECK(!is_clear(g, car_at(o.box.center, 0.7)));
         (o.kind == ObstacleKind::Pillar ? pillars : barriers) += 1;
     }
-    CHECK(pillars == 33);
-    CHECK(barriers == 6);
+    CHECK(pillars == 27);
+    CHECK(barriers == 10);
     // Every lamp head stands on a lamp post, and every post carries one.
     CHECK(g.lights.size() == static_cast<std::size_t>(pillars));
     for (const Vec2& l : g.lights) {
@@ -361,11 +361,11 @@ TEST_CASE(collision, the_roof_deck_layout_is_consistent) {
     CHECK(g.light_tones.size() == g.lights.size());
     int warm = 0;
     for (std::size_t i = 0; i < g.lights.size(); ++i) {
-        const bool outer_ring = std::abs(g.lights[i].y) > 50.0 || std::abs(g.lights[i].x) > 50.0;
+        const bool outer_ring = std::abs(g.lights[i].y) > 35.0 || std::abs(g.lights[i].x) > 34.0;
         CHECK(light_tone(g, i) == (outer_ring ? LightTone::Warm : LightTone::Cool));
         warm += light_tone(g, i) == LightTone::Warm ? 1 : 0;
     }
-    CHECK(warm == 24);
+    CHECK(warm == 18);
     CHECK(light_tone(g, g.lights.size() + 3) == LightTone::Cool);  // past the end reads cool
     // The paint stays on the deck, and the drift ring circles the mast without touching it.
     for (const Marking& m : g.markings) {

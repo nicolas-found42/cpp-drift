@@ -160,4 +160,65 @@ double compute_tire_kx_secant(const Slip& slip, double fz, const TireParams& p,
     return std::max(max_fx * mf_over_s / p.kappa_peak, 1e-6);
 }
 
+PreparedTireWheel prepare_tire_wheel(double fz, const TireParams& p, double grip_scale) noexcept {
+    PreparedTireWheel w{};
+    if (!(fz > 0.0) || !std::isfinite(fz) || !std::isfinite(grip_scale)) return w;
+    const double mu_lat = effective_mu(fz, p) * std::max(0.0, grip_scale);
+    const double mu_long = mu_lat * std::max(p.mu_long_scale, 0.1);
+    w.valid = true;
+    w.max_fy = mu_lat * fz;
+    w.max_fx = mu_long * fz;
+    w.ta_peak = effective_tan_alpha_peak(fz, p);
+    w.kappa_peak = p.kappa_peak;
+    w.pneumatic_trail = p.pneumatic_trail;
+    w.c = std::clamp(p.shape_c, 1.01, 1.99);
+    w.e = std::min(p.shape_e, 0.99);
+    w.b = magic_b(p);
+    return w;
+}
+
+double compute_tire_kx_secant_prepared(const Slip& slip, const PreparedTireWheel& w) noexcept {
+    if (!w.valid || !std::isfinite(slip.kappa) || !std::isfinite(slip.tan_alpha)) return 0.0;
+    const double sx = slip.kappa / w.kappa_peak;
+    const double sy = slip.tan_alpha / w.ta_peak;
+    const double s = length(Vec2{sx, sy});
+    double mf_over_s = w.c * w.b;
+    if (s >= 1e-6) {
+        const double bs = w.b * s;
+        const double shaped = bs - w.e * (bs - std::atan(bs));
+        mf_over_s = std::sin(w.c * std::atan(shaped)) / s;
+    }
+    return std::max(w.max_fx * mf_over_s / w.kappa_peak, 1e-6);
+}
+
+TireForce compute_tire_force_prepared(const Slip& slip, const PreparedTireWheel& w) noexcept {
+    TireForce f{};
+    if (!w.valid || !std::isfinite(slip.kappa) || !std::isfinite(slip.tan_alpha)) return f;
+    const double sx = slip.kappa / w.kappa_peak;
+    const double sy = slip.tan_alpha / w.ta_peak;
+    const double s = length(Vec2{sx, sy});
+    const double slope0 = w.c * w.b;
+    double mf_over_s = 0.0;
+    double mf = 0.0;
+    if (s < 1e-6) {
+        mf_over_s = slope0;
+        mf = slope0 * s;
+    } else {
+        const double bs = w.b * s;
+        const double shaped = bs - w.e * (bs - std::atan(bs));
+        mf = std::sin(w.c * std::atan(shaped));
+        mf_over_s = mf / s;
+    }
+    f.fx = w.max_fx * mf_over_s * sx;
+    f.fy = -w.max_fy * mf_over_s * sy;
+    const double u_t = std::abs(slip.tan_alpha) / w.ta_peak;
+    f.pneumatic_trail_m =
+        w.pneumatic_trail * std::cos(1.75 * std::atan(1.15 * u_t)) * std::exp(-0.75 * u_t);
+    f.mz = -f.pneumatic_trail_m * f.fy;
+    f.combined_slip = s;
+    f.utilization = std::clamp(mf, 0.0, 1.0);
+    f.kx_secant = std::max(w.max_fx * mf_over_s / w.kappa_peak, 1e-6);
+    return f;
+}
+
 }  // namespace drift
