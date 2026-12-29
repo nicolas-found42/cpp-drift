@@ -1,11 +1,29 @@
 # Validation
 
-Build and test both macOS presets and run the live Metal exercise with CPU and GPU validation
-enabled. The script expects a logged-in macOS GUI session and leaves its logs and five actual
-drawable captures under `build/native-validation`. [Native validation script](../scripts/validate-macos.sh)
+Apple Silicon (`arm64`) macOS builds, sanitizer tests, release tests, bundle/static-SDL2 linkage
+checks, CLI `--help` checks, and Finder `.app` archiving run locally via the
+[native validation script](../scripts/validate-macos.sh) rather than on GitHub-hosted macOS
+runners.
+
+```bash
+bash scripts/validate-macos.sh --headless
+```
+
+Run without `--headless` in a logged-in macOS GUI session to also execute the live Metal exercise
+with CPU and GPU validation enabled; logs, the archived Finder `.app` ZIP, and five actual drawable
+captures are written under `build/native-validation`.
 
 ```bash
 bash scripts/validate-macos.sh
+```
+
+Enable the repository's [pre-push hook](../.githooks/pre-push) once per clone so every `git push`
+from an Apple Silicon Mac runs `bash scripts/validate-macos.sh --headless` automatically (set
+`DRIFT_PRE_PUSH_METAL_SMOKE=1` to include the live Metal window smoke test, or pass `--no-verify`
+/ `SKIP_MACOS_PRE_PUSH=1` to bypass).
+
+```bash
+git config core.hooksPath .githooks
 ```
 
 The smoke driver accelerates into a collision, resizes from wide to portrait and back, resets

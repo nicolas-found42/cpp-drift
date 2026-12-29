@@ -86,6 +86,8 @@ above the tachometer, a HANDBRAKE light, and AUDIO OFF when there is no audio de
 ```bash
 ctest --preset release
 ctest --preset release -L collision
+bash scripts/validate-macos.sh --headless
+git config core.hooksPath .githooks
 ./build/release/bin/rx7drift --capture build/reference-frames
 ./build/release/bin/rx7drift --mute --smoke-test build/window-smoke
 python3 scripts/verify-captures.py build/window-smoke

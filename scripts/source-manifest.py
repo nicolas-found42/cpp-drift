@@ -9,7 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "SOURCE_MANIFEST.sha256"
 FILES = (".gitignore", "CMakeLists.txt", "CMakePresets.json", "README.md", "index.html", "setup-hub.command")
-DIRECTORIES = (".github", "cmake", "docs", "game", "hub", "physics", "scripts", "tests", "tools")
+DIRECTORIES = (".github", ".githooks", "cmake", "docs", "game", "hub", "physics", "scripts", "tests", "tools")
 IGNORED_COMPONENTS = {".DS_Store", "__pycache__", "build", ".afk"}
 
 
