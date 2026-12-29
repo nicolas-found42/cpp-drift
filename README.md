@@ -99,5 +99,6 @@ at wide and portrait sizes. [Automated and hands-on checks](docs/VALIDATION.md)
 - `physics/` contains the 240 Hz vehicle simulation, combined-slip tyres, drivetrain, swept collisions and course layouts.
 - `game/` contains the SDL entry point, both renderers, procedural scenery, HUD and stereo DSP.
 - `tools/drift_bench.cpp` reports handling figures by engine map and differential. The `car_glb` build target exports the current car for comparison with `tools/glb_scan.py`.
+- `tools/drift_ai_train.cpp` and `tools/drift_ai_bench.cpp` train and benchmark the headless, muted neural drift AI (`physics/include/drift/drift_ai.hpp`) constrained strictly to legal 16-bit SDL2 gamepad inputs (`--ai` lets the trained policy drive in `rx7drift`).
 - The SDL-free `handling_bench` runs 500 scripted driving cases and pairs results against a frozen baseline. [Handling benchmark and tuning workflow](docs/HANDLING.md)
 - `tools/glb_bake.py` creates the baked mesh header from a donor GLB. [Model reference catalogue](docs/rx7-fd3s-reference-images.md), [third-party notes](docs/THIRD_PARTY.md)

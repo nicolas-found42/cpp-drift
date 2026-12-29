@@ -18,6 +18,7 @@
 #include "camera.hpp"
 #include "cli.hpp"
 #include "controller.hpp"
+#include "drift/drift_ai.hpp"
 #include "drift/simulation.hpp"
 #include "effects.hpp"
 #include "drift/timestep.hpp"
@@ -725,6 +726,7 @@ int run_game(const app::Options& options) {
     }
     SDL_SetWindowMinimumSize(window, 320, 200);
     drift::Simulation sim;
+    drift::DriftAiDriver ai_driver;
     drift::FixedStepClock clock(drift::Simulation::kHz, 100'000'000ULL, 24);
     gfx::Renderer renderer;
     {
@@ -783,6 +785,7 @@ int run_game(const app::Options& options) {
 
     auto reset_run = [&] {
         sim.reset();
+        ai_driver.reset();
         skids.clear();
         smoke.clear();
         flames.clear();
@@ -963,7 +966,8 @@ int run_game(const app::Options& options) {
         // ---- fixed-step physics -------------------------------------------------------------
         double max_impact = 0.0;
         if (!paused) {
-            const drift::ControlInput sampled = window_smoke.enabled() ? drift::ControlInput{} : sample_input(pad.get());
+            const drift::ControlInput sampled =
+                (window_smoke.enabled() || options.ai) ? drift::ControlInput{} : sample_input(pad.get());
             const std::uint32_t steps = clock.advance(frame_ns);
             for (std::uint32_t i = 0; i < steps; ++i) {
                 if (window_smoke.enabled()) {
@@ -976,8 +980,10 @@ int run_game(const app::Options& options) {
                         if (paused || minimised) break;
                     }
                 }
-                drift::ControlInput in = window_smoke.enabled() ? window_smoke.controls() : sampled;
-                if (i == 0) {  // edge-triggered events apply to exactly one step
+                drift::ControlInput in = window_smoke.enabled()
+                                             ? window_smoke.controls()
+                                             : (options.ai ? ai_driver.next_control(sim) : sampled);
+                if (i == 0 && !options.ai) {  // edge-triggered events apply to exactly one step
                     in.shift = pending_shift;
                     in.toggle_auto = pending_toggle_auto;
                     pending_shift = 0;
@@ -1095,7 +1101,7 @@ int run_game(const app::Options& options) {
             hud_state.muted = audio.muted();
             hud_state.audio_available = audio.is_open();
             hud_state.paused = paused;
-            hud_state.controller = pad.get() != nullptr;
+            hud_state.controller = options.ai || pad.get() != nullptr;
             hud_state.impact_flash = impact_flash;
             hud_state.time_s = elapsed;
             if (hud_state.show_telemetry) fill_telemetry(hud_state, car);
