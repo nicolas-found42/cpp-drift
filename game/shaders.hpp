@@ -598,61 +598,157 @@ float4 shade_scene(VOut surface, RX7_FRAME(fu)) {
         RX7_LOCAL float fl = fu.params.z;
         emissive = mix(base * float3(1.0, 0.88, 0.72), base, fl) * (2.2 * fl);
         pure_emissive = true;
-    } else if (m == 8) {  // smoked kouki lamp: round optics under a dark lens, lit only when braking
-        RX7_LOCAL float brk = fu.params.y;
-        RX7_LOCAL float az = abs(surface.local_pos.z);
-        // Nearest of the round lamps measured from the baked cluster (kTailLampY/Z/R).
-        int near = 0;
-        for (int i = 1; i < kTailLampCount; ++i) {
-            if (length(float2(az - kTailLampZ[i], surface.local_pos.y - kTailLampY[i])) <
-                length(float2(az - kTailLampZ[near], surface.local_pos.y - kTailLampY[near]))) {
-                near = i;
+    } else if (m == 8) {  // smoked kouki tail lamps (y >= 0.55) + ruby rear side markers (y < 0.55)
+        RX7_LOCAL float hl = fu.head_pos.w;
+        if (surface.local_pos.y < 0.55) {
+            // 1995 rear quarter ruby-red prismatic side-marker reflector with tapered black rubber
+            // perimeter gasket and recessed mounting screw eyelets (`rx7_95_189.jpg`).
+            RX7_LOCAL float lx = surface.local_pos.x;
+            RX7_LOCAL float ly = surface.local_pos.y;
+            RX7_LOCAL float y_top = 0.4825 - 0.022 * (lx + 1.7845);
+            RX7_LOCAL float y_bot = 0.445 + 0.014 * (1.0 - smoothstep(-1.853, -1.730, lx));
+            RX7_LOCAL float y_mid = 0.5 * (y_top + y_bot);
+            RX7_LOCAL float y_hlf = max(0.5 * (y_top - y_bot), 0.008);
+            RX7_LOCAL float ux = (lx + 1.7845) / 0.0685;
+            RX7_LOCAL float uy = (ly - y_mid) / y_hlf;
+            RX7_LOCAL float rim_d = length(float2(max(0.0, abs(ux) - 0.68) / 0.32, uy));
+            RX7_LOCAL float gasket = smoothstep(0.76, 0.92, max(abs(uy), rim_d));
+            RX7_LOCAL float screw_l = 1.0 - smoothstep(0.0030, 0.0052, length(float2(lx + 1.832, ly - (y_mid + 0.001))));
+            RX7_LOCAL float screw_r = 1.0 - smoothstep(0.0030, 0.0052, length(float2(lx + 1.735, ly - (y_mid - 0.001))));
+            RX7_LOCAL float screw = max(screw_l, screw_r);
+            RX7_LOCAL float fp_m = max(length(fwidth(surface.local_pos.xy * 560.0)), 1e-3);
+            RX7_LOCAL float prism = mix(
+                0.5,
+                0.5 + 0.5 * sin((lx + ly) * 560.0) * cos((lx - ly) * 560.0),
+                1.0 - smoothstep(0.25, 0.85, fp_m));
+            RX7_LOCAL float3 ruby_raw = mix(float3(0.32, 0.010, 0.006), float3(0.96, 0.036, 0.012),
+                                            0.28 + 0.72 * prism);
+            RX7_LOCAL float3 ruby = mix(ruby_raw, float3(0.04, 0.02, 0.02), screw * 0.78);
+            base = mix(ruby, float3(0.012, 0.013, 0.015), gasket);
+            metallic = mix(0.30, 0.0, gasket);
+            roughness = mix(0.060, 0.58, gasket);
+            clearcoat = 1.0 - gasket;
+            cc_roughness = 0.028;
+            env_scale = mix(1.60, 0.20, gasket);
+            emissive = float3(0.92, 0.014, 0.005) * (0.28 * hl * (1.0 - gasket) * (1.0 - 0.7 * screw));
+        } else {
+            RX7_LOCAL float brk = fu.params.y;
+            RX7_LOCAL float az = abs(surface.local_pos.z);
+            // Nearest of the round lamps measured from the baked cluster (kTailLampY/Z/R).
+            int near = 0;
+            for (int i = 1; i < kTailLampCount; ++i) {
+                if (length(float2(az - kTailLampZ[i], surface.local_pos.y - kTailLampY[i])) <
+                    length(float2(az - kTailLampZ[near], surface.local_pos.y - kTailLampY[near]))) {
+                    near = i;
+                }
             }
-        }
-        RX7_LOCAL float2 d = float2(az - kTailLampZ[near], surface.local_pos.y - kTailLampY[near]);
-        RX7_LOCAL float r_m = length(d) / kTailLampR[near];
-        // Fine 4.2 mm rectangular pillow-grid micro-lens optics inside each disc.
-        RX7_LOCAL float fp_p = max(length(fwidth(d * 235.0)), 1e-3);
-        RX7_LOCAL float grid_w = 1.0 - smoothstep(0.25, 0.85, fp_p);
-        RX7_LOCAL float pillow =
-            mix(0.72, 0.50 + 0.50 * (0.5 + 0.5 * cos(d.x * 1450.0)) * (0.5 + 0.5 * cos(d.y * 1450.0)),
-                grid_w);
-        RX7_LOCAL float disc = 1.0 - smoothstep(0.84, 0.97, r_m);
-        RX7_LOCAL float rim = smoothstep(0.82, 0.96, r_m) * (1.0 - smoothstep(0.97, 1.08, r_m));
+            RX7_LOCAL float2 d = float2(az - kTailLampZ[near], surface.local_pos.y - kTailLampY[near]);
+            RX7_LOCAL float r_m = length(d) / kTailLampR[near];
+            // Fine 4.2 mm rectangular pillow-grid + concentric Kouki Fresnel rings (`rx7_95_196.jpg`).
+            RX7_LOCAL float fp_p = max(length(fwidth(d * 235.0)), 1e-3);
+            RX7_LOCAL float grid_w = 1.0 - smoothstep(0.25, 0.85, fp_p);
+            RX7_LOCAL float pillow =
+                mix(0.76, 0.48 + 0.52 * (0.5 + 0.5 * cos(d.x * 1450.0)) * (0.5 + 0.5 * cos(d.y * 1450.0)),
+                    grid_w);
+            RX7_LOCAL float rings = mix(0.92, 0.82 + 0.18 * cos(r_m * 28.0), grid_w);
+            RX7_LOCAL float disc = 1.0 - smoothstep(0.84, 0.97, r_m);
+            RX7_LOCAL float rim = smoothstep(0.82, 0.96, r_m) * (1.0 - smoothstep(0.97, 1.08, r_m));
+            RX7_LOCAL float core = 0.62 + 0.38 * (1.0 - smoothstep(0.0, 0.85, r_m));
 
-        // The lens field between the optics is smoked almost to black and mirrors the room; only
-        // the discs carry colour, and they stay dark until the brake lights come on.
-        base = mix(float3(0.0075, 0.0052, 0.0055), float3(0.075, 0.0060, 0.0048) * pillow, disc);
-        roughness = mix(0.040, 0.070, disc);
-        clearcoat = 1.0;
-        cc_roughness = 0.032;
-        env_scale = mix(1.95, 1.40, disc);
-        RX7_LOCAL float3 crimson = mix(float3(0.50, 0.010, 0.006), float3(1.0, 0.11, 0.02),
-                                   0.40 + 0.60 * brk);
-        emissive = crimson * (disc * pillow * (0.045 + 2.45 * brk) + rim * (0.02 + 0.25 * brk));
+            // Smoked surround with vivid cherry-red round optics; pure spectral red emissive stays
+            // saturated crimson (never desaturating to salmon-pink under PBR Neutral tonemapping).
+            base = mix(float3(0.0065, 0.0045, 0.0048),
+                       float3(0.24, 0.0085, 0.0058) * pillow * rings, disc);
+            roughness = mix(0.038, 0.064, disc);
+            clearcoat = 1.0;
+            cc_roughness = 0.028;
+            env_scale = mix(1.90, 1.35, disc);
+            RX7_LOCAL float3 ruby_run = float3(0.92, 0.0020, 0.0008);
+            RX7_LOCAL float3 crimson_brk = float3(1.0, 0.0012, 0.0004);
+            RX7_LOCAL float3 lamp_col = mix(ruby_run, crimson_brk, brk);
+            RX7_LOCAL float drive = 0.05 + 0.34 * hl + 1.38 * brk;
+            emissive = lamp_col * (disc * (0.64 + 0.36 * pillow) * rings * core * drive +
+                                   rim * (0.04 * hl + 0.24 * brk));
+        }
     } else if (m == 17) {  // center CHMSL brake strip
         RX7_LOCAL float brk = fu.params.y;
         if (brk > 0.02) {
-            emissive = float3(1.0, 0.025, 0.015) * (2.4 * brk);
+            emissive = float3(1.0, 0.0015, 0.0005) * (1.28 * brk);
             pure_emissive = true;
         } else {
-            base = float3(0.10, 0.012, 0.010);
-            roughness = 0.15;
-            clearcoat = 0.8;
-            cc_roughness = 0.08;
-            env_scale = 0.8;
-        }
-    } else if (m == 16) {  // lower-bumper white reverse lamp
-        RX7_LOCAL float rev = fu.extra.x;
-        if (rev > 0.02) {
-            emissive = float3(0.95, 0.97, 1.0) * (2.6 * rev);
-            pure_emissive = true;
-        } else {
-            base = float3(0.32, 0.34, 0.36);
+            base = float3(0.14, 0.008, 0.006);
             roughness = 0.14;
-            clearcoat = 0.7;
-            cc_roughness = 0.08;
-            env_scale = 0.8;
+            clearcoat = 0.85;
+            cc_roughness = 0.06;
+            env_scale = 0.85;
+        }
+    } else if (m == 16) {  // lower-bumper red reflector + white reverse pod & license plate lamps
+        RX7_LOCAL float rev = fu.extra.x;
+        RX7_LOCAL float hl = fu.head_pos.w;
+        RX7_LOCAL float az = abs(surface.local_pos.z);
+        if (az < 0.25) {
+            // Dual rear license plate lamps tucked at top of plate recess: softly lit at night.
+            if (hl > 0.05) {
+                emissive = float3(1.0, 0.92, 0.76) * (1.35 * hl);
+                pure_emissive = true;
+            } else {
+                base = float3(0.28, 0.30, 0.32);
+                roughness = 0.18;
+                clearcoat = 0.6;
+                env_scale = 0.6;
+            }
+        } else {
+            // Authentic 1995 FD3S lower-bumper pod (`rx7_95_195.jpg`, `rx7_95_199.jpg`): outer 2/3
+            // sparkling ruby-red diamond retroreflector + crisp black outer gasket + bright silver-
+            // white grid-fluted inner reverse lens + outer recessed mounting screw.
+            RX7_LOCAL float ry = surface.local_pos.y;
+            RX7_LOCAL float y_top = 0.5035 - 0.0045 * smoothstep(0.54, 0.648, az);
+            RX7_LOCAL float y_bot = 0.451 + 0.012 * smoothstep(0.52, 0.648, az);
+            RX7_LOCAL float y_mid = 0.5 * (y_top + y_bot);
+            RX7_LOCAL float y_hlf = max(0.5 * (y_top - y_bot), 0.014);
+            RX7_LOCAL float uz = (az - 0.533) / 0.115;
+            RX7_LOCAL float uy = (ry - y_mid) / y_hlf;
+            RX7_LOCAL float cap_d = length(float2(max(0.0, abs(uz) - 0.74) / 0.26, uy));
+            RX7_LOCAL float pod_edge = smoothstep(0.78, 0.93, max(abs(uy), cap_d));
+
+            // Inner 1/3 clear fluted reverse window + crisp thin dark inner divider seam.
+            RX7_LOCAL float2 ruv = float2((az - 0.472) / 0.034, (ry - 0.478) / 0.0155);
+            RX7_LOCAL float rev_sdf = length(max(abs(ruv) - float2(0.46, 0.36), float2(0.0)));
+            RX7_LOCAL float is_rev = 1.0 - smoothstep(0.42, 0.52, rev_sdf);
+            RX7_LOCAL float rev_bezel =
+                smoothstep(0.40, 0.50, rev_sdf) * (1.0 - smoothstep(0.55, 0.68, rev_sdf));
+
+            // Recessed Philips screw eyelet near the tapered outer tip.
+            RX7_LOCAL float screw =
+                1.0 - smoothstep(0.0032, 0.0056, length(float2(az - 0.620, ry - 0.481)));
+
+            RX7_LOCAL float fp_p = max(length(fwidth(surface.local_pos.yz * 540.0)), 1e-3);
+            RX7_LOCAL float prism = mix(
+                0.5,
+                0.5 + 0.5 * sin((az + ry) * 540.0) * cos((az - ry) * 540.0),
+                1.0 - smoothstep(0.25, 0.85, fp_p));
+            RX7_LOCAL float fp_g = max(length(fwidth(surface.local_pos.yz * 640.0)), 1e-3);
+            RX7_LOCAL float rev_grid = mix(
+                0.65,
+                0.45 + 0.55 * (0.5 + 0.5 * sin(az * 640.0)) * (0.65 + 0.35 * cos(ry * 480.0)),
+                1.0 - smoothstep(0.25, 0.85, fp_g));
+
+            RX7_LOCAL float3 red_raw = mix(float3(0.36, 0.012, 0.006), float3(0.98, 0.048, 0.014),
+                                           0.28 + 0.72 * prism);
+            RX7_LOCAL float3 red_refl = mix(red_raw, float3(0.03, 0.012, 0.012), screw * 0.82);
+            RX7_LOCAL float3 clear_rev = mix(float3(0.68, 0.72, 0.76), float3(0.96, 0.98, 1.0),
+                                             0.30 + 0.70 * rev_grid);
+            RX7_LOCAL float3 pod_raw = mix(red_refl, clear_rev, is_rev);
+            RX7_LOCAL float3 pod_base = mix(pod_raw, float3(0.035, 0.012, 0.014), rev_bezel * 0.78);
+            base = mix(pod_base, float3(0.012, 0.013, 0.016), pod_edge);
+            metallic = mix(0.32, 0.76, is_rev) * (1.0 - pod_edge);
+            roughness = mix(0.058, 0.56, pod_edge);
+            clearcoat = 1.0 - pod_edge;
+            cc_roughness = 0.026;
+            env_scale = mix(1.55, 0.20, pod_edge);
+            if (rev > 0.02 && is_rev > 0.05) {
+                emissive = float3(1.0, 0.98, 0.94) * (2.6 * rev * is_rev * (0.76 + 0.24 * rev_grid));
+            }
         }
     } else if (m == 18) {  // pop-up fluted glass headlamp (Koito rounded-rect ribbed optics)
         RX7_LOCAL float hl = fu.head_pos.w;
@@ -687,19 +783,76 @@ float4 shade_scene(VOut surface, RX7_FRAME(fu)) {
             cc_roughness = 0.04;
             env_scale = 1.50;
         }
-    } else if (m == 24) {  // Series 8 bumper combination lamp: amber lens over a faceted reflector
-        // The facet grid fades to its mean once a pixel covers much of a cell, as the tail lamps' does.
-        RX7_LOCAL float fp_f = max(length(fwidth(surface.local_pos.yz * 440.0)), 1e-3);
-        RX7_LOCAL float facet = mix(0.5, 0.5 + 0.5 * sin(surface.local_pos.y * 440.0) * cos(surface.local_pos.z * 440.0),
-                                1.0 - smoothstep(0.25, 0.85, fp_f));
-        // The indicator is not lit with the headlamps: it is an amber lens with a dark edge, and the
-        // reflector cells behind it do the work.
-        base = mix(float3(0.26, 0.062, 0.004), float3(0.84, 0.32, 0.010), 0.22 + 0.62 * facet);
-        metallic = 0.34;
-        roughness = 0.070 + 0.055 * (1.0 - facet);
-        clearcoat = 1.0;
-        cc_roughness = 0.030;
-        env_scale = 1.55;
+    } else if (m == 24) {  // 1995 front clear/amber combination lamp + amber fender side marker
+        RX7_LOCAL float hl = fu.head_pos.w;
+        if (surface.local_pos.x > 1.80) {
+            // 1995 Series 6 front combination lamp (`rx7_95_161.jpg`): sloped clear outer acrylic
+            // over silvered inboard parking bay, crisp vertical optical divider seams, vertically-
+            // fluted translucent amber turn-signal core, and silvered outer tip with screw eyelet.
+            RX7_LOCAL float az = abs(surface.local_pos.z);
+            RX7_LOCAL float y_mid = 0.400 + 0.017 * clamp((az - 0.45) / 0.23, 0.0, 1.0);
+            RX7_LOCAL float ly = (surface.local_pos.y - y_mid) / 0.0255;
+            RX7_LOCAL float fp_v = max(fwidth(surface.local_pos.z * 540.0), 1e-3);
+            RX7_LOCAL float flute = mix(0.55, 0.5 + 0.5 * sin(surface.local_pos.z * 540.0),
+                                        1.0 - smoothstep(0.25, 0.85, fp_v));
+            RX7_LOCAL float amber_zone =
+                smoothstep(0.506, 0.520, az) * (1.0 - smoothstep(0.646, 0.660, az)) *
+                (1.0 - smoothstep(0.74, 0.92, abs(ly)));
+            RX7_LOCAL float seam_in = 1.0 - smoothstep(0.0015, 0.0042, abs(az - 0.511));
+            RX7_LOCAL float seam_out = 1.0 - smoothstep(0.0015, 0.0040, abs(az - 0.654));
+            RX7_LOCAL float divider = max(seam_in, seam_out) * (1.0 - smoothstep(0.78, 0.95, abs(ly)));
+            RX7_LOCAL float gasket = max(
+                smoothstep(0.78, 0.94, abs(ly)),
+                max(1.0 - smoothstep(0.427, 0.445, az), smoothstep(0.684, 0.699, az)));
+            RX7_LOCAL float screw =
+                1.0 - smoothstep(0.0028, 0.0052, length(float2(az - 0.678, surface.local_pos.y - y_mid)));
+            // Inboard circular clear parking-lamp bulb bay.
+            RX7_LOCAL float bulb_d = length(float2((az - 0.478) / 0.023, ly * 1.05));
+            RX7_LOCAL float bulb = 1.0 - smoothstep(0.35, 0.95, bulb_d);
+            RX7_LOCAL float3 clear_refl =
+                mix(float3(0.52, 0.55, 0.58), float3(0.92, 0.94, 0.96), 0.30 + 0.70 * flute);
+            RX7_LOCAL float3 amber_core =
+                mix(float3(0.46, 0.12, 0.005), float3(0.98, 0.40, 0.014), 0.30 + 0.70 * flute);
+            RX7_LOCAL float3 lamp_raw = mix(clear_refl, amber_core, amber_zone);
+            RX7_LOCAL float3 lamp_base =
+                mix(lamp_raw, float3(0.06, 0.06, 0.07), max(divider * 0.65, screw * 0.75));
+            base = mix(lamp_base, float3(0.014, 0.016, 0.019), gasket);
+            metallic = mix(0.78, 0.32, amber_zone) * (1.0 - gasket);
+            roughness = mix(0.050 + 0.045 * (1.0 - flute), 0.55, gasket);
+            clearcoat = 1.0 - gasket;
+            cc_roughness = 0.024;
+            env_scale = mix(1.75, 0.20, gasket);
+            if (hl > 0.05) {
+                emissive = (float3(1.0, 0.86, 0.56) * (0.95 * bulb) +
+                            float3(0.96, 0.42, 0.04) * (0.28 * amber_zone)) * hl * (1.0 - gasket);
+            }
+        } else {
+            // Front fender amber diamond-prism side-marker reflector with tapered dark rubber rim.
+            RX7_LOCAL float lx = surface.local_pos.x;
+            RX7_LOCAL float ly = surface.local_pos.y;
+            RX7_LOCAL float y_top = 0.3965 - 0.016 * (lx - 1.667);
+            RX7_LOCAL float y_bot = 0.358 + 0.011 * smoothstep(1.650, 1.729, lx);
+            RX7_LOCAL float y_mid = 0.5 * (y_top + y_bot);
+            RX7_LOCAL float y_hlf = max(0.5 * (y_top - y_bot), 0.008);
+            RX7_LOCAL float ux = (lx - 1.667) / 0.062;
+            RX7_LOCAL float uy = (ly - y_mid) / y_hlf;
+            RX7_LOCAL float rim_d = length(float2(max(0.0, abs(ux) - 0.66) / 0.34, uy));
+            RX7_LOCAL float gasket = smoothstep(0.76, 0.92, max(abs(uy), rim_d));
+            RX7_LOCAL float fp_f = max(length(fwidth(surface.local_pos.xy * 560.0)), 1e-3);
+            RX7_LOCAL float facet = mix(
+                0.5,
+                0.5 + 0.5 * sin((lx + ly) * 560.0) * cos((lx - ly) * 560.0),
+                1.0 - smoothstep(0.25, 0.85, fp_f));
+            RX7_LOCAL float3 amber_refl =
+                mix(float3(0.46, 0.13, 0.005), float3(1.0, 0.46, 0.016), 0.28 + 0.72 * facet);
+            base = mix(amber_refl, float3(0.012, 0.014, 0.017), gasket);
+            metallic = 0.32 * (1.0 - gasket);
+            roughness = mix(0.060, 0.58, gasket);
+            clearcoat = 1.0 - gasket;
+            cc_roughness = 0.026;
+            env_scale = mix(1.60, 0.20, gasket);
+            emissive = float3(0.95, 0.38, 0.012) * (0.28 * hl * (1.0 - gasket));
+        }
     } else if (m == 25) {  // curved acrylic lamp cover (clear front almond vs smoked rear Kouki)
         RX7_LOCAL bool is_smoked = surface.color.r < 0.5;
         base = is_smoked ? float3(0.012, 0.010, 0.014) : float3(0.06, 0.07, 0.08);
@@ -779,13 +932,15 @@ float4 shade_scene(VOut surface, RX7_FRAME(fu)) {
             (1.0 - smoothstep(0.002, 0.006, abs(abs(surface.local_pos.z) - 0.455)));
         RX7_LOCAL float defroster = max(def_line, def_bus);
 
-        // A weakly absorbing green-grey pane: the tint is in transmission, not in a dark base
-        // colour, so the cabin behind it keeps its own contrast.
-        base = mix(float3(0.010, 0.019, 0.017), float3(0.005, 0.006, 0.007), max(frit, visor));
+        // Ceramic frit sits under the smooth outer glass surface; because out_alpha jumps to 0.96
+        // on the opaque frit band under non-premultiplied alpha blending, damp direct specular and
+        // env_scale on the frit so the A-pillar and hatch border stay jet black (`rx7_95_177.jpg`).
+        base = mix(float3(0.010, 0.019, 0.017), float3(0.0025, 0.0030, 0.0035), max(frit, visor));
         base = mix(base, float3(0.28, 0.14, 0.05), defroster * 0.75);
-        roughness = mix(0.020, 0.22, frit);
+        roughness = mix(0.020, 0.10, frit);
         clearcoat = 0.0;
-        env_scale = mix(1.95, 0.55, frit);
+        direct_ao = mix(1.0, 0.16, frit);
+        env_scale = mix(1.85, 0.12, frit);
         RX7_LOCAL float f_glass = f_schlick_scalar(ndv, 0.05);
         // Crystal-clear JDM automotive glazing revealing red Recaros, Kevlar backs & RHD Nardi cabin!
         RX7_LOCAL float clear_alpha = mix(0.17, 0.92, f_glass);
@@ -889,12 +1044,28 @@ float4 shade_scene(VOut surface, RX7_FRAME(fu)) {
             env_scale = 0.04;
             car_ao_mul *= 0.25;
             direct_ao *= 0.25;
+        } else if (surface.local_pos.y > 0.76 && well_z < 0.72) {
+            // Above-beltline EPDM window weatherstripping & textured vinyl dash top stay matte black.
+            roughness = 0.66;
+            env_scale = 0.10;
+            direct_ao *= 0.55;
         }
-    } else if (m == 15) {  // glossy smoked acrylic (tail fascia garnish, mirror lens)
-        roughness = 0.12;
-        clearcoat = 0.85;
-        cc_roughness = 0.06;
-        env_scale = 1.15;
+    } else if (m == 15) {  // glossy smoked acrylic (tail fascia garnish, mirror lens, glass frit)
+        if (surface.local_pos.y > 0.79 && surface.local_pos.x > -1.78 &&
+            abs(surface.local_pos.z) < 0.70) {
+            // Windshield & rear-hatch black ceramic glass frit border (`rx7_95_177.jpg`): keep
+            // jet-black under grazing overhead tubes instead of flaring into a silver band.
+            base = float3(0.0022, 0.0026, 0.0032);
+            roughness = 0.09;
+            clearcoat = 0.0;
+            direct_ao *= 0.20;
+            env_scale = 0.16;
+        } else {
+            roughness = 0.12;
+            clearcoat = 0.85;
+            cc_roughness = 0.06;
+            env_scale = 1.15;
+        }
     } else if (m == 20) {  // painted Spirit R brake caliper
         metallic = 0.10;
         roughness = 0.28;
