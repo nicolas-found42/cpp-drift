@@ -11,7 +11,6 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
-#include <iomanip>
 #include <numeric>
 #include <string>
 #include <string_view>
@@ -719,12 +718,15 @@ bool write_weights_cpp(const std::string& path, const PolicyWeights& w, const st
     }
     out << "const PolicyWeights& pretrained_drift_policy() noexcept {\n";
     out << "    static constexpr PolicyWeights kWeights{{\n";
-    out << std::setprecision(7);
     for (std::size_t i = 0; i < w.data.size(); ++i) {
         if (i % 8 == 0) out << "        ";
         float v = std::isfinite(w.data[i]) ? w.data[i] : 0.0f;
         if (std::abs(v) < 1e-7f) v = 0.0f;
-        out << v << "f";
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.9g", static_cast<double>(v));
+        out << buf;
+        if (std::strpbrk(buf, ".eE") == nullptr) out << ".0";
+        out << "f";
         if (i + 1 < w.data.size()) out << ",";
         if (i % 8 == 7 || i + 1 == w.data.size()) out << "\n";
         else out << " ";
