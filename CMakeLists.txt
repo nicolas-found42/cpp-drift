@@ -60,7 +60,9 @@ add_library(drift_physics STATIC
     physics/src/garage.cpp
     physics/src/garage_courses.cpp
     physics/src/simulation.cpp
-    physics/src/timestep.cpp)
+    physics/src/timestep.cpp
+    physics/src/drift_ai.cpp
+    physics/src/drift_ai_weights.cpp)
 target_include_directories(drift_physics PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/physics/include)
 drift_strict(drift_physics)
 
@@ -81,7 +83,8 @@ if(DRIFT_BUILD_TESTS)
         tests/test_effects.cpp
         tests/test_camera.cpp
         tests/test_audio.cpp
-        tests/test_cli.cpp)
+        tests/test_cli.cpp
+        tests/test_drift_ai.cpp)
     add_executable(drift_tests
         tests/test_main.cpp
         ${DRIFT_CASE_SOURCES}
@@ -115,6 +118,15 @@ if(DRIFT_BUILD_TESTS)
     target_include_directories(car_glb PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/game)
     target_link_libraries(car_glb PRIVATE drift_physics)
     drift_strict(car_glb)
+
+    # Headless AI trainer and evaluator (zero SDL/audio dependencies).
+    add_executable(drift_ai_train tools/drift_ai_train.cpp)
+    target_link_libraries(drift_ai_train PRIVATE drift_physics)
+    drift_strict(drift_ai_train)
+
+    add_executable(drift_ai_bench tools/drift_ai_bench.cpp)
+    target_link_libraries(drift_ai_bench PRIVATE drift_physics)
+    drift_strict(drift_ai_bench)
 
     # Register the same case IDs the test binary accepts. Track edits to existing
     # source files so adding or renaming a case updates CTest on the next build.

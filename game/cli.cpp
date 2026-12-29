@@ -12,6 +12,8 @@ Options parse_options(int argc, const char* const* argv) {
             o.help = true;
         } else if (arg == "--mute") {
             o.mute = true;
+        } else if (arg == "--ai") {
+            o.ai = true;
         } else if (arg == "--capture" || arg == "--smoke-test") {
             std::string& directory = arg == "--capture" ? o.capture_dir : o.smoke_dir;
             if (i + 1 >= argc || argv[i + 1] == nullptr || argv[i + 1][0] == '\0' ||
@@ -33,19 +35,22 @@ Options parse_options(int argc, const char* const* argv) {
     }
     if (!o.capture_dir.empty() && !o.smoke_dir.empty()) {
         o.error = "--capture and --smoke-test cannot be combined";
+    } else if (o.ai && (!o.capture_dir.empty() || !o.smoke_dir.empty())) {
+        o.error = "--ai cannot be combined with --capture or --smoke-test";
     }
     return o;
 }
 
 std::string usage_line(const char* program) {
     const std::string p = program != nullptr && program[0] != '\0' ? program : "rx7drift";
-    return "usage: " + p + " [--mute] [--capture <output-dir> | --smoke-test <output-dir>] [--help]\n";
+    return "usage: " + p + " [--mute] [--ai] [--capture <output-dir> | --smoke-test <output-dir>] [--help]\n";
 }
 
 std::string usage(const char* program) {
     return "RX-7 FD3S - Tokyo Garage Drift (B2F)\n" + usage_line(program) +
            "\n"
            "  --mute                  start with audio muted (M toggles)\n"
+           "  --ai                    let the trained gamepad AI drive\n"
            "  --capture <output-dir>  render the reference frames headlessly, then exit\n"
            "  --smoke-test <out-dir>  drive, resize and capture the live game window, then exit\n"
            "  -h, --help              show this help\n"

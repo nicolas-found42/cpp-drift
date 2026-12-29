@@ -8,6 +8,7 @@ namespace app {
 struct Options {
     bool help{false};
     bool mute{false};          ///< start with audio muted
+    bool ai{false};            ///< drive with the trained gamepad AI policy
     std::string capture_dir;   ///< non-empty: headless capture into this directory, then exit
     std::string smoke_dir;     ///< non-empty: run scripted driving in a real window
     std::string error;         ///< non-empty: bad command line, print with usage and exit 2

@@ -1,0 +1,48 @@
+#!/bin/bash
+set -euo pipefail
+
+if [[ "$(uname -s)" != Darwin || "$(uname -m)" != arm64 ]]; then
+    printf '%s\n' 'pre-push: skipping local arm64 macOS validation (not Apple Silicon macOS).'
+    exit 0
+fi
+
+if [[ "${SKIP_MACOS_PRE_PUSH:-0}" == "1" ]]; then
+    printf '%s\n' 'pre-push: skipping local arm64 macOS validation (SKIP_MACOS_PRE_PUSH=1).'
+    exit 0
+fi
+
+repo_root="$(git rev-parse --show-toplevel)"
+head_oid="$(git rev-parse HEAD 2>/dev/null || true)"
+
+saw_ref=0
+has_push=0
+pushes_non_head=0
+if [[ ! -t 0 ]]; then
+    while read -r _local_ref local_oid _remote_ref _remote_oid; do
+        [[ -z "${local_oid:-}" ]] && continue
+        saw_ref=1
+        if [[ ! "$local_oid" =~ ^0+$ ]]; then
+            has_push=1
+            if [[ -n "$head_oid" && "$local_oid" != "$head_oid" ]]; then
+                pushes_non_head=1
+            fi
+        fi
+    done
+    if (( saw_ref == 1 && has_push == 0 )); then
+        printf '%s\n' 'pre-push: delete-only push; skipping local arm64 macOS validation.'
+        exit 0
+    fi
+fi
+
+if (( pushes_non_head == 1 )); then
+    printf '%s\n' 'pre-push: warning: pushed commit differs from HEAD; validating current working tree.' >&2
+fi
+if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+    printf '%s\n' 'pre-push: warning: tracked uncommitted changes are present in the working tree.' >&2
+fi
+
+printf '%s\n' 'pre-push: running local arm64 macOS validation...'
+if [[ "${DRIFT_PRE_PUSH_METAL_SMOKE:-0}" == "1" ]]; then
+    exec bash "$repo_root/scripts/validate-macos.sh"
+fi
+exec bash "$repo_root/scripts/validate-macos.sh" --headless

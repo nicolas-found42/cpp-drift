@@ -19,6 +19,7 @@ TEST_CASE(cli, no_arguments_runs_the_game) {
     const app::Options o = parse({});
     CHECK(!o.help);
     CHECK(!o.mute);
+    CHECK(!o.ai);
     CHECK(o.capture_dir.empty());
     CHECK(o.smoke_dir.empty());
     CHECK(o.error.empty());
@@ -32,6 +33,10 @@ TEST_CASE(cli, options_combine_in_any_order) {
     o = parse({"--capture", "out", "--mute"});
     CHECK(o.mute);
     CHECK(o.capture_dir == "out");
+    o = parse({"--mute", "--ai"});
+    CHECK(o.mute && o.ai && o.error.empty());
+    o = parse({"--ai", "--mute"});
+    CHECK(o.mute && o.ai && o.error.empty());
     o = parse({"-h"});
     CHECK(o.help);
     o = parse({"--mute", "--help"});
@@ -53,6 +58,8 @@ TEST_CASE(cli, windowed_smoke_requires_one_output_directory_and_no_capture) {
     CHECK(!parse({"--smoke-test", "a", "--smoke-test", "b"}).error.empty());
     CHECK(!parse({"--smoke-test", "a", "--capture", "b"}).error.empty());
     CHECK(!parse({"--capture", "a", "--smoke-test", "b"}).error.empty());
+    CHECK(!parse({"--ai", "--capture", "a"}).error.empty());
+    CHECK(!parse({"--ai", "--smoke-test", "a"}).error.empty());
 }
 
 TEST_CASE(cli, bad_command_lines_name_the_problem) {
@@ -68,11 +75,11 @@ TEST_CASE(cli, bad_command_lines_name_the_problem) {
 
 TEST_CASE(cli, help_lists_every_option_and_the_quit_key) {
     const std::string u = app::usage("rx7drift");
-    for (const char* needle : {"--mute", "--capture", "--smoke-test", "--help", "cmd+Q", "X stability assist",
-                               "P/esc pause", "usage: rx7drift"}) {
+    for (const char* needle : {"--mute", "--ai", "--capture", "--smoke-test", "--help", "cmd+Q",
+                               "X stability assist", "P/esc pause", "usage: rx7drift"}) {
         CHECK_MSG(u.find(needle) != std::string::npos, "help is missing '%s'", needle);
     }
     CHECK(app::usage(nullptr).find("usage: rx7drift") != std::string::npos);
     CHECK(app::usage_line("x") ==
-          "usage: x [--mute] [--capture <output-dir> | --smoke-test <output-dir>] [--help]\n");
+          "usage: x [--mute] [--ai] [--capture <output-dir> | --smoke-test <output-dir>] [--help]\n");
 }
