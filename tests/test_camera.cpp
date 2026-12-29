@@ -224,4 +224,23 @@ TEST_CASE(camera, camera_stays_inside_ramp_chute_and_above_road_while_climbing) 
             if (sim.state().floor_index == 1 && sim.state().ramp_index < 0) break;
         }
     }
+
+    // Regression: after transitioning off the starting floor (B2F -> B1F), sim.garage() must still
+    // expose parking_tower() so CameraRig::constrain() uses ramp-aware height on subsequent ramps.
+    const drift::Ramp& r1 = tower->ramps[1];
+    drift::Simulation sim(drift::VehicleParams{}, drift::make_tokyo_garage());
+    sim.set_floor(1, 1);
+    drift::CarState c = drift::make_rest_state(sim.params(),
+                                               {0.5 * (r1.min_x + r1.max_x), r1.high_y + 4.0},
+                                               -drift::kPi * 0.5);
+    c.floor_index = 1;
+    c.ramp_index = 1;
+    c.vel = {0.0, -14.0};
+    sim.set_state(c);
+    REQUIRE(sim.garage().parking_tower() != nullptr);
+    CameraRig cam;
+    cam.update(kFrame, sim.state(), sim.garage());
+    CHECK_MSG(cam.eye().y > static_cast<float>(sim.state().pos_z) + 0.4f,
+              "camera dropped below B1F->1F ramp roadway (eye.y=%.3f car.z=%.3f)",
+              static_cast<double>(cam.eye().y), sim.state().pos_z);
 }

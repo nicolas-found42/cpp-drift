@@ -51,8 +51,9 @@ public:
         if (speed > 2.0f) {
             const float vy_plan = static_cast<float>(c.vel.y);
             const float vx_plan = static_cast<float>(c.vel.x);
-            const float road_vy = (g.tower != nullptr && c.ramp_index >= 0)
-                                      ? static_cast<float>(g.tower->surface_at(c.pos, c.floor_index, c.ramp_index).dz_dy * vy_plan)
+            const drift::ParkingTower* tw = g.parking_tower();
+            const float road_vy = (tw != nullptr && c.ramp_index >= 0)
+                                      ? static_cast<float>(tw->surface_at(c.pos, c.floor_index, c.ramp_index).dz_dy * vy_plan)
                                       : 0.0f;
             travel = gfx::normalize(V3{vx_plan, road_vy, -vy_plan});
             if (gfx::dot(travel, fwd) < -0.2f) travel = fwd;  // reversing: stay behind the car
@@ -229,9 +230,10 @@ private:
     void constrain(const drift::Garage& g, const drift::CarState& c) {
         float road_y = static_cast<float>(g.base_z);
         float max_h = 2.6f;  // under the 2.75 m beams on B2F (and safe headroom on every floor)
-        if (g.tower != nullptr && c.ramp_index >= 0 &&
-            static_cast<std::size_t>(c.ramp_index) < g.tower->ramps.size()) {
-            const drift::Ramp& r = g.tower->ramps[static_cast<std::size_t>(c.ramp_index)];
+        if (const drift::ParkingTower* tw = g.parking_tower();
+            tw != nullptr && c.ramp_index >= 0 &&
+            static_cast<std::size_t>(c.ramp_index) < tw->ramps.size()) {
+            const drift::Ramp& r = tw->ramps[static_cast<std::size_t>(c.ramp_index)];
             pos_.x = std::clamp(pos_.x, static_cast<float>(r.min_x) + 0.35f,
                                 static_cast<float>(r.max_x) - 0.35f);
             pos_.z = std::clamp(pos_.z, static_cast<float>(-g.max_y) + 0.35f,

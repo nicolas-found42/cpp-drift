@@ -216,9 +216,9 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
         }
     };
     collect_floor_lights(garage, true);
-    if (garage.tower != nullptr) {
+    if (const drift::ParkingTower* tw_ptr = garage.parking_tower(); tw_ptr != nullptr) {
         // Include nearby ramp lights & adjacent floor lights when approaching or driving a ramp.
-        const drift::ParkingTower& tw = *garage.tower;
+        const drift::ParkingTower& tw = *tw_ptr;
         for (int df : {-1, 1}) {
             const int nf = car.floor_index + df;
             if (nf >= 0 && nf < drift::ParkingTower::kFloorCount) {

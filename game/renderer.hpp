@@ -116,6 +116,7 @@ private:
 
     MTL::Buffer* garage_buf_{nullptr};
     const drift::ParkingTower* uploaded_tower_{nullptr};
+    TowerDrawLayout garage_layout_{};
     MTL::Buffer* body_buf_{nullptr};
     MTL::Buffer* body_idx_{nullptr};
     MTL::Buffer* glass_buf_{nullptr};

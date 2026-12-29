@@ -1125,8 +1125,7 @@ struct DriftEnv {
             }
 
             const double now_pts = sc.total + sc.combo;
-            const bool combo_wiped =
-                (prev_combo > 0.0 && sc.combo == 0.0 && sc.total <= prev_total + 1e-9);
+            const bool combo_wiped = sc.combo_lost_to_impact;
             const bool hard_hit =
                 (prev_combo == 0.0 &&
                  sim.last_impact_impulse() >
@@ -1716,16 +1715,12 @@ int main(int argc, char** argv) {
                     ControlInput first = held;
                     held.shift = 0;
                     sub = (kAiControlSubsteps > 1) ? 1 : 0;
-                    const double pc = sim.score().combo;
-                    const double pt = sim.score().total;
                     sim.step(first);
-                    if (pc > 0.0 && sim.score().combo == 0.0 && sim.score().total <= pt + 1e-9) ++imp;
+                    if (sim.score().combo_lost_to_impact) ++imp;
                 } else {
                     if (++sub >= kAiControlSubsteps) sub = 0;
-                    const double pc = sim.score().combo;
-                    const double pt = sim.score().total;
                     sim.step(held);
-                    if (pc > 0.0 && sim.score().combo == 0.0 && sim.score().total <= pt + 1e-9) ++imp;
+                    if (sim.score().combo_lost_to_impact) ++imp;
                 }
                 fmask |= 1u << static_cast<unsigned>(std::clamp(sim.state().floor_index, 0, 15));
             }

@@ -25,6 +25,7 @@ struct DriftScore {
     bool near_pillar{false};  ///< drifting within kPillarClipGap of a fresh pillar ("PILLAR CLIP")
     bool scraping{false};     ///< touching a wall, pillar or barrier: the slide earns nothing
     bool circling{false};     ///< going in circles / donutting in the same zone: penalized
+    bool combo_lost_to_impact{false};  ///< true only on the tick a collision wipes a running combo
     int links{0};             ///< drifts chained into the running combo after the first
     int floor_changes{0};     ///< distinct new floors reached during the current drift chain
     double circle_penalty_rate{0.0};  ///< 0 = fresh line, 1 = full anti-circle penalty active
@@ -108,7 +109,7 @@ public:
 
     /// Active floor's layout (tracks the car automatically as it drives up/down vertical ramps).
     const Garage& garage() const noexcept;
-    const ParkingTower* tower() const noexcept { return garage_.tower.get(); }
+    const ParkingTower* tower() const noexcept { return garage_.parking_tower(); }
     const VehicleParams& params() const noexcept { return params_; }
     void set_diff(const DiffParams& diff) noexcept { params_.diff = diff; }
     void set_stability_assist(double amount) noexcept { params_.stability_assist = amount; }

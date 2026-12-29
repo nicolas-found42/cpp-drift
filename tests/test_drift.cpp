@@ -832,6 +832,27 @@ TEST_CASE(drift, continuous_circling_and_pillar_camping_are_penalized_while_tran
     CHECK(donut.circle_penalty_rate > 0.9);
     CHECK_MSG(donut.combo < peak_combo * 0.5,
               "circling failed to bleed combo (end %.1f vs peak %.1f)", donut.combo, peak_combo);
+    // Draining a positive combo all the way to zero via circling must NOT flag combo_lost_to_impact.
+    for (int t = 0; t < static_cast<int>(10.0 * Simulation::kHz) && donut.combo > 0.0; ++t) {
+        theta += omega * Simulation::kDt;
+        CarState c = make_rest_state(vp, {radius * std::cos(theta), radius * std::sin(theta)},
+                                     theta + kPi * 0.5 + 0.55);
+        const Vec2 tang{-std::sin(theta), std::cos(theta)};
+        c.vel = tang * (radius * omega);
+        c.yaw_rate = omega;
+        update_drift_score(donut, c, Simulation::kDt, false, 0.8, false, /*pillar_id=*/4);
+        CHECK(!donut.combo_lost_to_impact);
+    }
+    CHECK(donut.combo == 0.0);
+    // Whereas an actual collision wiping a positive combo MUST set combo_lost_to_impact.
+    DriftScore crash_sc{};
+    CarState slide = make_rest_state(vp, {0.0, 0.0}, 0.5);
+    slide.vel = {14.0, 0.0};
+    for (int t = 0; t < 120; ++t) update_drift_score(crash_sc, slide, Simulation::kDt, false);
+    REQUIRE(crash_sc.combo > 0.0);
+    update_drift_score(crash_sc, slide, Simulation::kDt, /*impact=*/true);
+    CHECK(crash_sc.combo == 0.0);
+    CHECK(crash_sc.combo_lost_to_impact);
 
     // Opposite-direction S-turn transitions sweeping across fresh concrete keep earning cleanly.
     DriftScore slalom{};

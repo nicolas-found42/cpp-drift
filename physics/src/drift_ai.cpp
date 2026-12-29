@@ -702,7 +702,7 @@ AiEvalMetrics evaluate_policy_headless(const PolicyWeights& weights, const Garag
         if (sc.near_pillar) ++clip_ticks;
         if (sc.circling) ++circle_ticks;
         if (sc.scraping) ++scrape_ticks;
-        if (prev_combo > 0.0 && sc.combo == 0.0 && sc.total <= m.banked_score + 1e-9) {
+        if (sc.combo_lost_to_impact) {
             ++m.impacts;
         } else if (prev_combo == 0.0 && sim.last_impact_impulse() > 0.0 &&
                    sim.last_impact_impulse() > params.mass * sim.garage().combo_crash_speed * 0.5) {

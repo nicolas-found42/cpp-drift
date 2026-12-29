@@ -50,6 +50,7 @@ void update_drift_score(DriftScore& sc, const CarState& s, double dt, bool impac
     const double beta_deg = std::abs(beta) * 180.0 / kPi;
     const double speed = length(s.vel);
     sc.angle_deg = (speed > 1.0 && s.gear > 0 && beta_deg < 135.0) ? beta_deg : 0.0;
+    sc.combo_lost_to_impact = false;
 
     // ---- Track spatial path (synthetic constant-CarState tests advance virtually along vel) ----
     if (!sc.has_track_pos) {
@@ -123,6 +124,7 @@ void update_drift_score(DriftScore& sc, const CarState& s, double dt, bool impac
     }
 
     if (impact) {
+        sc.combo_lost_to_impact = (sc.combo > 0.0);
         reset_combo_fields(sc);
         sc.drifting = false;
         sc.near_pillar = false;
@@ -319,8 +321,9 @@ Simulation::Simulation(const VehicleParams& params, Garage garage)
 }
 
 const Garage& Simulation::floor_layout(int floor_idx) const noexcept {
-    if (garage_.tower != nullptr && floor_idx != garage_.floor_index) {
-        return garage_.tower->floor(floor_idx);
+    if (const ParkingTower* tw = garage_.parking_tower();
+        tw != nullptr && floor_idx != garage_.floor_index) {
+        return tw->floor(floor_idx);
     }
     return garage_;
 }

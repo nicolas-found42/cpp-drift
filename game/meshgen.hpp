@@ -1,6 +1,7 @@
 // meshgen.hpp — geometry: the baked RX-7 wireframe, procedural wheels, the garage, decals.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -134,8 +135,34 @@ IndexedMesh build_car_body_indexed(const drift::VehicleParams& p);
 IndexedMesh build_car_glass_indexed(const drift::VehicleParams& p);
 IndexedMesh build_headlight_pod_indexed(bool right_side);
 
-/// The level's static world; builds the entire 7-story connected tower when `g.tower != nullptr`,
-/// or a single flat floor when `g.tower == nullptr`.
+struct MeshSlice {
+    std::uint32_t first{0};
+    std::uint32_t count{0};
+};
+
+struct TowerDrawLayout {
+    static constexpr int kMaxFloors = drift::ParkingTower::kFloorCount;
+    static constexpr int kMaxRamps = drift::ParkingTower::kFloorCount - 1;
+    std::array<MeshSlice, kMaxFloors> floors{};
+    std::array<float, kMaxFloors> floor_base_z{};
+    std::array<bool, kMaxFloors> floor_open_sides{};
+    std::array<MeshSlice, kMaxRamps> ramps{};
+    MeshSlice skyline{};
+    bool is_tower{false};
+
+    std::size_t visible_slices(const float cam_pos[4], std::uint32_t total_verts,
+                               std::array<MeshSlice, 16>& out) const noexcept;
+};
+
+struct TowerMesh {
+    std::vector<Vertex> verts;
+    TowerDrawLayout layout{};
+};
+
+/// The level's static world along with per-floor/ramp/skyline draw slices for exact visibility culling.
+TowerMesh build_garage_layout(const drift::Garage& g);
+/// The level's static world; builds the entire 7-story connected tower when `g.parking_tower() != nullptr`,
+/// or a single flat floor when `g.parking_tower() == nullptr`.
 std::vector<Vertex> build_garage(const drift::Garage& g);
 /// Builds a single floor's geometry at its `g.base_z` elevation (used by build_tower and tests).
 std::vector<Vertex> build_single_floor(const drift::Garage& g);

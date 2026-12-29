@@ -84,7 +84,11 @@ struct Garage {
     double slab_thickness{kFloorSlabThickness};
     int floor_index{0};                      ///< 0 = bottom (B2F) .. 6 = top (RF)
     bool connected_tower{false};             ///< true when part of the 7-floor connected tower
-    std::shared_ptr<const ParkingTower> tower;  ///< shared 7-floor structure (null on flat test pads)
+    std::shared_ptr<const ParkingTower> tower;  ///< owning handle on make_garage() copies (null on flat pads)
+    const ParkingTower* tower_ref{nullptr};     ///< non-owning backpointer on tower-owned floors (avoids cycle)
+    const ParkingTower* parking_tower() const noexcept {
+        return tower != nullptr ? tower.get() : tower_ref;
+    }
     std::vector<Obstacle> obstacles;
     std::vector<Wall> walls;
     std::vector<Marking> markings;

@@ -16,6 +16,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdio>
+#include <string_view>
 #include <vector>
 
 #include "effects.hpp"
@@ -36,7 +37,7 @@ namespace {
     X(Disable) X(DrawArrays) X(DrawElements) X(Enable) X(EnableVertexAttribArray) X(FramebufferRenderbuffer) \
     X(GenBuffers) X(GenFramebuffers) X(GenRenderbuffers) X(GenVertexArrays) X(GetError) \
     X(GetIntegerv) X(GetProgramInfoLog) X(GetProgramiv) X(GetShaderInfoLog) X(GetShaderiv) \
-    X(GetUniformBlockIndex) X(GetUniformLocation) X(LinkProgram) X(ReadPixels) \
+    X(GetString) X(GetUniformBlockIndex) X(GetUniformLocation) X(LinkProgram) X(ReadPixels) \
     X(RenderbufferStorage) X(RenderbufferStorageMultisample) X(ShaderSource) X(Uniform1f) \
     X(Uniform2f) X(UniformBlockBinding) X(UniformMatrix4fv) X(UseProgram) X(VertexAttribPointer) X(Viewport) \
     DRIFT_WEB_FUNCTIONS(X)
@@ -131,6 +132,7 @@ struct Renderer::Context {
     std::uint64_t errors{};
     Mesh garage{}, body{}, glass{}, shadow{};
     const drift::ParkingTower* uploaded_tower{};
+    TowerDrawLayout garage_layout{};
     std::array<Mesh, 2> pods{};
     std::array<Mesh, 4> wheels{}, calipers{};
 
@@ -195,6 +197,12 @@ struct Renderer::Context {
         gl.GetIntegerv(GL_MAX_SAMPLES, &max_samples);
         gl.GetIntegerv(GL_MAX_RENDERBUFFER_SIZE, &max_size);
         samples = max_samples >= 4 ? 4 : 1;
+#if defined(__EMSCRIPTEN__)
+        if (const auto* r = reinterpret_cast<const char*>(gl.GetString(GL_RENDERER));
+            r != nullptr && std::string_view(r).find("SwiftShader") != std::string_view::npos) {
+            samples = 1;
+        }
+#endif
 
         const std::string frame_source = std::string(kGlVersion) + kGlFrameBlock;
         scene = link(gl, frame_source + kGlSceneVertex, frame_source + kGlDialect +
@@ -250,8 +258,12 @@ struct Renderer::Context {
         gl.GenRenderbuffers(1, &resolved_color);
 #endif
 
-        garage = upload(build_garage(layout));
-        uploaded_tower = layout.tower.get();
+        {
+            const TowerMesh tm = build_garage_layout(layout);
+            garage = upload(tm.verts);
+            garage_layout = tm.layout;
+            uploaded_tower = layout.parking_tower();
+        }
         body = upload_indexed(build_car_body_indexed(car));
         glass = upload_indexed(build_car_glass_indexed(car));
         shadow = upload(build_shadow_quad(2.50f, 1.30f));
@@ -436,7 +448,19 @@ struct Renderer::Context {
         gl.BindBuffer(GL_UNIFORM_BUFFER, frame_buffer);
         gl.BufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(frame.frame), &frame.frame);
 
-        draw(garage, identity);
+        {
+            std::array<MeshSlice, 16> slices{};
+            const std::size_t n_slices = garage_layout.visible_slices(
+                frame.frame.camera_pos, static_cast<std::uint32_t>(garage.count), slices);
+            if (garage.vao != 0 && n_slices > 0) {
+                gl.BindVertexArray(garage.vao);
+                gl.UniformMatrix4fv(model, 1, GL_FALSE, identity.m);
+                for (std::size_t si = 0; si < n_slices; ++si) {
+                    gl.DrawArrays(GL_TRIANGLES, static_cast<GLint>(slices[si].first),
+                                  static_cast<GLsizei>(slices[si].count));
+                }
+            }
+        }
         draw(body, frame.car_body);
         for (std::size_t i = 0; i < pods.size(); ++i) draw(pods[i], frame.headlight_pods[i]);
         for (std::size_t i = 0; i < wheels.size(); ++i) {
@@ -652,11 +676,12 @@ void Renderer::shutdown() {
 }
 
 bool Renderer::set_garage(const drift::Garage& garage) {
-    if (garage.tower != nullptr && garage.tower.get() == context_->uploaded_tower &&
-        context_->garage.buffer != 0) {
+    const drift::ParkingTower* tw = garage.parking_tower();
+    if (tw != nullptr && tw == context_->uploaded_tower && context_->garage.buffer != 0) {
         return true;
     }
-    const Mesh mesh = context_->upload(build_garage(garage));
+    const TowerMesh tm = build_garage_layout(garage);
+    const Mesh mesh = context_->upload(tm.verts);
     if (!context_->check_error()) {
         context_->gl.DeleteVertexArrays(1, &mesh.vao);
         context_->gl.DeleteBuffers(1, &mesh.buffer);
@@ -665,7 +690,8 @@ bool Renderer::set_garage(const drift::Garage& garage) {
     context_->gl.DeleteVertexArrays(1, &context_->garage.vao);
     context_->gl.DeleteBuffers(1, &context_->garage.buffer);
     context_->garage = mesh;
-    context_->uploaded_tower = garage.tower.get();
+    context_->garage_layout = tm.layout;
+    context_->uploaded_tower = tw;
     return true;
 }
 

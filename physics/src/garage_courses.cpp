@@ -249,6 +249,7 @@ Garage make_garage(Level level) {
     const int idx = floor_index_for_level(level);
     Garage g = tower->floor(idx);
     g.tower = tower;
+    g.tower_ref = nullptr;  // callers own via `tower`, so `g.tower.reset()` detaches cleanly
     return g;
 }
 

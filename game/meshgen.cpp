@@ -1104,9 +1104,56 @@ void add_ramp_mesh(MeshBuilder& mb, const drift::Ramp& r, const drift::ParkingTo
 
 }  // namespace
 
+std::size_t TowerDrawLayout::visible_slices(const float cam_pos[4], std::uint32_t total_verts,
+                                            std::array<MeshSlice, 16>& out) const noexcept {
+    if (!is_tower || total_verts == 0) {
+        if (total_verts == 0) return 0;
+        out[0] = {0, total_verts};
+        return 1;
+    }
+    const float cx = cam_pos[0];
+    const float cy = cam_pos[1];
+    const float cz = cam_pos[2];
+    const float half_x = static_cast<float>(drift::kTowerHalfX);
+    const float half_y = static_cast<float>(drift::kTowerHalfY);
+    const float roof_z = floor_base_z[kMaxFloors - 1];
+    // Exterior or high-altitude overview cameras draw the full 7-story tower.
+    if (std::abs(cx) > half_x + 0.5f || std::abs(cz) > half_y + 0.5f || cy > roof_z + 3.5f ||
+        cy < floor_base_z[0] - 1.0f) {
+        out[0] = {0, total_verts};
+        return 1;
+    }
+
+    int cf = 0;
+    for (int f = 0; f < kMaxFloors; ++f) {
+        if (cy >= floor_base_z[static_cast<std::size_t>(f)] - 0.5f) cf = f;
+    }
+    const bool open_sides = floor_open_sides[static_cast<std::size_t>(cf)];
+    const bool near_ramp = std::abs(cx) >= 40.0f;
+    const int f_lo = (open_sides || near_ramp) ? std::max(0, cf - 1) : cf;
+    const int f_hi = (open_sides || near_ramp) ? std::min(kMaxFloors - 1, cf + 1) : cf;
+
+    std::size_t n = 0;
+    auto push = [&](MeshSlice s) {
+        if (s.count == 0) return;
+        // Coalesce contiguous slices to minimize draw calls.
+        if (n > 0 && out[n - 1].first + out[n - 1].count == s.first) {
+            out[n - 1].count += s.count;
+        } else if (n < out.size()) {
+            out[n++] = s;
+        }
+    };
+    for (int f = f_lo; f <= f_hi; ++f) push(floors[static_cast<std::size_t>(f)]);
+    for (int r = 0; r < kMaxRamps; ++r) {
+        if (r == cf - 1 || r == cf) push(ramps[static_cast<std::size_t>(r)]);
+    }
+    if (open_sides) push(skyline);
+    return n;
+}
+
 std::vector<Vertex> build_single_floor(const drift::Garage& g) {
     MeshBuilder mb;
-    const drift::ParkingTower* tower = g.tower.get();
+    const drift::ParkingTower* tower = g.parking_tower();
     if (g.open_air) {
         build_open_deck_into(mb, g, tower, true);
     } else if (g.level == drift::Level::TokyoB2) {
@@ -1117,11 +1164,15 @@ std::vector<Vertex> build_single_floor(const drift::Garage& g) {
     return mb.verts;
 }
 
-std::vector<Vertex> build_tower(const drift::ParkingTower& tower) {
+TowerMesh build_tower_mesh(const drift::ParkingTower& tower) {
+    TowerMesh tm{};
     MeshBuilder mb;
-    mb.verts.reserve(140'000);
+    mb.verts.reserve(190'000);
+    tm.layout.is_tower = true;
     for (int f = 0; f < drift::ParkingTower::kFloorCount; ++f) {
+        const auto fi = static_cast<std::size_t>(f);
         const drift::Garage& fl = tower.floor(f);
+        const auto start = static_cast<std::uint32_t>(mb.verts.size());
         if (fl.open_air) {
             build_open_deck_into(mb, fl, &tower, false);
         } else if (fl.level == drift::Level::TokyoB2) {
@@ -1129,24 +1180,47 @@ std::vector<Vertex> build_tower(const drift::ParkingTower& tower) {
         } else {
             build_covered_floor_into(mb, fl, &tower, false);
         }
+        tm.layout.floors[fi] = {start, static_cast<std::uint32_t>(mb.verts.size()) - start};
+        tm.layout.floor_base_z[fi] = static_cast<float>(fl.base_z);
+        tm.layout.floor_open_sides[fi] = fl.open_air || fl.parapet_height > 0.0;
     }
-    for (const drift::Ramp& r : tower.ramps) {
-        add_ramp_mesh(mb, r, tower);
+    for (std::size_t ri = 0; ri < tower.ramps.size() && ri < TowerDrawLayout::kMaxRamps; ++ri) {
+        const auto start = static_cast<std::uint32_t>(mb.verts.size());
+        add_ramp_mesh(mb, tower.ramps[ri], tower);
+        tm.layout.ramps[ri] = {start, static_cast<std::uint32_t>(mb.verts.size()) - start};
     }
     // Single shared Tokyo night skyline + sky dome surrounding all 7 stories up through the Roof Deck.
-    add_night_skyline(mb, 148.0f,
-                      static_cast<float>(tower.floor(drift::ParkingTower::kFloorCount - 1).base_z));
-    return mb.verts;
+    {
+        const auto start = static_cast<std::uint32_t>(mb.verts.size());
+        add_night_skyline(mb, 148.0f,
+                          static_cast<float>(tower.floor(drift::ParkingTower::kFloorCount - 1).base_z));
+        tm.layout.skyline = {start, static_cast<std::uint32_t>(mb.verts.size()) - start};
+    }
+    tm.verts = std::move(mb.verts);
+    return tm;
+}
+
+std::vector<Vertex> build_tower(const drift::ParkingTower& tower) {
+    return build_tower_mesh(tower).verts;
+}
+
+TowerMesh build_garage_layout(const drift::Garage& g) {
+    if (const drift::ParkingTower* tw = g.parking_tower(); tw != nullptr) {
+        return build_tower_mesh(*tw);
+    }
+    TowerMesh tm{};
+    tm.verts = build_single_floor(g);
+    tm.layout.is_tower = false;
+    return tm;
 }
 
 std::vector<Vertex> build_garage(const drift::Garage& g) {
-    if (g.tower != nullptr) return build_tower(*g.tower);
-    return build_single_floor(g);
+    return build_garage_layout(g).verts;
 }
 
 std::vector<Vertex> build_open_deck(const drift::Garage& g) {
     MeshBuilder mb;
-    build_open_deck_into(mb, g, g.tower.get(), true);
+    build_open_deck_into(mb, g, g.parking_tower(), true);
     return mb.verts;
 }
 

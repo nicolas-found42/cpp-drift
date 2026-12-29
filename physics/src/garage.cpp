@@ -458,6 +458,7 @@ std::shared_ptr<const ParkingTower> shared_parking_tower() {
 
         for (Garage& fl : t->floors) {
             fl.connected_tower = true;
+            fl.tower_ref = t.get();
             attach_ramps_to_floor(fl, t->ramps);
         }
         return std::const_pointer_cast<const ParkingTower>(t);
