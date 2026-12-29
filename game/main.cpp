@@ -359,6 +359,9 @@ int run_headless_capture(const std::string& out_dir) {
     const V3 sp = gfx::from_plan(spawn_car.pos.x, spawn_car.pos.y, 0.0f);
     gfx::HudBatch hud;
     gfx::HudState hs{};
+    hs.floor_code = drift::floor_code(sim.garage().level);
+    hs.load_ref_n = sim.params().mass * 9.81 / 4.0;
+    fill_telemetry(hs, spawn_car);
     hs.rpm = spawn_car.engine_rpm;
     hs.boost = spawn_car.boost;
     hs.redline = sim.params().engine.redline_rpm;
@@ -657,6 +660,10 @@ int run_headless_capture(const std::string& out_dir) {
                  {rview.at(1, 0), rview.at(1, 1), rview.at(1, 2)});
     gfx::HudBatch hud_deck;
     gfx::HudState hdk = hs;
+    fill_telemetry(hdk, rc);
+    hdk.accel_lat_g = rc.accel_lat / 9.81;
+    hdk.accel_long_g = rc.accel_long / 9.81;
+    hdk.floor_code = drift::floor_code(sim.garage().level);
     hdk.level_name = drift::level_name(sim.garage().level);
     hdk.speed_kmh = drift::length(rc.vel) * 3.6;
     hdk.rpm = rc.engine_rpm;
@@ -692,7 +699,9 @@ int run_headless_capture(const std::string& out_dir) {
         state.redline = sim.params().engine.redline_rpm;
         state.gear = sim.state().gear;
         state.physics_hz = static_cast<int>(drift::Simulation::kHz);
+        state.load_ref_n = hs.load_ref_n;
         fill_telemetry(state, sim.state());
+        state.floor_code = drift::floor_code(level);
         state.level_name = drift::level_name(level);
         state.camera_name = course_camera.name();
         gfx::HudBatch overlay;
@@ -714,6 +723,8 @@ int run_headless_capture(const std::string& out_dir) {
         CameraRig ramp_cam;
         ramp_cam.update(0.01f, rc_state, sim.garage());
         gfx::HudState rstate;
+        rstate.load_ref_n = hs.load_ref_n;
+        fill_telemetry(rstate, rc_state);
         rstate.speed_kmh = drift::length(rc_state.vel) * 3.6;
         rstate.rpm = 6200.0;
         rstate.gear = 2;
@@ -922,6 +933,8 @@ int run_game(const app::Options& options) {
                                e.window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED) {
                         size_dirty = true;
                     }
+                    if (e.window.event == SDL_WINDOWEVENT_LEAVE || e.window.event == SDL_WINDOWEVENT_FOCUS_LOST)
+                        hud_state.hovered = gfx::HudButton::None;
                     if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
                         // Keys held while focus leaves never send their key-up: drop them, and
                         // let the clock forget the time spent away.
@@ -930,8 +943,10 @@ int run_game(const app::Options& options) {
                         clock.reset();
                     }
                     break;
+                case SDL_MOUSEMOTION:
                 case SDL_MOUSEBUTTONDOWN: {
-                    if (e.button.button != SDL_BUTTON_LEFT) break;
+                    const bool motion = e.type == SDL_MOUSEMOTION;
+                    if (!hud_layout || (!motion && e.button.button != SDL_BUTTON_LEFT)) break;
                     int ww = 0;
                     int wh = 0;
                     int pw = 0;
@@ -939,17 +954,22 @@ int run_game(const app::Options& options) {
                     SDL_GetWindowSize(window, &ww, &wh);
                     gfx::Renderer::drawable_size(window, &pw, &ph);
                     if (ww <= 0 || wh <= 0) break;
-                    // Clicks arrive in window points; the HUD is laid out in drawable pixels.
-                    const float px = static_cast<float>(e.button.x) * static_cast<float>(pw) / static_cast<float>(ww);
-                    const float py = static_cast<float>(e.button.y) * static_cast<float>(ph) / static_cast<float>(wh);
-                    if (hud_layout != nullptr) {
-                        switch (gfx::hud_hit(*hud_layout, px, py)) {
-                            case gfx::HudButton::Mute: audio.toggle_mute(); break;
-                            case gfx::HudButton::Reset: reset_run(); break;
-                            case gfx::HudButton::Pause: paused = !paused; break;
-                            case gfx::HudButton::Camera: camera.cycle(); break;
-                            default: break;
-                        }
+                    // SDL gives window points. The HUD uses drawable pixels.
+                    const float x = static_cast<float>(motion ? e.motion.x : e.button.x);
+                    const float y = static_cast<float>(motion ? e.motion.y : e.button.y);
+                    const float px = x * static_cast<float>(pw) / static_cast<float>(ww);
+                    const float py = y * static_cast<float>(ph) / static_cast<float>(wh);
+                    hud_state.hovered = gfx::hud_hit(*hud_layout, px, py);
+                    if (motion) break;
+                    switch (hud_state.hovered) {
+                        case gfx::HudButton::Mute: audio.toggle_mute(); break;
+                        case gfx::HudButton::Reset: reset_run(); break;
+                        case gfx::HudButton::Pause: paused = !paused; break;
+                        case gfx::HudButton::Camera: camera.cycle(); break;
+                        case gfx::HudButton::NextFloor: switch_level(); break;
+                        case gfx::HudButton::Controls: hud_state.show_help = !hud_state.show_help; break;
+                        case gfx::HudButton::Telemetry: hud_state.show_telemetry = !hud_state.show_telemetry; break;
+                        case gfx::HudButton::None: break;
                     }
                     break;
                 }
@@ -1222,6 +1242,7 @@ int run_game(const app::Options& options) {
             hud_state.physics_hz = static_cast<int>(drift::Simulation::kHz);
             hud_state.muted = audio.muted();
             hud_state.audio_available = audio.is_open();
+            if (hud_state.paused != paused) hud_state.hovered = gfx::HudButton::None;
             hud_state.paused = paused;
             hud_state.controller = options.ai || pad.get() != nullptr;
             hud_state.impact_flash = impact_flash;

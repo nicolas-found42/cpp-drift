@@ -12,26 +12,21 @@ namespace gfx {
 
 namespace {
 
-// ---------------------------------------------------------------------------------------------
-// Palette — Tokyo bayside instrument shop, late 1990s: warm bone ink, signal vermilion,
-// anodized graphite plates and a single cold teal for clean telemetry.
-// ---------------------------------------------------------------------------------------------
-constexpr Rgba kWhite{0.95f, 0.93f, 0.89f, 1.0f};
-constexpr Rgba kInk{0.035f, 0.043f, 0.039f, 1.0f};
-constexpr Rgba kAccent{1.0f, 0.36f, 0.14f, 1.0f};
-constexpr Rgba kSand{0.93f, 0.76f, 0.48f, 0.95f};
-// Semantically shared warning colours (the HUD tests pin these exact values).
+// Sign paint, instrument faces and the printed parking slip. Colours are sRGB.
+using hud_atlas::Face;
+constexpr Rgba kWhite{0.98f, 0.97f, 0.92f, 1.0f};
+constexpr Rgba kInk{0.078f, 0.086f, 0.09f, 1.0f};
+constexpr Rgba kYellow{1.0f, 0.78f, 0.12f, 1.0f};
+constexpr Rgba kPaper{0.99f, 0.96f, 0.86f, 1.0f};
 constexpr Rgba kAmber{1.0f, 0.70f, 0.12f, 1.0f};
 constexpr Rgba kRed{1.0f, 0.18f, 0.12f, 1.0f};
-constexpr Rgba kCyan{0.42f, 0.80f, 0.73f, 1.0f};
+constexpr Rgba kCyan{0.42f, 0.84f, 0.77f, 1.0f};
 constexpr Rgba kGreen{0.42f, 0.86f, 0.46f, 1.0f};
-constexpr Rgba kDim{0.56f, 0.58f, 0.54f, 1.0f};
-constexpr Rgba kFaint{0.56f, 0.58f, 0.54f, 0.58f};
-constexpr Rgba kPlate{0.026f, 0.033f, 0.030f, 0.86f};
-constexpr Rgba kPlateSoft{0.030f, 0.038f, 0.035f, 0.70f};
-constexpr Rgba kTrack{0.95f, 0.93f, 0.89f, 0.14f};
-constexpr Rgba kHair{0.95f, 0.93f, 0.89f, 0.20f};
-constexpr Rgba kAccentSoft{1.0f, 0.36f, 0.14f, 0.30f};
+constexpr Rgba kDim{0.74f, 0.76f, 0.75f, 1.0f};
+constexpr Rgba kPlate{0.058f, 0.070f, 0.082f, 0.96f};
+constexpr Rgba kSwitch{0.105f, 0.12f, 0.13f, 0.96f};
+constexpr Rgba kTrack{0.25f, 0.27f, 0.28f, 1.0f};
+constexpr Rgba kHair{0.39f, 0.41f, 0.41f, 1.0f};
 
 constexpr float kPi = 3.14159265358979323846f;
 
@@ -130,63 +125,28 @@ std::string_view japanese_course(std::string_view level) noexcept {
     return {};
 }
 
+// Auxiliary indications sit below the location sign. Keep their order stable as
+// individual switches change, even when there's only room for a one-line sign.
 struct StatusLine {
-    std::string text;
+    std::string_view text;
     Rgba colour;
 };
 
-constexpr float kStatusPxMul = 6.2f;
-constexpr float kStatusTrackMul = 0.45f;
-constexpr float kStatusStepMul = 9.2f;
-constexpr float kFpsPxMul = 5.2f;
-
-std::vector<StatusLine> static_status_lines(const HudState& s, bool compact) {
-    std::vector<StatusLine> out;
-    out.reserve(8);
-    const std::string_view cam = safe_sv(s.camera_name);
-    const std::string_view lvl_raw = safe_sv(s.level_name);
-    const std::string_view fcode = safe_sv(s.floor_code);
-    std::string lvl_owned;
-    if (!lvl_raw.empty()) {
-        if (!fcode.empty()) {
-            lvl_owned.append(fcode).append(" ").append(lvl_raw);
-        } else {
-            lvl_owned.assign(lvl_raw);
-        }
-    }
-    const std::string_view lvl = lvl_owned;
-    if (compact && !lvl.empty()) {
-        std::string line;
-        line.reserve(4 + cam.size() + 2 + lvl.size());
-        line.append("CAM ").append(cam).append("  ").append(lvl);
-        out.push_back({std::move(line), kDim});
-    } else {
-        std::string line;
-        line.reserve(4 + cam.size());
-        line.append("CAM ").append(cam);
-        out.push_back({std::move(line), kDim});
-    }
-    if (!lvl.empty() && !compact) out.push_back({std::string(lvl), kWhite});
-    if (s.on_ramp && !compact) out.push_back({"ON RAMP", kCyan});
-    for (const char* name : {s.paint_name, s.diff_name, s.engine_map_name}) {
-        if (name != nullptr && name[0] != '\0') out.push_back({name, kDim});
-    }
-    if (s.assist) out.push_back({"ASSIST ON (X)", kCyan});
-    if (!s.audio_available) {
-        out.push_back({"AUDIO OFF", kRed});
-    } else if (s.muted) {
-        out.push_back({"MUTED (M)", kRed});
-    }
-    if (s.controller) out.push_back({"PAD", kCyan});
-    return out;
+auto indicators(const HudState& s) {
+    return std::array<StatusLine, 4>{{
+        {s.on_ramp ? "ON RAMP" : "", kYellow},
+        {s.assist ? "ASSIST ON" : "", kCyan},
+        {s.controller ? "GAMEPAD" : "", kDim},
+        {!s.audio_available ? "AUDIO OFF" : (s.muted ? "MUTED" : ""), kRed},
+    }};
 }
 
 const char* button_label(HudButton b, const HudState& s) {
     switch (b) {
-        case HudButton::Mute: return s.muted ? "UNMUTE" : "MUTE";
-        case HudButton::Reset: return "RESET";
-        case HudButton::Pause: return s.paused ? "RESUME" : "PAUSE";
-        case HudButton::Camera: return "CAMERA";
+        case HudButton::Mute: return s.muted ? "Unmute" : "Mute";
+        case HudButton::Reset: return "Reset";
+        case HudButton::Pause: return s.paused ? "Resume" : "Pause";
+        case HudButton::Camera: return "Camera";
         default: return "";
     }
 }
@@ -274,136 +234,78 @@ float text_width_impl(std::string_view s, float px, float tracking, hud_atlas::F
 // ---------------------------------------------------------------------------------------------
 // Layout geometry
 // ---------------------------------------------------------------------------------------------
-struct TachGeom {
-    float cx, cy, R, left_w;
+constexpr float kDialRadius = 47.0f;
+constexpr float kStart = 140.0f * kPi / 180.0f;
+constexpr float kSweep = 260.0f * kPi / 180.0f;
+
+struct Dial {
+    float x, y, radius;
 };
 
-TachGeom tach_geom(const HudLayout& L) {
-    const float lw = std::floor(0.43f * L.tach.w);
-    const float rw = L.tach.w - lw;
-    const float R = std::min(rw * 0.40f, L.tach.h * 0.40f);
-    return {L.tach.x + lw + 0.5f * rw, L.tach.y + 0.47f * L.tach.h, R, lw};
+Dial dial(const HudLayout& l) {
+    const float radius = kDialRadius * l.u;
+    return {l.tach.x + l.tach.w - radius, l.tach.y + radius, radius};
 }
 
-struct TelemetryGeom {
-    float x0, x1, load_x, bar_x, bar_w, slip_x, rows_y, footer_y;
-};
-
-TelemetryGeom telemetry_geom(const HudLayout& L) {
-    const float u = L.u;
-    const float x0 = L.telemetry.x + 5.0f * u;
-    const float x1 = L.telemetry.x + L.telemetry.w - 5.0f * u;
-    const float load_x = x0 + 13.0f * u;
-    const float bar_x = x0 + 32.0f * u;
-    const float bar_w = std::min(70.0f * u, std::max(10.0f * u, x1 - bar_x - 20.0f * u));
-    return {x0, x1, load_x, bar_x, bar_w, x1, L.telemetry.y + 25.5f * u,
-            L.telemetry.y + L.telemetry.h - 20.5f * u};
-}
-
-void compute_static_layout(HudLayout& L, const HudState& s, std::uint32_t w, std::uint32_t h) {
-    L = HudLayout{};
+void compute_static_layout(HudLayout& l, const HudState& s, std::uint32_t w, std::uint32_t h) {
+    l = {};
     if (w == 0 || h == 0) return;
     const float W = static_cast<float>(w);
     const float H = static_cast<float>(h);
-    const float u = static_cast<float>(hud_scale(w, h));
-    const float m = 8.0f * u;
-    L.u = u;
-    L.m = m;
+    const float u = hud_scale(w, h);
+    const bool compact = W < 445.0f * u || H < 260.0f * u;
+    const float m = std::round((compact ? 6.0f : 10.0f) * u);
+    l.u = u;
+    l.m = m;
 
-    // ---- left column: identity header, score plate, slim utility row, telemetry ---------------
-    const float pw = std::clamp(0.255f * W, 100.0f * u, 172.0f * u);
-    const float score_y = m + 25.0f * u;
-    const float score_h = 78.0f * u;
-    L.score = {m, score_y, pw, score_h};
-    const float pad = 6.0f * u;
-    L.slip = {m + pad, score_y + 48.0f * u, pw - 2.0f * pad, 2.5f * u};
-
-    const float bgap = 1.75f * u;
-    const float btn_w = (pw - 3.0f * bgap) / 4.0f;
-    const float btn_y = score_y + score_h + 4.0f * u;
-    const float btn_h = 15.0f * u;
-    for (std::size_t i = 0; i < L.buttons.size(); ++i) {
-        L.buttons[i] = {m + static_cast<float>(i) * (btn_w + bgap), btn_y, btn_w, btn_h};
-    }
-    const float buttons_bottom = btn_y + btn_h;
-
-    // ---- bottom-right instrument cluster -------------------------------------------------------
-    const float tach_w = std::clamp(0.27f * W, 124.0f * u, 176.0f * u);
-    const float tach_h = std::clamp(tach_w * 0.54f, 70.0f * u, 98.0f * u);
-    L.tach = {W - m - tach_w, H - m - tach_h, tach_w, tach_h};
-
-    // ---- top-right session metadata ------------------------------------------------------------
-    char fps_buf[64];
-    const std::string_view fps_sv = format_fps_line(fps_buf, s.fps, s.physics_hz);
-    const float fps_w = text_width_impl(fps_sv, kFpsPxMul * u, 0.0f, hud_atlas::Face::Mono);
-    const float stat_px = kStatusPxMul * u;
-    const float stat_track = kStatusTrackMul * u;
-    const float stat_step = kStatusStepMul * u;
-    for (const bool compact : {false, true}) {
-        const std::vector<StatusLine> lines = static_status_lines(s, compact);
-        float sw = fps_w;
-        for (const StatusLine& l : lines) {
-            sw = std::max(sw, text_width_impl(l.text, stat_px, stat_track, hud_atlas::Face::Display));
-        }
-        const std::size_t total_lines = lines.size() + 1;
-        const float sh = static_cast<float>(total_lines) * stat_step + 4.0f * u;
-        L.status = {W - m - sw - 2.0f * u, m - 2.0f * u, sw + 4.0f * u, sh};
-        L.status_compact = compact;
-        const bool tight = W < 440.0f * u;
-        if (!tight && !L.status.overlaps(L.tach)) break;
+    const float width = (compact ? 128.0f : 152.0f) * u;
+    l.score = {m, m, width, 60.0f * u};
+    l.slip = {m + 6.0f * u, m + 48.0f * u, width - 49.0f * u, 4.0f * u};
+    const float gap = 1.5f * u;
+    const float bw = (width - 3.0f * gap) * 0.25f;
+    const float by = m + l.score.h + gap;
+    for (std::size_t i = 0; i < l.buttons.size(); ++i) {
+        l.buttons[i] = {m + static_cast<float>(i) * (bw + gap), by, bw, 17.0f * u};
     }
 
-    // ---- chassis/G strip above the cluster ------------------------------------------------------
-    float left_right = L.score.x + L.score.w;
-    if (s.show_telemetry) {
-        L.telemetry = {m, buttons_bottom + 4.0f * u, pw, 92.0f * u};
-        left_right = std::max(left_right, L.telemetry.x + L.telemetry.w);
+    const bool course = !safe_sv(s.level_name).empty();
+    l.status_compact = compact;
+    const float sw = (compact ? (course ? 130.0f : 85.0f) : 146.0f) * u;
+    float sh = (compact ? 18.0f : (course ? 53.0f : 22.0f)) * u;
+    for (const auto& line : indicators(s)) {
+        if (!line.text.empty()) sh += 11.0f * u;
     }
-    const float chassis_h = 34.0f * u;
-    const HudRect chassis{L.tach.x, L.tach.y - 4.0f * u - chassis_h, L.tach.w, chassis_h};
-    if (!chassis.overlaps(L.status) && chassis.y >= m && chassis.x >= left_right + 4.0f * u) {
-        L.chassis = chassis;
-    }
-    const float right_left = L.chassis.visible() ? std::min(L.tach.x, L.chassis.x) : L.tach.x;
+    l.status = {W - m - sw, m, sw, sh};
 
-    // ---- controls card (bottom-left) ------------------------------------------------------------
-    if (s.show_help) {
-        const float help_w = std::min(238.0f * u, std::max(40.0f * u, right_left - 4.0f * u - m));
-        const float help_h = 54.0f * u;
-        const HudRect help{m, H - m - help_h, help_w, help_h};
-        const float left_bottom = s.show_telemetry ? L.telemetry.y + L.telemetry.h : buttons_bottom;
-        bool clear = help.y > left_bottom + 6.0f * u;
-        for (const HudRect& r : {L.status, L.chassis, L.tach, L.telemetry}) {
-            clear = clear && !help.overlaps(r);
-        }
-        if (clear) {
-            L.help = help;
-            L.help_lines = {
-                "CONTROLS / 操作",
-                "W/S  THROTTLE / BRAKE",
-                "A/D  STEER",
-                "Q/E  SHIFT",
-                "R RESET  C CAMERA  V DIFF  B MAP  G TELEMETRY  H HIDE  P PAUSE",
-            };
-        }
+    const float tw = 176.0f * u;
+    const float th = 2.0f * kDialRadius * u;
+    l.tach = {W - m - tw, H - m - th, tw, th};
+    l.chassis = {l.tach.x, l.tach.y + 64.0f * u, 81.0f * u, 24.0f * u};
+
+    const float top = by + 21.0f * u;
+    const HudRect table{m, top, width, 93.0f * u};
+    // On short windows give an explicit request for controls priority over telemetry.
+    const float controls_h = 89.0f * u;
+    const float reserve = s.show_help ? controls_h + 3 * u : 0;
+    if (s.show_telemetry && table.y + table.h + reserve <= H - m && !table.overlaps(l.tach)) {
+        l.telemetry = table;
     }
 
-    // ---- pause card -----------------------------------------------------------------------------
+    // The driving key strip fits beside the dial. H opens the full reference.
+    const float available = l.tach.x - m - 5.0f * u;
+    const float bottom = l.telemetry.visible() ? table.y + table.h : top;
+    const bool expanded = s.show_help && H - m - bottom >= controls_h;
+    const float help_w = std::min(available, (expanded ? 255.0f : 217.0f) * u);
+    const float help_h = expanded ? controls_h : 18.0f * u;
+    if (help_w >= 90.0f * u && H - m - help_h >= bottom && (!s.show_help || expanded)) {
+        l.help = {m, H - m - help_h, help_w, help_h};
+    }
+
     if (s.paused) {
-        const float pause_w = std::min(W - 2.0f * m, 340.0f * u);
-        const float pause_h = std::min(H - 2.0f * m, 156.0f * u);
-        L.pause = {std::floor(0.5f * (W - pause_w)), std::floor(0.5f * (H - pause_h)), pause_w, pause_h};
+        const float pw = std::min(W - 2.0f * m, 334.0f * u);
+        const float ph = std::min(H - 2.0f * m, 168.0f * u);
+        l.pause = {std::floor((W - pw) * 0.5f), std::floor((H - ph) * 0.5f), pw, ph};
     }
-
-    // Keep telemetry visible only if it is entirely on screen and clear of the fixed panels.
-    if (L.telemetry.visible()) {
-        bool ok = L.telemetry.y + L.telemetry.h <= H - m + 0.5f && L.telemetry.x >= 0.0f;
-        for (const HudRect& r : {L.score, L.status, L.chassis, L.tach}) {
-            ok = ok && !L.telemetry.overlaps(r);
-        }
-        if (!ok) L.telemetry = HudRect{};
-    }
-    (void)telemetry_geom;
 }
 
 void update_banner_layout(HudLayout& L, const HudState& s, std::uint32_t w, std::uint32_t h) {
@@ -429,11 +331,8 @@ void update_banner_layout(HudLayout& L, const HudState& s, std::uint32_t w, std:
         title_sv = s.zigzagging
                        ? "ZIG-ZAG!"
                        : (s.circling ? "CIRCLING!"
-                                     : (s.near_pillar ? "PILLAR CLIP!"
-                                                      : (s.scraping ? "SCRAPING" : "DRIFT!")));
-        colour = (s.zigzagging || s.circling)
-                     ? kRed
-                     : (s.near_pillar ? kCyan : (s.scraping ? kRed : kAmber));
+                                     : (s.near_pillar ? "PILLAR CLIP!" : (s.scraping ? "SCRAPING" : "DRIFT!")));
+        colour = (s.zigzagging || s.circling) ? kRed : (s.near_pillar ? kCyan : (s.scraping ? kRed : kAmber));
     } else if (s.combo > 0.0) {
         title_sv = "LINK IT";
         colour = kDim;
@@ -442,7 +341,7 @@ void update_banner_layout(HudLayout& L, const HudState& s, std::uint32_t w, std:
         *p++ = '+';
         p = append_with_commas(p, s.banked);
         title_sv = {title_buf, static_cast<std::size_t>(p - title_buf)};
-        colour = kAccent;
+        colour = kYellow;
         line_sv = "BANKED";
     }
     if (s.impact_flash <= 0.5 && s.combo > 0.0) {
@@ -483,56 +382,25 @@ void update_banner_layout(HudLayout& L, const HudState& s, std::uint32_t w, std:
     const float gap_l = left_right + 4.0f * u;
     const float gap_r = L.status.x - 4.0f * u;
 
-    const float line_px = 7.2f * u;
-    const float line_track = 0.35f * u;
-    float line_w = text_width_impl(line_sv, line_px, line_track, hud_atlas::Face::Display);
-    // On tight windows with telemetry open, compact "LINKED" to "L" before hiding the banner.
-    if (s.impact_flash <= 0.5 && s.combo > 0.0 && s.links > 0 && s.floor_changes > 0 &&
-        line_w + 6.0f * u > gap_r - gap_l) {
-        char* p = line_buf;
-        *p++ = '+';
-        p = append_with_commas(p, s.combo);
-        p = append_sv(p, " X");
-        p = append_fixed1(p, static_cast<std::size_t>(line_buf + sizeof(line_buf) - p), s.multiplier);
-        p = append_sv(p, " ");
-        p = append_ull(p, static_cast<unsigned long long>(s.links));
-        p = append_sv(p, "L +");
-        p = append_ull(p, static_cast<unsigned long long>(s.floor_changes));
-        p = append_sv(p, "F");
-        line_sv = {line_buf, static_cast<std::size_t>(p - line_buf)};
-        L.banner_line.assign(line_sv.data(), line_sv.size());
-        line_w = text_width_impl(line_sv, line_px, line_track, hud_atlas::Face::Display);
-    }
-
-    for (const float mul : {24.0f, 19.0f, 14.0f}) {
-        const float title_px = mul * u;
-        const float line_extra = line_sv.empty() ? 0.0f : 2.5f * u + line_px * 1.05f;
-        const float title_w = text_width_impl(title_sv, title_px, 0.0f, hud_atlas::Face::Display);
-        const float tw = std::max(title_w, line_w);
-        const float bw = tw + 16.0f * u;
-        const float bh = title_px * 0.92f + line_extra + 5.0f * u;
-        const float centered_x = std::floor(0.5f * (W - bw));
-        const float rx = (gap_r - gap_l >= bw) ? std::clamp(centered_x, gap_l, gap_r - bw) : centered_x;
-        const HudRect r{rx, std::floor(0.19f * H), bw, bh};
-        bool ok = r.x >= gap_l && r.x + r.w <= gap_r && r.y + r.h <= H - m;
-        for (const HudRect& o : {L.help, L.chassis, L.tach, L.score, L.buttons[0], L.buttons[1],
-                                 L.buttons[2], L.buttons[3], L.status, L.telemetry}) {
-            ok = ok && !r.overlaps(o);
-        }
-        if (ok) {
-            L.banner = r;
-            L.banner_scale = title_px;
-            L.banner_line_scale = line_px;
-            break;
-        }
-    }
+    // At small widths the detail line yields to the headline. The live score and
+    // multiplier remain available at the left even when only the headline fits.
+    const float room = gap_r - gap_l;
+    if (room < 52.0f * u) return;
+    const float title_width = text_width_impl(title_sv, 1, 0, Face::Display);
+    const float sc = std::min(20.0f * u, (room - 16.0f * u) / title_width);
+    if (sc < 9.0f * u) return;
+    const float line_width = text_width_impl(line_sv, 1, 0, Face::Display);
+    const float detail = line_sv.empty() ? 0.0f : std::min(9.0f * u, (room - 12.0f * u) / line_width);
+    L.banner_scale = sc;
+    L.banner_line_scale = detail >= 7.0f * u ? detail : 0.0f;
+    const float bw = std::max(sc * title_width + 16.0f * u, line_width * L.banner_line_scale + 12.0f * u);
+    const float bh = sc + 5.0f * u + (L.banner_line_scale > 0 ? 15.0f * u : 0.0f);
+    const float x = std::clamp((W - bw) * 0.5f, gap_l, std::max(gap_l, gap_r - bw));
+    L.banner = {x, m + 0.04f * H, bw, bh};
 }
 
-void arc_band(HudBatch& b, float cx, float cy, float ri, float ro, float a0, float a1, int segments,
-              Rgba c) {
+void arc_band(HudBatch& b, float cx, float cy, float ri, float ro, float a0, float a1, int segments, Rgba c) {
     if (segments <= 0 || ro <= ri) return;
-    const float white_u = hud_atlas::kWhiteU;
-    const float white_v = hud_atlas::kWhiteV;
     for (int i = 0; i < segments; ++i) {
         const float t0 = static_cast<float>(i) / static_cast<float>(segments);
         const float t1 = static_cast<float>(i + 1) / static_cast<float>(segments);
@@ -540,22 +408,18 @@ void arc_band(HudBatch& b, float cx, float cy, float ri, float ro, float a0, flo
         const float b1 = a0 + (a1 - a0) * t1;
         const float c0 = std::cos(b0), s0 = std::sin(b0);
         const float c1 = std::cos(b1), s1 = std::sin(b1);
-        b.quad_uv(cx + c0 * ri, cy + s0 * ri, cx + c0 * ro, cy + s0 * ro,
-                  cx + c1 * ro, cy + s1 * ro, cx + c1 * ri, cy + s1 * ri,
-                  white_u, white_v, white_u, white_v, c, 0.0f);
+        b.quad(cx + c0 * ri, cy + s0 * ri, cx + c0 * ro, cy + s0 * ro, cx + c1 * ro, cy + s1 * ro, cx + c1 * ri,
+               cy + s1 * ri, c);
     }
 }
 
 void circle_fill(HudBatch& b, float cx, float cy, float r, Rgba c, int segments = 16) {
     if (r <= 0.0f) return;
-    const float white_u = hud_atlas::kWhiteU;
-    const float white_v = hud_atlas::kWhiteV;
     for (int i = 0; i < segments; ++i) {
         const float a0 = 2.0f * kPi * static_cast<float>(i) / static_cast<float>(segments);
         const float a1 = 2.0f * kPi * static_cast<float>(i + 1) / static_cast<float>(segments);
-        b.triangle_uv(cx, cy, cx + std::cos(a0) * r, cy + std::sin(a0) * r,
-                      cx + std::cos(a1) * r, cy + std::sin(a1) * r, white_u, white_v, white_u,
-                      white_v, white_u, white_v, c, 0.0f);
+        b.triangle(cx, cy, cx + std::cos(a0) * r, cy + std::sin(a0) * r, cx + std::cos(a1) * r,
+                   cy + std::sin(a1) * r, c);
     }
 }
 
@@ -575,8 +439,8 @@ float draw_text_right(HudBatch& b, std::string_view s, float right, float y, flo
     return w;
 }
 
-float fit_text_px(std::string_view s, float max_px, float max_width, float min_px,
-                  float tracking = 0.0f, hud_atlas::Face face = hud_atlas::Face::Display) {
+float fit_text_px(std::string_view s, float max_px, float max_width, float min_px, float tracking = 0.0f,
+                  hud_atlas::Face face = hud_atlas::Face::Display) {
     float px = max_px;
     while (px > min_px && HudBatch::text_width(s, px, tracking, face) > max_width) {
         px -= 0.25f;
@@ -584,13 +448,504 @@ float fit_text_px(std::string_view s, float max_px, float max_width, float min_p
     return px;
 }
 
-void draw_plate(HudBatch& b, const HudRect& r, float cut, float u) {
-    // One material-mode fill: the anodized graphite tile multiplies the dark plate colour.
-    b.cut_rect_material(r.x, r.y, r.w, r.h, cut, kPlate, 56.0f * u);
-    // Hairline cap along the top edge and a short signal-notch on the left.
-    const float line = std::max(1.0f, std::floor(0.5f * u));
-    b.rect(r.x + cut + 1.0f * u, r.y, std::max(0.0f, r.w - 2.0f * cut - 2.0f * u), line, kHair);
-    b.rect(r.x, r.y + cut + 1.0f * u, line, std::max(0.0f, r.h - 2.0f * cut - 2.0f * u), kAccentSoft);
+// Align labels by the centre of their capitals. The three fonts have very
+// different ascents, especially when mixing kana with Latin on one sign.
+float label_y(float cy, float px, Face face = Face::Display) {
+    const float half_cap = face == Face::Serif ? 0.4f : (face == Face::Mono ? 0.33f : 0.36f);
+    return cy - (hud_atlas::kAscent[static_cast<std::size_t>(face)] - half_cap) * px;
+}
+
+void centred(HudBatch& b, std::string_view text, float x, float y, float px, Rgba c, Face face = Face::Display,
+             float track = 0.0f) {
+    draw_text_centered(b, text, x, label_y(y, px, face), px, c, false, track, face);
+}
+
+void right_label(HudBatch& b, std::string_view text, float x, float y, float px, Rgba c) {
+    draw_text_right(b, text, x, label_y(y, px), px, c, false);
+}
+
+void plate(HudBatch& b, const HudRect& r, float u) {
+    b.rect_material(r.x, r.y, r.w, r.h, kPlate, 56.0f * u);
+}
+
+void draw_help(HudBatch& b, const HudLayout& l, const HudState& s) {
+    const HudRect& r = l.help;
+    if (!r.visible()) return;
+    const float u = l.u;
+    plate(b, r, u);
+    const float x = r.x + 5.0f * u;
+    const float y = r.y + 9.0f * u;
+    const float right = r.x + r.w - 5.0f * u;
+    auto key = [&](std::string_view name, std::string_view action, float left, float cy) {
+        const float kw = HudBatch::text_width(name, 7.7f * u) + 5.0f * u;
+        b.rect(left, cy - 5.0f * u, kw, 10.0f * u, kWhite);
+        centred(b, name, left + 0.5f * kw, cy, 7.7f * u, kInk);
+        b.text(action, left + kw + 3.0f * u, label_y(cy, 7.6f * u), 7.6f * u, kWhite, false);
+    };
+    if (s.show_help && r.w < 224 * u) {
+        const char* rows[] = {"W S   Drive / brake", "A D   Steer",       "Space   Handbrake",
+                              "Shift   Clutch kick", "Q E   Shift gears", "G   Telemetry",
+                              "N   Next floor",      "C   Camera",        "P   Pause",
+                              "H   Close controls"};
+        float cy = r.y + 7 * u;
+        for (const auto* row : rows) {
+            b.text(row, x, label_y(cy, 8 * u), 8 * u, kWhite, false);
+            cy += 8.3f * u;
+        }
+        return;
+    }
+    if (!s.show_help) {
+        if (r.w >= 215.0f * u) {
+            key("W S", "Drive", x, y);
+            key("A D", "Steer", x + 43.0f * u, y);
+            key("SPACE", "Handbrake", x + 86.0f * u, y);
+        } else if (r.w >= 130.0f * u) {
+            key("W A S D", "Drive", x, y);
+        }
+        key("H", "Controls", right - 43.0f * u, y);
+        return;
+    }
+    b.text("CONTROLS", x, label_y(y, 9.0f * u), 9.0f * u, kYellow, false, 0.4f * u);
+    right_label(b, "H   Close", right, y, 8.0f * u, kDim);
+    b.rect(x, y + 7.0f * u, right - x, 0.6f * u, kTrack);
+    struct Binding {
+        const char* name;
+        const char* action;
+    };
+    constexpr Binding keys[]{{"W S", "Drive / brake"}, {"A D", "Steer"},       {"Q E", "Shift"},
+                             {"T", "Auto / manual"},   {"SPACE", "Handbrake"}, {"SHIFT", "Clutch kick"},
+                             {"G", "Telemetry"},       {"N", "Next floor"},    {"K", "Paint"},
+                             {"L", "Lights"},          {"X", "Assist"},        {"F", "Fullscreen"}};
+    const float size = (r.w - 10 * u) / 245.0f;
+    for (std::size_t i = 0; i < std::size(keys); ++i) {
+        const float left = x + static_cast<float>(i / 4) * 81.0f * size;
+        key(keys[i].name, keys[i].action, left, y + (14.0f + static_cast<float>(i % 4) * 12.0f) * u);
+    }
+    const auto hint = [&](std::string_view line, float dy) {
+        const float px = fit_text_px(line, 7.5f * u, right - x, 6.0f * u);
+        b.text(line, x, label_y(y + dy * u, px), px, kDim, false);
+    };
+    hint("V  Diff     B  Map     , .  Look     - =  Zoom     0  Reset zoom", 60);
+    hint("C  Camera     M  Mute     R  Reset run     P / Esc  Pause", 72);
+}
+
+void draw_switches(HudBatch& b, const HudLayout& l, const HudState& s) {
+    const float u = l.u;
+    for (std::size_t i = 0; i < l.buttons.size(); ++i) {
+        const auto id = static_cast<HudButton>(i);
+        const auto& r = l.buttons[i];
+        const bool active = (s.muted && id == HudButton::Mute) || (s.paused && id == HudButton::Pause);
+        const bool hover = !s.paused && s.hovered == id;
+        const Rgba fg = hover ? kInk : (active ? kYellow : kWhite);
+        b.rect(r.x, r.y, r.w, r.h, hover ? kYellow : kSwitch);
+        const float cy = r.y + 0.5f * r.h;
+        const float cx = r.x + 0.5f * r.w;
+        const std::string_view label = button_label(id, s);
+        const float icon = 10.0f * u;
+        const float prefix = l.status_compact ? 0 : icon + u;
+        const float px = fit_text_px(label, 7.6f * u, r.w - prefix - 3 * u, 6.5f * u);
+        if (prefix > 0) {
+            const float lw = HudBatch::text_width(label, px);
+            b.icon(button_icon(id, s), cx - (lw + prefix) * 0.5f, cy - icon * 0.5f, icon, fg);
+        }
+        centred(b, label, cx + prefix * 0.5f, cy, px, fg);
+    }
+}
+
+void draw_location(HudBatch& b, const HudLayout& l, const HudState& s) {
+    const HudRect& r = l.status;
+    const float u = l.u;
+    const float right = r.x + r.w;
+    const auto course = safe_sv(s.level_name);
+    const auto camera = safe_sv(s.camera_name);
+    const auto code = safe_sv(s.floor_code);
+    float y = r.y;
+    if (l.status_compact) {
+        const std::string line =
+            course.empty() ? std::string(camera) : std::string(course) + "  /  " + std::string(camera);
+        const float badge = code.empty() ? 0 : 24 * u;
+        b.rect(r.x, y, r.w, 18.0f * u, kPlate);
+        const float px = fit_text_px(line, 10.0f * u, r.w - badge - 8.0f * u, 6.0f * u);
+        centred(b, line, r.x + (r.w - badge) * 0.5f, y + 9.0f * u, px, kWhite);
+        if (!code.empty()) {
+            b.rect(right - badge, y, badge, 18 * u, kYellow);
+            centred(b, code, right - badge * 0.5f, y + 9 * u, 10 * u, kInk);
+        }
+        y += 18.0f * u;
+    } else {
+        if (!course.empty()) {
+            const float edge = right - 37.0f * u;
+            b.rect(r.x, y, r.w, 31.0f * u, kPlate);
+            b.rect(edge, y, 37.0f * u, 31.0f * u, kYellow);
+            centred(b, code.empty() ? "FD3S" : code, edge + 18.5f * u, y + 14.0f * u,
+                    (code.empty() ? 13.0f : 17.0f) * u, kInk);
+            // Same hazard paint as the columns on B2.
+            for (int i = 0; i < 6; ++i) {
+                const float x = edge + static_cast<float>(i) * 6.0f * u;
+                const float bottom = y + 31.0f * u;
+                b.quad(x, bottom, x + 3 * u, bottom - 4 * u, x + 6 * u, bottom - 4 * u, x + 3 * u, bottom,
+                       kInk);
+            }
+            constexpr std::string_view floors[]{"B2F", "B1F", "1F", "2F", "3F", "4F", "RF"};
+            for (std::size_t i = 0; i < std::size(floors); ++i) {
+                const bool here = code == floors[i];
+                b.rect(r.x + 5 * u, y + (25.0f - 3.5f * static_cast<float>(i)) * u, (here ? 9.0f : 5.0f) * u,
+                       2 * u, here ? kYellow : kTrack);
+            }
+            const float title_px = fit_text_px(course, 13 * u, edge - r.x - 23 * u, 8 * u);
+            right_label(b, course, edge - 6.0f * u, y + 10.0f * u, title_px, kWhite);
+            draw_text_right(b, japanese_course(course), edge - 6.0f * u,
+                            label_y(y + 23 * u, 8 * u, Face::Serif), 8 * u, kYellow, false, 0.8f * u,
+                            Face::Serif);
+            y += 31.0f * u;
+        }
+        b.rect(r.x, y, r.w, 22 * u, kSwitch);
+        const float left = r.x + 5 * u;
+        const float px = 7.5f * u;
+        b.text(camera, left, label_y(y + 6 * u, px), px, kWhite, false);
+        right_label(b, safe_sv(s.paint_name), right - 5 * u, y + 6 * u, px, kDim);
+        b.text(safe_sv(s.diff_name), left, label_y(y + 16 * u, px), px, kDim, false);
+        right_label(b, safe_sv(s.engine_map_name), right - 5 * u, y + 16 * u, px, kDim);
+        y += 22.0f * u;
+    }
+    for (const auto& line : indicators(s)) {
+        if (line.text.empty()) continue;
+        const float width = HudBatch::text_width(line.text, 8 * u) + 10 * u;
+        b.rect(right - width, y, width, 11 * u, kPlate);
+        right_label(b, line.text, right - 5 * u, y + 5.5f * u, 8 * u, line.colour);
+        y += 11 * u;
+    }
+}
+
+void draw_score_face(HudBatch& b, const HudLayout& l) {
+    const HudRect& r = l.score;
+    const float u = l.u;
+    const float x = r.x + 6 * u;
+    plate(b, r, u);
+    b.text("DRIFT SCORE", x, label_y(r.y + 8 * u, 7.6f * u), 7.6f * u, kYellow, false, 0.6f * u);
+    const float split = r.x + 0.54f * r.w;
+    b.rect(split, r.y + 15 * u, 0.6f * u, 22 * u, kTrack);
+    b.text("TOTAL", split + 5 * u, label_y(r.y + 20 * u, 7 * u), 7 * u, kDim, false);
+    b.text("BEST", split + 5 * u, label_y(r.y + 32 * u, 7 * u), 7 * u, kDim, false);
+    const auto& g = l.slip;
+    b.rect(g.x, g.y, g.w, g.h, kTrack);
+    for (int i = 0; i <= 12; ++i) {
+        const float tx = g.x + g.w * static_cast<float>(i) / 12.0f;
+        const float len = (i % 3 == 0 ? 3.0f : 1.5f) * u;
+        b.rect(tx - 0.3f * u, g.y - len - u, std::max(1.0f, 0.6f * u), len, i % 3 == 0 ? kDim : kHair);
+    }
+    b.rect(g.x + std::floor(g.w * 0.5f), g.y - 5 * u, u, g.h + 7 * u, kWhite);
+    right_label(b, "SLIP", r.x + r.w - 6 * u, r.y + 43 * u, 6.8f * u, kDim);
+}
+
+void draw_score(HudBatch& b, const HudLayout& l, const HudState& s) {
+    const auto& r = l.score;
+    const float u = l.u;
+    const float x = r.x + 6 * u;
+    const float right = r.x + r.w - 6 * u;
+    const float split = r.x + r.w * 0.54f;
+    char buf[64];
+    auto points = [&](double n) {
+        const char* end = append_with_commas(buf, n);
+        return std::string_view(buf, static_cast<std::size_t>(end - buf));
+    };
+    const auto combo = points(s.combo);
+    const float size = fit_text_px(combo, 30 * u, split - x - 4 * u, 7 * u);
+    b.text(combo, x, label_y(r.y + 26 * u, size), size, kWhite, false);
+    const float avail = right - split - 27 * u;
+    const auto total = points(s.total);
+    right_label(b, total, right, r.y + 20 * u, fit_text_px(total, 10 * u, avail, 5 * u), kWhite);
+    const auto best = points(s.best);
+    right_label(b, best, right, r.y + 32 * u, fit_text_px(best, 10 * u, avail, 5 * u), kWhite);
+    char* p = append_sv(buf, "×");
+    p = append_fixed1(p, 32, std::isfinite(s.multiplier) ? std::max(s.multiplier, 0.0) : 1.0);
+    right_label(b, {buf, static_cast<std::size_t>(p - buf)}, right, r.y + 8 * u, 10 * u,
+                s.multiplier > 1 ? kAmber : kDim);
+
+    const double slip = std::isfinite(s.slip_deg) ? s.slip_deg : 0.0;
+    p = append_fixed0(buf, sizeof(buf), std::min(std::abs(slip), 179.0));
+    p = append_sv(p, "°");
+    if (std::abs(slip) > 0.5) p = append_sv(p, slip > 0 ? " L" : " R");
+    right_label(b, {buf, static_cast<std::size_t>(p - buf)}, right, r.y + 52 * u, 9 * u, kWhite);
+    const HudRect& g = l.slip;
+    const float mid = g.x + std::floor(g.w * 0.5f);
+    const float len = static_cast<float>(std::min(std::abs(slip) / 90.0, 1.0)) * g.w * 0.5f;
+    b.rect(slip > 0 ? mid - len : mid, g.y, len, g.h, s.drifting ? kAmber : kWhite);
+}
+
+void draw_instruments(HudBatch& b, const HudLayout& l, const HudState& s) {
+    const float u = l.u;
+    const auto& t = l.tach;
+    const float x = t.x, y = t.y;
+    const auto g = dial(l);
+    // The digital display tucks under the bezel. No empty strip above the dial.
+    b.rect_material(x, y + 7 * u, g.x - x, 81 * u, kPlate, 56 * u);
+    b.rect(x + 6 * u, y + 49 * u, 69 * u, 0.6f * u, kTrack);
+    b.text("km/h", x + 6 * u, label_y(y + 42 * u, 8 * u), 8 * u, kWhite, false);
+    const auto mode = s.handbrake ? "HANDBRAKE" : (s.manual ? "MANUAL" : "AUTO");
+    right_label(b, mode, x + 75 * u, y + 42 * u, 7.5f * u, s.handbrake ? kRed : kDim);
+    b.text("BOOST", x + 6 * u, label_y(y + 56 * u, 7 * u), 7 * u, kDim, false);
+    b.rect(x + 30 * u, y + 54 * u, 45 * u, 4 * u, kTrack);
+
+    const auto& c = l.chassis;
+    const float cy = c.y + c.h * 0.5f;
+    b.text("LOAD", x + 6 * u, label_y(cy, 7 * u), 7 * u, kDim, false);
+    b.rect(x + 31 * u, cy - 8 * u, 7 * u, 16 * u, kHair);
+    b.rect(x + 32 * u, cy - 4 * u, 5 * u, 8 * u, kInk);
+    b.rect(x + 49 * u, cy - 9 * u, 0.5f * u, 18 * u, kTrack);
+    centred(b, "G", x + 56 * u, cy, 7 * u, kDim);
+    const float gx = x + 69 * u;
+    arc_band(b, gx, cy, 8.5f * u, 9 * u, 0, 2 * kPi, 32, kDim);
+    b.rect(gx - 9 * u, cy - 0.25f * u, 18 * u, 0.5f * u, kHair);
+    b.rect(gx - 0.25f * u, cy - 9 * u, 0.5f * u, 18 * u, kHair);
+
+    // Black rubber rim, brushed metal lip, scale and the painted red sector.
+    const float R = g.radius;
+    circle_fill(b, g.x, g.y, R, kInk, 96);
+    arc_band(b, g.x, g.y, R - 2.4f * u, R - u, 0, 2 * kPi, 96, kHair);
+    arc_band(b, g.x, g.y, R - 1.6f * u, R - u, 1.05f * kPi, 1.78f * kPi, 40, kDim);
+    circle_fill(b, g.x, g.y, R - 4 * u, {0.036f, 0.04f, 0.043f, 1}, 96);
+    const float red = static_cast<float>(std::clamp(s.redline / std::max(1.0, s.rpm_max), 0.0, 1.0));
+    arc_band(b, g.x, g.y, R - 12 * u, R - 5 * u, kStart + kSweep * red, kStart + kSweep, 24, kRed);
+    for (int i = 0; i <= 36; ++i) {
+        const float f = static_cast<float>(i) / 36;
+        const float a = kStart + kSweep * f;
+        const float dx = std::cos(a), dy = std::sin(a);
+        const bool major = i % 4 == 0;
+        const float ri = R - (major ? 12.0f : 8.5f) * u;
+        const float ro = R - 5 * u;
+        b.line(g.x + dx * ri, g.y + dy * ri, g.x + dx * ro, g.y + dy * ro, (major ? 1.5f : 0.65f) * u,
+               major ? kWhite : kDim);
+        if (major) {
+            const char digit = static_cast<char>('0' + i / 4);
+            centred(b, {&digit, 1}, g.x + dx * 28 * u, g.y + dy * 28 * u, 10.5f * u, f >= red ? kRed : kWhite);
+        }
+    }
+    centred(b, "×1000", g.x, g.y - 13 * u, 7 * u, kDim);
+    b.rect(g.x - 12 * u, g.y + 13 * u, 24 * u, 11 * u, kSwitch);
+    centred(b, "RPM", g.x, g.y + 30 * u, 7 * u, kDim, Face::Display, 0.5f * u);
+}
+
+// Three fixed places on a slanted seven-segment display. Keeping the units
+// digit still avoids a visible jump when accelerating through 9 or 99 km/h.
+void draw_speed(HudBatch& b, float x, float y, float u, double speed) {
+    constexpr unsigned segments[]{0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x07, 0x7f, 0x6f};
+    int value = static_cast<int>(std::round(std::clamp(std::isfinite(speed) ? speed : 0.0, 0.0, 999.0)));
+    for (int place = 2; place >= 0; --place) {
+        const unsigned bits = (place == 2 || value > 0) ? segments[value % 10] : 0u;
+        value /= 10;
+        const float start = x + static_cast<float>(place) * 15 * u;
+        auto segment = [&](unsigned bit, float x0, float y0, float x1, float y1) {
+            const Rgba ink = (bits & bit) ? kWhite : kInk;
+            const float a = start + (x0 + 0.12f * (24 - y0)) * u, c = start + (x1 + 0.12f * (24 - y1)) * u;
+            b.line(a, y + y0 * u, c, y + y1 * u, 2.6f * u, ink);
+        };
+        segment(0x01, 1.8f, 1, 9.2f, 1);
+        segment(0x02, 11, 2, 11, 11.3f);
+        segment(0x04, 11, 12.7f, 11, 22);
+        segment(0x08, 1.8f, 23, 9.2f, 23);
+        segment(0x10, 0, 12.7f, 0, 22);
+        segment(0x20, 0, 2, 0, 11.3f);
+        segment(0x40, 1.8f, 12, 9.2f, 12);
+    }
+}
+
+void draw_needles(HudBatch& b, const HudLayout& l, const HudState& s) {
+    const float u = l.u;
+    const float x = l.tach.x, y = l.tach.y;
+    const bool lit = s.rpm > s.redline && std::fmod(std::max(0.0, s.time_s) * 8.0, 1.0) < 0.5;
+    char buf[64];
+    const auto number = [&](double value) {
+        const char* end = append_fixed0(buf, sizeof(buf), std::max(0.0, value));
+        return std::string_view(buf, static_cast<std::size_t>(end - buf));
+    };
+    draw_speed(b, x + 5 * u, y + 12 * u, u, s.speed_kmh);
+    b.rect(x + 54 * u, y + 12 * u, 21 * u, 24 * u, lit ? kRed : kYellow);
+    const auto gear = s.gear < 0 ? std::string_view("R") : number(s.gear);
+    centred(b, gear, x + 64.5f * u, y + 24 * u, 22 * u, kInk);
+    const float boost = static_cast<float>(std::clamp(s.boost, 0.0, 1.0));
+    b.rect(x + 30 * u, y + 54 * u, boost * 45 * u, 4 * u, boost > 0.8f ? kAmber : kCyan);
+
+    const float cy = l.chassis.y + l.chassis.h * 0.5f;
+    for (std::size_t i = 0; i < s.wheels.size(); ++i) {
+        b.rect(x + (i % 2 == 0 ? 25.0f : 39.0f) * u, cy + (i < 2 ? -8.0f : 2.0f) * u, 5 * u, 6 * u,
+               load_colour(s.wheels[i].load_n, s.load_ref_n));
+    }
+    const double ax = std::isfinite(s.accel_lat_g) ? s.accel_lat_g : 0.0;
+    const double ay = std::isfinite(s.accel_long_g) ? s.accel_long_g : 0.0;
+    const double mag = std::hypot(ax, ay);
+    const float dx = static_cast<float>(ax / std::max(1.2, mag));
+    const float dy = static_cast<float>(ay / std::max(1.2, mag));
+    circle_fill(b, x + (69 + 7 * dx) * u, cy + dy * 7 * u, 2 * u, mag > 1.02 ? kAmber : kWhite);
+
+    const auto g = dial(l);
+    const float rpm = static_cast<float>(std::clamp(s.rpm / std::max(1.0, s.rpm_max), 0.0, 1.0));
+    const float a = kStart + kSweep * rpm;
+    const float tx = std::cos(a) * u, ty = std::sin(a) * u;
+    const Rgba needle = lit ? kWhite : kRed;
+    b.quad(g.x - 9 * tx - 1.7f * ty, g.y - 9 * ty + 1.7f * tx, g.x - 9 * tx + 1.7f * ty,
+           g.y - 9 * ty - 1.7f * tx, g.x + 39 * tx + 0.4f * ty, g.y + 39 * ty - 0.4f * tx,
+           g.x + 39 * tx - 0.4f * ty, g.y + 39 * ty + 0.4f * tx, needle);
+    circle_fill(b, g.x, g.y, 5 * u, kTrack, 24);
+    circle_fill(b, g.x, g.y, 4 * u, kInk, 24);
+    circle_fill(b, g.x, g.y, 1.6f * u, needle);
+    centred(b, number(s.rpm), g.x, g.y + 18.5f * u, 9 * u, lit ? kRed : kWhite);
+}
+
+void draw_banner(HudBatch& b, const HudLayout& l) {
+    const auto& r = l.banner;
+    const float u = l.u;
+    const float cx = r.x + r.w * 0.5f;
+    const float bh = l.banner_scale + 5 * u;
+    b.rect(r.x, r.y, r.w, bh, l.banner_colour);
+    centred(b, l.banner_title, cx, r.y + 0.5f * bh, l.banner_scale, kInk);
+    if (l.banner_line_scale > 0) {
+        b.rect(r.x, r.y + bh, r.w, r.h - bh, kPlate);
+        centred(b, l.banner_line, cx, r.y + bh + 7.5f * u, l.banner_line_scale, kWhite);
+    }
+}
+
+struct TelemetryGeom {
+    float left, load, bar, width, right, rows;
+};
+
+TelemetryGeom telemetry_geom(const HudLayout& l) {
+    const float u = l.u;
+    const auto& r = l.telemetry;
+    return {r.x + 6 * u, r.x + 27 * u, r.x + 49 * u, r.w - 78 * u, r.x + r.w - 6 * u, r.y + 22 * u};
+}
+
+void draw_telemetry_face(HudBatch& b, const HudLayout& l) {
+    const float u = l.u;
+    const auto& r = l.telemetry;
+    const auto t = telemetry_geom(l);
+    plate(b, r, u);
+    b.rect(r.x, r.y, r.w, 15 * u, kSwitch);
+    const float py = label_y(r.y + 7.5f * u, 7.5f * u);
+    b.text("TYRE", t.left, py, 7.5f * u, kDim, false);
+    b.text("kN", t.load, py, 7.5f * u, kDim, false);
+    b.text("GRIP", t.bar, py, 7.5f * u, kDim, false);
+    right_label(b, "SLIP", t.right, r.y + 7.5f * u, 7.5f * u, kDim);
+    constexpr std::string_view names[]{"FL", "FR", "RL", "RR"};
+    for (std::size_t i = 0; i < std::size(names); ++i) {
+        const float y = t.rows + static_cast<float>(i) * 12 * u;
+        b.text(names[i], t.left, label_y(y, 8.5f * u), 8.5f * u, kWhite, false);
+        b.rect(t.bar, y - 2.5f * u, t.width, 5 * u, kTrack);
+    }
+    b.rect(t.left, r.y + 65 * u, t.right - t.left, 0.5f * u, kHair);
+}
+
+void draw_telemetry(HudBatch& b, const HudLayout& l, const HudState& s) {
+    const auto t = telemetry_geom(l);
+    const float u = l.u;
+    char buf[64];
+    for (std::size_t i = 0; i < s.wheels.size(); ++i) {
+        const auto& wheel = s.wheels[i];
+        const float y = t.rows + static_cast<float>(i) * 12 * u;
+        char* p = append_fixed1(buf, sizeof(buf), std::clamp(wheel.load_n / 1000.0, 0.0, 99.9));
+        b.text({buf, static_cast<std::size_t>(p - buf)}, t.load, label_y(y, 8.5f * u), 8.5f * u, kWhite, false);
+        const float use = static_cast<float>(std::clamp(wheel.utilization, 0.0, 1.0));
+        const bool sliding = wheel.combined_slip > 1.0;
+        b.rect(t.bar, y - 2.5f * u, t.width * use, 5 * u, sliding ? kRed : (use > 0.85f ? kAmber : kCyan));
+        p = append_fixed0(buf, sizeof(buf), std::min(std::abs(wheel.slip_angle) * 180.0 / kPi, 99.0));
+        p = append_sv(p, "°");
+        right_label(b, {buf, static_cast<std::size_t>(p - buf)}, t.right, y, 8.5f * u, sliding ? kRed : kWhite);
+    }
+    const float cy = l.telemetry.y + 73 * u;
+    char* p = append_sv(buf, "LSD ");
+    p = append_fixed0(p, 32, std::abs(s.diff_lock_nm));
+    p = append_sv(p, " Nm");
+    b.text({buf, static_cast<std::size_t>(p - buf)}, t.left, label_y(cy, 8 * u), 8 * u, kWhite, false);
+    const double deg = s.steer_angle * 180.0 / kPi;
+    const bool counter = s.steer_angle * s.yaw_rate * s.forward_speed < 0.0 && std::abs(deg) > 1.0 &&
+                         std::abs(s.yaw_rate) > 0.05 && std::abs(s.forward_speed) > 1.0;
+    p = append_sv(buf, counter ? "COUNTER " : "STEER ");
+    p = append_fixed0(p, 32, std::min(std::abs(deg), 99.0));
+    if (std::abs(deg) > 0.5) *p++ = deg > 0.0 ? 'L' : 'R';
+    right_label(b, {buf, static_cast<std::size_t>(p - buf)}, t.right, cy, 8 * u, counter ? kAmber : kWhite);
+    b.text(format_fps_line(buf, s.fps, s.physics_hz), t.left, label_y(cy + 12 * u, 7 * u, Face::Mono), 7 * u,
+           kDim, false, 0.0f, Face::Mono);
+}
+
+struct TicketAction {
+    HudButton button;
+    const char* key;
+};
+constexpr TicketAction kTicketRows[]{{HudButton::Pause, "P / ESC"}, {HudButton::Reset, "R"},
+                                     {HudButton::NextFloor, "N"},   {HudButton::Controls, "H"},
+                                     {HudButton::Telemetry, "G"},   {HudButton::Mute, "M"}};
+
+float ticket_scale(const HudLayout& l) {
+    return std::min({l.u, l.pause.w / 334.0f, l.pause.h / 168.0f});
+}
+
+HudRect ticket_row(const HudLayout& l, std::size_t i) {
+    const float u = ticket_scale(l);
+    return {l.pause.x + 12 * u, l.pause.y + (70.75f + 14.5f * static_cast<float>(i)) * u, 154 * u, 14.5f * u};
+}
+
+void draw_ticket(HudBatch& b, const HudLayout& l, const HudState& s, float W, float H) {
+    const auto& r = l.pause;
+    const float u = ticket_scale(l);
+    const float x = r.x, y = r.y, end = r.x + r.w;
+    const float split = x + 178 * u;
+    const float stub = split + 12 * u, right = end - 12 * u;
+    b.rect(0, 0, W, H, {0.01f, 0.014f, 0.02f, 0.86f});
+    b.rect_material(x, y, r.w, r.h, kPaper, 64 * u);
+    b.rect(x, y, r.w, 24 * u, kYellow);
+    b.icon(hud_atlas::Icon::Flag, x + 9 * u, y + 3 * u, 18 * u, kInk);
+    b.text("RX-7   /   GARAGE DRIFT", x + 30 * u, label_y(y + 12 * u, 9 * u), 9 * u, kInk, false, 0.4f * u);
+    b.text("SESSION", stub, label_y(y + 12 * u, 9 * u), 9 * u, kInk, false, 0.7f * u);
+    right_label(b, safe_sv(s.floor_code), right, y + 12 * u, 13 * u, kInk);
+    for (float dy = 2 * u; dy < r.h - 3 * u; dy += 5 * u)
+        b.rect(split, y + dy, 0.65f * u, 2.6f * u, kTrack);
+    for (const float edge : {y, y + r.h}) {
+        circle_fill(b, split, edge, 4 * u, kInk);
+    }
+
+    const float left = x + 12 * u;
+    b.text("PAUSED", left, label_y(y + 46 * u, 28 * u), 28 * u, kInk, false);
+    draw_text_right(b, "一時停止", split - 12 * u, label_y(y + 48 * u, 10 * u, Face::Serif), 10 * u, kInk,
+                    false, 0.5f * u, Face::Serif);
+    b.rect(left, y + 65 * u, split - left - 12 * u, u, kInk);
+    const char* labels[] = {"Resume",
+                            "Reset run",
+                            "Next floor",
+                            s.show_help ? "Close controls" : "Show controls",
+                            s.show_telemetry ? "Hide telemetry" : "Show telemetry",
+                            s.muted ? "Unmute" : "Mute"};
+    static_assert(std::size(labels) == std::size(kTicketRows));
+    for (std::size_t i = 0; i < std::size(kTicketRows); ++i) {
+        const auto row = ticket_row(l, i);
+        const float cy = row.y + row.h * 0.5f;
+        if (s.hovered == kTicketRows[i].button) b.rect(row.x, row.y, row.w, row.h, kYellow);
+        b.rect(left, cy - 6 * u, 40 * u, 12 * u, kInk);
+        centred(b, kTicketRows[i].key, left + 20 * u, cy, 8.0f * u, kWhite, Face::Mono);
+        b.text(labels[i], left + 47 * u, label_y(cy, 10.5f * u), 10.5f * u, kInk, false);
+    }
+
+    const auto course = safe_sv(s.level_name);
+    const float px = fit_text_px(course, 16 * u, right - stub, 10 * u);
+    b.text(course, stub, label_y(y + 41 * u, px), px, kInk, false);
+    b.text(japanese_course(course), stub, label_y(y + 55 * u, 9 * u, Face::Serif), 9 * u, kTrack, false,
+           0.7f * u, Face::Serif);
+    b.rect(stub, y + 65 * u, right - stub, u, kInk);
+    auto points = [&](const char* name, double value, float dy) {
+        b.text(name, stub, label_y(y + dy * u, 9 * u), 9 * u, kInk, false);
+        char buf[64];
+        const auto* p = append_with_commas(buf, value);
+        const std::string_view digits{buf, static_cast<std::size_t>(p - buf)};
+        right_label(b, digits, right, y + dy * u, fit_text_px(digits, 15 * u, right - stub - 34 * u, 7 * u),
+                    kInk);
+    };
+    points("TOTAL", s.total, 79);
+    points("BEST", s.best, 99);
+    b.rect(stub, y + 111 * u, right - stub, 0.6f * u, kHair);
+    float cy = y + 121 * u;
+    for (const auto* item : {s.paint_name, s.diff_name, s.engine_map_name, s.camera_name}) {
+        b.text(safe_sv(item), stub, label_y(cy, 8.2f * u, Face::Mono), 8.2f * u, kInk, false, 0, Face::Mono);
+        cy += 11 * u;
+    }
 }
 
 }  // namespace
@@ -685,28 +1040,6 @@ void HudBatch::rect_material(float x, float y, float w, float h, Rgba c, float t
     const float u1 = (x + w) / tile_px;
     const float v1 = (y + h) / tile_px;
     quad_uv(x, y, x + w, y, x + w, y + h, x, y + h, u0, v0, u1, v1, c, 1.0f);
-}
-
-void HudBatch::cut_rect(float x, float y, float w, float h, float cut, Rgba c) {
-    if (w <= 0.0f || h <= 0.0f) return;
-    const float q = std::clamp(cut, 0.0f, 0.5f * std::min(w, h));
-    const float px[6] = {x, x + w - q, x + w, x + w, x + q, x};
-    const float py[6] = {y, y, y + q, y + h, y + h, y + h - q};
-    for (int i = 1; i + 1 < 6; ++i) {
-        triangle(px[0], py[0], px[i], py[i], px[i + 1], py[i + 1], c);
-    }
-}
-
-void HudBatch::cut_rect_material(float x, float y, float w, float h, float cut, Rgba c,
-                                 float tile_px) {
-    if (w <= 0.0f || h <= 0.0f || tile_px <= 0.0f) return;
-    const float q = std::clamp(cut, 0.0f, 0.5f * std::min(w, h));
-    const float px[6] = {x, x + w - q, x + w, x + w, x + q, x};
-    const float py[6] = {y, y, y + q, y + h, y + h, y + h - q};
-    for (int i = 1; i + 1 < 6; ++i) {
-        triangle_uv(px[0], py[0], px[i], py[i], px[i + 1], py[i + 1], px[0] / tile_px, py[0] / tile_px,
-                    px[i] / tile_px, py[i] / tile_px, px[i + 1] / tile_px, py[i + 1] / tile_px, c, 1.0f);
-    }
 }
 
 void HudBatch::line(float x0, float y0, float x1, float y1, float thickness, Rgba c) {
@@ -819,14 +1152,16 @@ float HudBatch::icon(hud_atlas::Icon id, float x, float y, float px, Rgba c) {
     return px;
 }
 
-int hud_scale(std::uint32_t w, std::uint32_t h) {
-    const int by_height = static_cast<int>(h / 300u);
-    const int by_width = static_cast<int>(w / 330u);
-    return std::clamp(std::min(by_height, by_width), 1, 10);
+float hud_scale(std::uint32_t w, std::uint32_t h) {
+    // Continuous scaling avoids halving the type one pixel below a size boundary.
+    const float width = static_cast<float>(w);
+    const float height = static_cast<float>(h);
+    return std::clamp(std::min({width / 390.0f, height / 315.0f,
+                                std::max(width / 640.0f, height / 360.0f)}), 1.0f, 10.0f);
 }
 
 std::vector<HudRect> HudLayout::panels() const {
-    std::vector<HudRect> out{score, telemetry, status, chassis, tach, help, banner};
+    std::vector<HudRect> out{score, telemetry, status, tach, help, banner};
     out.insert(out.end(), buttons.begin(), buttons.end());
     return out;
 }
@@ -839,6 +1174,12 @@ double session_best(double previous, double best_combo, double running_combo) {
 }
 
 HudButton hud_hit(const HudLayout& l, float x, float y) {
+    if (l.pause.visible()) {
+        for (std::size_t i = 0; i < std::size(kTicketRows); ++i) {
+            if (ticket_row(l, i).contains(x, y)) return kTicketRows[i].button;
+        }
+        return HudButton::None;
+    }
     for (std::size_t i = 0; i < l.buttons.size(); ++i) {
         if (l.buttons[i].contains(x, y)) return static_cast<HudButton>(i);
     }
@@ -881,7 +1222,8 @@ const HudLayout& build_hud_cached(HudBatch& b, const HudState& s, std::uint32_t 
         k.has_pre == has_pre && k.show_help == s.show_help && k.show_telemetry == s.show_telemetry &&
         k.paused == s.paused && k.muted == s.muted && k.audio_available == s.audio_available &&
         k.assist == s.assist && k.controller == s.controller && k.manual == s.manual &&
-        k.handbrake == s.handbrake && k.physics_hz == s.physics_hz &&
+        k.handbrake == s.handbrake && k.redline == s.redline && k.rpm_max == s.rpm_max &&
+        k.hovered == s.hovered &&
         k.camera_name == cam_sv && k.level_name == lvl_sv && k.floor_code == fcode_sv &&
         k.on_ramp == s.on_ramp && k.paint_name == paint_sv && k.diff_name == diff_sv &&
         k.engine_map_name == map_sv;
@@ -904,7 +1246,9 @@ const HudLayout& build_hud_cached(HudBatch& b, const HudState& s, std::uint32_t 
         b.static_key_.controller = s.controller;
         b.static_key_.manual = s.manual;
         b.static_key_.handbrake = s.handbrake;
-        b.static_key_.physics_hz = s.physics_hz;
+        b.static_key_.redline = s.redline;
+        b.static_key_.rpm_max = s.rpm_max;
+        b.static_key_.hovered = s.hovered;
         b.static_key_.camera_name.assign(cam_sv.data(), cam_sv.size());
         b.static_key_.level_name.assign(lvl_sv.data(), lvl_sv.size());
         b.static_key_.floor_code.assign(fcode_sv.data(), fcode_sv.size());
@@ -914,272 +1258,22 @@ const HudLayout& build_hud_cached(HudBatch& b, const HudState& s, std::uint32_t 
         b.static_key_.engine_map_name.assign(map_sv.data(), map_sv.size());
 
         const HudLayout& L = b.cached_layout_;
-        const float u = L.u;
-        const float m = L.m;
-
         b.begin_frame();
         if (has_pre) {
             b.rect(0, 0, W, H, {0.8f, 0.05f, 0.02f, static_cast<float>(0.22 * s.impact_flash)});
         }
         b.pre_count_ = b.vertex_;
 
-        // ---- 1. controls card (bottom-left, static) -------------------------------------------
-        if (L.help.visible()) {
-            draw_plate(b, L.help, 3.0f * u, u);
-            const float x0 = L.help.x + 5.0f * u;
-            const float y0 = L.help.y + 3.0f * u;
-            const float step = 9.2f * u;
-            float y = y0;
-            const float hdr_px = 7.0f * u;
-            const float hw = b.text("CONTROLS", x0, y, hdr_px, kWhite, false, 0.5f * u);
-            b.text("操作", x0 + hw + 3.0f * u, y + 0.4f * u, 6.2f * u, kSand, false, 0.0f,
-                   hud_atlas::Face::Serif);
-            y += step;
-            const float key_px = 6.6f * u;
-            const float act_px = 6.6f * u;
-            const float avail = L.help.w - 10.0f * u;
-            const float col_r = x0 + 0.53f * avail;
-            struct HelpRow { const char* key; const char* act; };
-            const HelpRow left_rows[3]{{"W/S", "THROTTLE / BRAKE"}, {"A/D", "STEER"}, {"Q/E", "SHIFT"}};
-            const HelpRow right_rows[3]{{"SPACE", "HANDBRAKE"}, {"SHIFT", "CLUTCH KICK"}, {"T", "AUTO / MANUAL"}};
-            for (int i = 0; i < 3; ++i) {
-                b.text(left_rows[i].key, x0, y, key_px, kWhite, false);
-                b.text(left_rows[i].act, x0 + 16.0f * u, y, act_px, kDim, false, 0.15f * u);
-                b.text(right_rows[i].key, col_r, y, key_px, kWhite, false);
-                b.text(right_rows[i].act, col_r + 22.0f * u, y, act_px, kDim, false, 0.15f * u);
-                y += step;
-            }
-            const float foot_px = 5.1f * u;
-            const Rgba foot_c{0.72f, 0.74f, 0.69f, 0.92f};
-            const std::string_view foot =
-                "R RESET  C CAM  V DIFF  B MAP  G DATA  H HIDE  P PAUSE";
-            b.text(foot, x0, y, foot_px, foot_c, false, 0.05f * u, hud_atlas::Face::Mono);
-            y += 6.8f * u;
-            const float foot2_px = 4.4f * u;
-            const std::string_view foot2 =
-                "L LIGHTS  K PAINT  X ASSIST  M MUTE  N LEVEL  F FULL  ,/. LOOK  -/= ZOOM  0 FIT";
-            if (HudBatch::text_width(foot2, foot2_px, 0.0f, hud_atlas::Face::Mono) <= avail) {
-                b.text(foot2, x0, y, foot2_px, foot_c, false, 0.0f, hud_atlas::Face::Mono);
-            } else {
-                const std::string_view short2 =
-                    "L LIGHTS  K PAINT  X ASSIST  M MUTE  N LEVEL  F FULL";
-                b.text(short2, x0, y, foot2_px, foot_c, false, 0.0f, hud_atlas::Face::Mono);
-            }
-        }
-
-        // ---- 2. utility buttons (clickable: main hit-tests the same rects) ---------------------
-        for (std::size_t i = 0; i < L.buttons.size(); ++i) {
-            const HudRect& r = L.buttons[i];
-            const auto id = static_cast<HudButton>(i);
-            const bool active = (id == HudButton::Mute && s.muted) || (id == HudButton::Pause && s.paused);
-            b.cut_rect(r.x, r.y, r.w, r.h, 2.2f * u, kPlateSoft);
-            const float line = std::max(1.0f, std::floor(0.5f * u));
-            b.rect(r.x + 2.2f * u, r.y + r.h - line, std::max(0.0f, r.w - 4.4f * u), line,
-                   active ? kAccent : kTrack);
-            const std::string_view label = button_label(id, s);
-            const float label_px = 6.7f * u;
-            const float lw = HudBatch::text_width(label, label_px);
-            const float icon_px = 8.0f * u;
-            const float gap = 2.0f * u;
-            const bool with_icon = (icon_px + gap + lw + 5.0f * u) <= r.w;
-            const Rgba fg = active ? kAccent : kWhite;
-            if (with_icon) {
-                const float total = icon_px + gap + lw;
-                const float x = r.x + std::floor(0.5f * (r.w - total));
-                b.icon(button_icon(id, s), x, r.y + 0.5f * (r.h - line - icon_px) - 0.2f * u, icon_px, fg);
-                b.text(label, x + icon_px + gap, r.y + 0.5f * (r.h - line - label_px) - 0.4f * u,
-                       label_px, fg, false);
-            } else {
-                const float px = fit_text_px(label, label_px, r.w - 4.0f * u, 4.6f * u);
-                draw_text_centered(b, label, r.x + 0.5f * r.w, r.y + 0.5f * (r.h - line - px) - 0.4f * u,
-                                   px, fg, false);
-            }
-        }
-
-        // ---- 3. course identity header (top-left) ---------------------------------------------
-        {
-            const std::string_view code = fcode_sv.empty() ? std::string_view("FD3S") : fcode_sv;
-            const float tab_px = 9.0f * u;
-            const float tab_w = HudBatch::text_width(code, tab_px) + 8.0f * u;
-            const float tab_h = 17.0f * u;
-            b.cut_rect(m, m, tab_w, tab_h, 2.6f * u, kAccent);
-            const float code_w = HudBatch::text_width(code, tab_px);
-            b.text(code, m + std::floor(0.5f * (tab_w - code_w)), m + 3.0f * u, tab_px, kInk, false,
-                   0.3f * u);
-            const float cx = m + tab_w + 5.0f * u;
-            const std::string_view lvl = lvl_sv.empty() ? std::string_view("NIGHT SHIFT") : lvl_sv;
-            b.text(lvl, cx, m - 1.0f * u, 14.0f * u, kWhite, true, 0.3f * u);
-            const std::string_view jp = japanese_course(lvl_sv);
-            if (!jp.empty()) {
-                const float jw = b.text(jp, cx, m + 13.5f * u, 6.8f * u, kSand, false, 0.9f * u,
-                                        hud_atlas::Face::Serif);
-                b.text("/ FD3S / 13B-REW", cx + jw + 3.5f * u, m + 14.8f * u, 5.0f * u, kDim, false,
-                       0.35f * u, hud_atlas::Face::Mono);
-            } else {
-                b.text("MAZDA RX-7 FD3S / 13B-REW", cx, m + 14.8f * u, 5.0f * u, kDim, false,
-                       0.35f * u, hud_atlas::Face::Mono);
-            }
-        }
-
-        // ---- 4. score plate (static parts) ------------------------------------------------------
-        {
-            const HudRect& r = L.score;
-            draw_plate(b, r, 4.5f * u, u);
-            const float x0 = r.x + 6.0f * u;
-            const float x1 = r.x + r.w - 6.0f * u;
-            b.text("DRIFT SCORE", x0, r.y + 5.0f * u, 5.8f * u, kDim, false, 0.6f * u,
-                   hud_atlas::Face::Mono);
-            b.text("SLIP", x0, r.y + 40.5f * u, 5.8f * u, kDim, false, 0.6f * u,
-                   hud_atlas::Face::Mono);
-            // Gauge ticks, centre notch and baseline track.
-            const HudRect& sg = L.slip;
-            b.rect(sg.x, sg.y, sg.w, sg.h, kTrack);
-            for (int i = 0; i <= 8; ++i) {
-                const float tx = sg.x + sg.w * static_cast<float>(i) / 8.0f;
-                const bool major = (i == 0 || i == 4 || i == 8);
-                b.rect(tx - 0.5f * u, sg.y + sg.h + 1.2f * u, std::max(1.0f, 0.5f * u),
-                       (major ? 3.0f : 1.8f) * u, major ? kHair : kTrack);
-            }
-            b.rect(sg.x + std::floor(0.5f * sg.w), sg.y - 1.2f * u, std::max(1.0f, std::floor(0.5f * u)),
-                   sg.h + 2.4f * u, kWhite);
-            b.text("TOTAL", x0, r.y + 55.5f * u, 5.4f * u, kDim, false, 0.55f * u,
-                   hud_atlas::Face::Mono);
-            draw_text_right(b, "BEST", x1, r.y + 55.5f * u, 5.4f * u, kDim, false, 0.55f * u,
-                            hud_atlas::Face::Mono);
-        }
-
-        // ---- 5. session metadata (static lines) -------------------------------------------------
-        {
-            const std::vector<StatusLine> lines = static_status_lines(s, L.status_compact);
-            const float stat_px = kStatusPxMul * u;
-            const float stat_track = kStatusTrackMul * u;
-            const float stat_step = kStatusStepMul * u;
-            const float right = W - m - 2.0f * u;
-            float y = m + stat_step;
-            for (const StatusLine& l : lines) {
-                draw_text_right(b, l.text, right, y, stat_px, l.colour, true, stat_track);
-                y += stat_step;
-            }
-        }
-
-        // ---- 6. chassis / G strip (static parts) -----------------------------------------------
-        if (L.chassis.visible()) {
-            const HudRect& c = L.chassis;
-            draw_plate(b, c, 3.2f * u, u);
-            b.text("LOAD", c.x + 5.0f * u, c.y + 4.0f * u, 5.2f * u, kDim, false, 0.5f * u,
-                   hud_atlas::Face::Mono);
-            const float gs = 21.0f * u;
-            const float gx = c.x + c.w - 5.0f * u - gs;
-            const float gy = c.y + 9.0f * u;
-            draw_text_centered(b, "G", gx + 0.5f * gs, c.y + 4.0f * u, 5.2f * u, kDim, false, 0.5f * u,
-                               hud_atlas::Face::Mono);
-            b.rect(gx, gy, gs, gs, kTrack);
-            const float line = std::max(1.0f, std::floor(0.5f * u));
-            b.rect(gx + 0.5f * gs - 0.5f * line, gy, line, gs, kPlate);
-            b.rect(gx, gy + 0.5f * gs - 0.5f * line, gs, line, kPlate);
-            const float body_w = 8.0f * u;
-            const float body_h = 18.0f * u;
-            const float bx = c.x + 0.22f * c.w;
-            const float by = c.y + 9.0f * u;
-            b.rect(bx, by, body_w, body_h, kTrack);
-            b.rect(bx + 1.8f * u, by - 1.8f * u, body_w - 3.6f * u, 1.8f * u, kHair);
-            b.rect(bx + 1.8f * u, by + body_h, body_w - 3.6f * u, 1.8f * u, kHair);
-            b.rect(bx + 1.2f * u, by + 4.5f * u, body_w - 2.4f * u, 2.4f * u, kPlate);
-            b.rect(bx + 1.2f * u, by + body_h - 6.8f * u, body_w - 2.4f * u, 2.4f * u, kPlate);
-        }
-
-        // ---- 7. instrument cluster (static parts) -----------------------------------------------
-        {
-            const HudRect& t = L.tach;
-            draw_plate(b, t, 4.5f * u, u);
-            const TachGeom g = tach_geom(L);
-            const float lx = t.x + 5.0f * u;
-            const float mode_y = t.y + t.h - 29.0f * u;
-            const float bar_y = t.y + t.h - 11.0f * u;
-            const float bar_w = g.left_w - 10.0f * u;
-            b.rect(lx, bar_y, bar_w, 3.0f * u, kTrack);
-            b.line(t.x + g.left_w, t.y + 6.0f * u, t.x + g.left_w, t.y + t.h - 6.0f * u,
-                   std::max(1.0f, std::floor(0.5f * u)), kHair);
-            // Dial ring, static ticks, numerals and redline.
-            constexpr float a0 = 2.44346095f;  // 140 deg (screen coordinates)
-            constexpr float sweep = 4.53785606f;  // 260 deg
-            arc_band(b, g.cx, g.cy, g.R - 0.6f * u, g.R, a0, a0 + sweep, 64, kTrack);
-            for (int i = 0; i <= 36; ++i) {
-                const float f = static_cast<float>(i) / 36.0f;
-                const float a = a0 + sweep * f;
-                const bool major = (i % 4 == 0);
-                const float ri = g.R - (major ? 5.2f : 3.0f) * u;
-                const float ro = g.R - 1.0f * u;
-                b.line(g.cx + std::cos(a) * ri, g.cy + std::sin(a) * ri,
-                       g.cx + std::cos(a) * ro, g.cy + std::sin(a) * ro,
-                       (major ? 1.4f : 0.7f) * u, major ? kWhite : kDim);
-            }
-            const double red_frac = std::clamp(s.redline / std::max(s.rpm_max, 1.0), 0.0, 1.0);
-            if (red_frac < 0.999) {
-                arc_band(b, g.cx, g.cy, g.R - 2.4f * u, g.R - 1.0f * u,
-                         a0 + sweep * static_cast<float>(red_frac), a0 + sweep, 24, kRed);
-            }
-            if (u >= 1.5f) {
-                const float num_px = 5.0f * u;
-                for (int i = 0; i <= 9; ++i) {
-                    const float f = static_cast<float>(i) / 9.0f;
-                    const float a = a0 + sweep * f;
-                    const float rr = g.R * 0.69f;
-                    const std::string_view ns = i == 0 ? "0" : (i == 1 ? "1" : (i == 2 ? "2" : (i == 3 ? "3" :
-                        (i == 4 ? "4" : (i == 5 ? "5" : (i == 6 ? "6" : (i == 7 ? "7" : (i == 8 ? "8" : "9"))))))));
-                    draw_text_centered(b, ns, g.cx + std::cos(a) * rr, g.cy + std::sin(a) * rr - 0.56f * num_px,
-                                       num_px, i >= 8 ? kRed : kDim, false, 0.0f, hud_atlas::Face::Mono);
-                }
-            }
-            draw_text_centered(b, "RPM", g.cx, g.cy + g.R * 0.60f + 2.0f * u,
-                               std::clamp(g.R * 0.12f, 4.8f * u, 5.8f * u), kDim, false, 0.35f * u,
-                               hud_atlas::Face::Mono);
-            draw_text_centered(b, "SPEED / KM/H", lx, t.y + 5.0f * u, 5.2f * u, kDim, false, 0.35f * u,
-                               hud_atlas::Face::Mono);
-            draw_text_right(b, "GEAR", t.x + g.left_w - 5.0f * u, t.y + 5.0f * u, 5.2f * u, kDim, false,
-                            0.35f * u, hud_atlas::Face::Mono);
-            const std::string_view mode = s.handbrake ? "HANDBRAKE" : (s.manual ? "MANUAL" : "AUTO");
-            b.text(mode, lx, mode_y, 6.8f * u, s.handbrake ? kRed : kDim, false, 0.35f * u,
-                   hud_atlas::Face::Display);
-            const float eng_w = HudBatch::text_width("13B-REW", 5.0f * u, 0.25f * u, hud_atlas::Face::Mono);
-            if (6.8f * u * 3.5f + eng_w < g.left_w - 10.0f * u) {
-                draw_text_right(b, "13B-REW", t.x + g.left_w - 5.0f * u, mode_y + 1.0f * u, 5.0f * u, kDim,
-                                false, 0.25f * u, hud_atlas::Face::Mono);
-            }
-            b.text("BOOST", lx, t.y + t.h - 19.0f * u, 5.0f * u, kDim, false, 0.35f * u,
-                   hud_atlas::Face::Mono);
-        }
-
-        // ---- 8. telemetry panel (static backdrop, appended at end of static section) ------------
-        if (L.telemetry.visible()) {
-            const HudRect& r = L.telemetry;
-            draw_plate(b, r, 4.5f * u, u);
-            const TelemetryGeom tg = telemetry_geom(L);
-            b.text("TELEMETRY", tg.x0, r.y + 4.5f * u, 7.6f * u, kWhite, false, 0.45f * u);
-            draw_text_right(b, "計器", tg.x1, r.y + 5.2f * u, 6.6f * u, kSand, false, 0.5f * u,
-                            hud_atlas::Face::Serif);
-            const float line = std::max(1.0f, std::floor(0.5f * u));
-            b.rect(tg.x0, r.y + 15.0f * u, tg.x1 - tg.x0, line, kHair);
-            const float hdr_px = 5.0f * u;
-            const float htrk = 0.3f * u;
-            b.text("KN", tg.load_x, r.y + 18.0f * u, hdr_px, kDim, false, htrk, hud_atlas::Face::Mono);
-            b.text("GRIP", tg.bar_x, r.y + 18.0f * u, hdr_px, kDim, false, htrk, hud_atlas::Face::Mono);
-            draw_text_right(b, "DEG", tg.slip_x, r.y + 18.0f * u, hdr_px, kDim, false, htrk,
-                            hud_atlas::Face::Mono);
-            static constexpr std::string_view kWheelNames[4] = {"FL", "FR", "RL", "RR"};
-            for (std::size_t i = 0; i < 4; ++i) {
-                const float y = tg.rows_y + static_cast<float>(i) * 11.2f * u;
-                b.text(kWheelNames[i], tg.x0, y, 6.8f * u, kWhite, false);
-                b.rect(tg.bar_x, y + 2.0f * u, tg.bar_w, 5.5f * u, kTrack);
-            }
-            b.rect(tg.x0, r.y + r.h - 23.5f * u, tg.x1 - tg.x0, line, kHair);
-        }
+        draw_help(b, L, s);
+        draw_switches(b, L, s);
+        draw_location(b, L, s);
+        draw_score_face(b, L);
+        draw_instruments(b, L, s);
+        if (L.telemetry.visible()) draw_telemetry_face(b, L);
 
         b.static_end_ = b.vertex_;
         b.static_line_end_ = b.line_;
         b.static_revision_ = next_hud_revision();
-        b.cached_fps_y_ = m;
-        b.cached_score_x_ = m;
     } else {
         if (has_pre) {
             b.vertex_ = 0;
@@ -1191,329 +1285,11 @@ const HudLayout& build_hud_cached(HudBatch& b, const HudState& s, std::uint32_t 
 
     HudLayout& L = b.cached_layout_;
     update_banner_layout(L, s, w, h);
-    const float u = L.u;
-    const float m = L.m;
-    char buf[128];
-
-    // ---- dynamic 1: FPS line (top-right) --------------------------------------------------------
-    {
-        char fps_buf[64];
-        const std::string_view fps_sv = format_fps_line(fps_buf, s.fps, s.physics_hz);
-        draw_text_right(b, fps_sv, W - m - 2.0f * u, b.cached_fps_y_, kFpsPxMul * u, kDim, true, 0.0f,
-                        hud_atlas::Face::Mono);
-    }
-
-    // ---- dynamic 2: score values, slip gauge & state --------------------------------------------
-    {
-        const HudRect& r = L.score;
-        const float x0 = r.x + 6.0f * u;
-        const float x1 = r.x + r.w - 6.0f * u;
-        const std::string_view state_sv = s.drifting ? (s.near_pillar ? "PILLAR" : "DRIFTING")
-                                                     : (s.combo > 0.0 ? "LINKING" : "READY");
-        draw_text_right(b, state_sv, x1, r.y + 5.0f * u, 5.8f * u, s.drifting ? kAmber : kFaint, false,
-                        0.6f * u, hud_atlas::Face::Mono);
-        {
-            char* p = append_with_commas(buf, s.combo);
-            const std::string_view combo_sv{buf, static_cast<std::size_t>(p - buf)};
-            char* q = buf + 64;
-            *q++ = 'x';
-            q = append_fixed1(q, 32, std::isfinite(s.multiplier) ? std::max(s.multiplier, 0.0) : 1.0);
-            const std::string_view mult_sv{buf + 64, static_cast<std::size_t>(q - (buf + 64))};
-            const float mult_px = 9.0f * u;
-            const float mult_w = HudBatch::text_width(mult_sv, mult_px);
-            const float avail = std::max(12.0f * u, x1 - x0 - mult_w - 3.0f * u);
-            const float combo_px = fit_text_px(combo_sv, 24.0f * u, avail, 10.0f * u);
-            b.text(combo_sv, x0, r.y + 10.0f * u, combo_px, s.combo > 0.0 ? kWhite : kDim, true);
-            draw_text_right(b, mult_sv, x1, r.y + 20.0f * u, mult_px,
-                            s.multiplier > 1.0 ? kAmber : kDim, true);
-        }
-        const double slip = std::isfinite(s.slip_deg) ? s.slip_deg : 0.0;
-        {
-            char* p = append_fixed0(buf, sizeof(buf), std::min(std::abs(slip), 179.0));
-            *p++ = ' ';
-            // Use the degree glyph U+00B0.
-            p = append_sv(p, "\xC2\xB0");
-            if (slip > 0.5) p = append_sv(p, " L");
-            else if (slip < -0.5) p = append_sv(p, " R");
-            draw_text_right(b, {buf, static_cast<std::size_t>(p - buf)}, x1, r.y + 40.5f * u, 6.2f * u,
-                            s.drifting ? kWhite : kDim, false, 0.25f * u, hud_atlas::Face::Mono);
-        }
-        {
-            const HudRect& sg = L.slip;
-            const float mid = sg.x + std::floor(0.5f * sg.w);
-            const float half = static_cast<float>(std::clamp(std::abs(slip) / 90.0, 0.0, 1.0)) * 0.5f * sg.w;
-            const Rgba fc = s.drifting ? kAmber : kDim;
-            if (slip > 0.0) b.rect(mid - half, sg.y, half, sg.h, fc);
-            else if (slip < 0.0) b.rect(mid, sg.y, half, sg.h, fc);
-            else b.rect(mid, sg.y, 0.0f, sg.h, fc);
-        }
-        {
-            const float half_w = 0.5f * (x1 - x0) - 2.0f * u;
-            char* p = append_with_commas(buf, s.total);
-            const std::string_view sv{buf, static_cast<std::size_t>(p - buf)};
-            const float px = fit_text_px(sv, 9.0f * u, half_w, 5.4f * u);
-            b.text(sv, x0, r.y + 61.5f * u, px, kWhite, false);
-        }
-        {
-            const float half_w = 0.5f * (x1 - x0) - 2.0f * u;
-            char* p = append_with_commas(buf, s.best);
-            const std::string_view sv{buf, static_cast<std::size_t>(p - buf)};
-            const float px = fit_text_px(sv, 9.0f * u, half_w, 5.4f * u);
-            draw_text_right(b, sv, x1, r.y + 61.5f * u, px, kDim, false);
-        }
-    }
-
-    // ---- dynamic 3: chassis loads and G-ball -----------------------------------------------------
-    if (L.chassis.visible()) {
-        const HudRect& c = L.chassis;
-        const float body_w = 8.0f * u;
-        const float body_h = 18.0f * u;
-        const float bx = c.x + 0.22f * c.w;
-        const float by = c.y + 9.0f * u;
-        const float pad_w = 5.0f * u;
-        const float pad_h = 7.0f * u;
-        const std::array<std::array<float, 2>, 4> at{{{bx - pad_w - 1.2f * u, by},
-                                                       {bx + body_w + 1.2f * u, by},
-                                                       {bx - pad_w - 1.2f * u, by + body_h - pad_h},
-                                                       {bx + body_w + 1.2f * u, by + body_h - pad_h}}};
-        for (std::size_t i = 0; i < 4; ++i) {
-            b.rect(at[i][0], at[i][1], pad_w, pad_h, load_colour(s.wheels[i].load_n, s.load_ref_n));
-        }
-        const float gs = 21.0f * u;
-        const float gx = c.x + c.w - 5.0f * u - gs;
-        const float gy = c.y + 9.0f * u;
-        auto g = [](double v) { return std::isfinite(v) ? std::clamp(v / 1.2, -1.0, 1.0) : 0.0; };
-        const double glat = g(s.accel_lat_g);
-        const double glon = g(s.accel_long_g);
-        const float ball = 4.0f * u;
-        const float ox = static_cast<float>(glat) * 0.5f * (gs - ball);
-        const float oy = static_cast<float>(glon) * 0.5f * (gs - ball);
-        const double gmag_sq = glat * glat + glon * glon;
-        const float bx0 = gx + 0.5f * (gs - ball) + ox;
-        const float by0 = gy + 0.5f * (gs - ball) + oy;
-        b.rect(bx0, by0, ball, ball, gmag_sq > 0.85 * 0.85 ? kAmber : kWhite);
-    }
-
-    // ---- dynamic 4: instrument cluster readouts, tach arc & needle -------------------------------
-    {
-        const HudRect& t = L.tach;
-        const TachGeom g = tach_geom(L);
-        const float lx = t.x + 5.0f * u;
-        const double frac = std::clamp(s.rpm / std::max(s.rpm_max, 1.0), 0.0, 1.0);
-        const bool limiter = s.rpm > s.redline;
-        const double t_pos = std::max(s.time_s, 0.0) * 8.0;
-        const bool blink_on = (t_pos - std::floor(t_pos)) < 0.5;
-        const bool limiter_lit = limiter && blink_on;
-        constexpr float a0 = 2.44346095f;
-        constexpr float sweep = 4.53785606f;
-        // Active sweep arc.
-        const float cur_end = a0 + sweep * static_cast<float>(frac);
-        if (frac > 0.002) {
-            const float red_start = a0 + sweep * static_cast<float>(std::clamp(s.redline / std::max(s.rpm_max, 1.0), 0.0, 1.0));
-            if (cur_end > red_start) {
-                const float mid = std::clamp(red_start, a0, cur_end);
-                if (mid > a0 + 0.01f) {
-                    arc_band(b, g.cx, g.cy, g.R - 2.3f * u, g.R - 1.0f * u, a0, mid,
-                             std::max(1, static_cast<int>(std::lround(48.0f * (mid - a0) / sweep))),
-                             limiter_lit ? kRed : kAccent);
-                }
-                if (cur_end > mid + 0.01f) {
-                    arc_band(b, g.cx, g.cy, g.R - 2.3f * u, g.R - 1.0f * u, mid, cur_end,
-                             std::max(1, static_cast<int>(std::lround(48.0f * (cur_end - mid) / sweep))), kRed);
-                }
-            } else {
-                arc_band(b, g.cx, g.cy, g.R - 2.3f * u, g.R - 1.0f * u, a0, cur_end,
-                         std::max(1, static_cast<int>(std::lround(48.0f * (cur_end - a0) / sweep))),
-                         limiter_lit ? kRed : kAccent);
-            }
-        }
-        // Needle and hub.
-        const float na = a0 + sweep * static_cast<float>(frac);
-        const Rgba needle_c = limiter_lit ? kRed : kWhite;
-        const float nx = g.cx + std::cos(na) * g.R * 0.74f;
-        const float ny = g.cy + std::sin(na) * g.R * 0.74f;
-        b.line(g.cx, g.cy, nx, ny, 1.8f * u, needle_c);
-        circle_fill(b, g.cx, g.cy, 2.6f * u, limiter_lit ? kRed : kAccent, 12);
-        // RPM inside the lower dial.
-        {
-            char* p = append_fixed0(buf, sizeof(buf), std::max(s.rpm, 0.0));
-            const std::string_view rpm_sv{buf, static_cast<std::size_t>(p - buf)};
-            const float px = std::clamp(g.R * 0.19f, 7.0f * u, 9.0f * u);
-            draw_text_centered(b, rpm_sv, g.cx, g.cy + g.R * 0.36f, px, limiter_lit ? kRed : kWhite, true);
-        }
-        // Gear badge.
-        {
-            const float gs = 20.0f * u;
-            const float gx = t.x + g.left_w - 5.0f * u - gs;
-            const float gy = t.y + 13.0f * u;
-            const Rgba bg = limiter_lit ? kRed : kAccent;
-            b.cut_rect(gx, gy, gs, gs, 2.6f * u, bg);
-            std::string_view gear_sv;
-            if (s.gear < 0) {
-                gear_sv = "R";
-            } else if (s.gear <= 9) {
-                buf[0] = static_cast<char>('0' + s.gear);
-                gear_sv = {buf, 1};
-            } else {
-                char* p = append_ull(buf, static_cast<unsigned long long>(s.gear));
-                gear_sv = {buf, static_cast<std::size_t>(p - buf)};
-            }
-            const float gpx = 14.0f * u;
-            const float gw = HudBatch::text_width(gear_sv, gpx);
-            b.text(gear_sv, gx + std::floor(0.5f * (gs - gw)), gy + 2.2f * u, gpx, kInk, false);
-        }
-        // Speed digits.
-        {
-            char* p = append_fixed0(buf, sizeof(buf), std::max(s.speed_kmh, 0.0));
-            const std::string_view spd_sv{buf, static_cast<std::size_t>(p - buf)};
-            const float gs = 20.0f * u;
-            const float avail = std::max(8.0f * u, g.left_w - 10.0f * u - gs - 2.0f * u);
-            const float px = fit_text_px(spd_sv, 20.0f * u, avail, 9.0f * u);
-            b.text(spd_sv, lx, t.y + 13.0f * u, px, kWhite, true);
-        }
-        // Boost bar fill.
-        {
-            const float bar_y = t.y + t.h - 11.0f * u;
-            const float bar_w = g.left_w - 10.0f * u;
-            const float fill = static_cast<float>(std::clamp(s.boost, 0.0, 1.0));
-            b.rect(lx, bar_y, bar_w * fill, 3.0f * u, fill > 0.80f ? kAmber : kCyan);
-        }
-    }
-
-    // ---- dynamic 5: centre banner -----------------------------------------------------------------
-    if (L.banner.visible()) {
-        const HudRect& r = L.banner;
-        const float cut = 5.0f * u;
-        b.cut_rect_material(r.x, r.y, r.w, r.h, cut, kPlate, 56.0f * u);
-        const float line = std::max(1.0f, std::floor(0.5f * u));
-        b.rect(r.x + cut, r.y, std::max(0.0f, r.w - 2.0f * cut), line, kHair);
-        b.rect(r.x, r.y + cut, 3.0f * u, std::max(0.0f, r.h - 2.0f * cut), L.banner_colour);
-        const float sc = L.banner_scale;
-        const float tw = HudBatch::text_width(L.banner_title, sc);
-        b.text(L.banner_title, std::floor(r.x + 0.5f * (r.w - tw)), r.y + 2.5f * u, sc,
-               L.banner_colour, true);
-        if (!L.banner_line.empty()) {
-            const float lpx = L.banner_line_scale;
-            const float lw = HudBatch::text_width(L.banner_line, lpx, 0.35f * u);
-            b.text(L.banner_line, std::floor(r.x + 0.5f * (r.w - lw)), r.y + sc * 0.92f + 4.0f * u,
-                   lpx, kWhite, true, 0.35f * u);
-        }
-    }
-
-    // ---- dynamic 6: telemetry values (appended after base dynamic for stable caching) ------------
-    if (L.telemetry.visible()) {
-        const TelemetryGeom tg = telemetry_geom(L);
-        const float r_x0 = tg.x0;
-        for (std::size_t i = 0; i < s.wheels.size(); ++i) {
-            const HudWheel& wh = s.wheels[i];
-            const float y = tg.rows_y + static_cast<float>(i) * 11.2f * u;
-            {
-                char* p = append_fixed1(buf, sizeof(buf), std::clamp(wh.load_n / 1000.0, 0.0, 99.9));
-                b.text({buf, static_cast<std::size_t>(p - buf)}, tg.load_x, y, 7.0f * u, kWhite, false);
-            }
-            const float use = static_cast<float>(std::clamp(wh.utilization, 0.0, 1.0));
-            const Rgba bc = wh.combined_slip > 1.0 ? kRed : (use > 0.85f ? kAmber : kCyan);
-            b.rect(tg.bar_x, y + 2.0f * u, tg.bar_w * use, 5.5f * u, bc);
-            {
-                const double deg = std::min(std::abs(wh.slip_angle) * 57.29577951308232, 99.0);
-                char* p = append_fixed0(buf, sizeof(buf), deg);
-                const std::string_view sl{buf, static_cast<std::size_t>(p - buf)};
-                draw_text_right(b, sl, tg.slip_x, y, 7.0f * u,
-                                wh.combined_slip > 1.0 ? kRed : kWhite, false);
-            }
-        }
-        const float fy = tg.footer_y;
-        {
-            char* p = append_sv(buf, "LSD ");
-            p = append_fixed0(p, static_cast<std::size_t>(buf + sizeof(buf) - p), std::abs(s.diff_lock_nm));
-            p = append_sv(p, " NM");
-            b.text({buf, static_cast<std::size_t>(p - buf)}, r_x0, fy, 6.5f * u, kWhite, false);
-        }
-        const double steer_deg = s.steer_angle * 57.29577951308232;
-        const bool counter = s.steer_angle * s.yaw_rate * s.forward_speed < 0.0 &&
-                             std::abs(steer_deg) > 1.0 && std::abs(s.yaw_rate) > 0.05 &&
-                             std::abs(s.forward_speed) > 1.0;
-        {
-            char* p = append_sv(buf, counter ? "COUNTER " : "STEER ");
-            p = append_fixed0(p, static_cast<std::size_t>(buf + sizeof(buf) - p),
-                              std::min(std::abs(steer_deg), 99.0));
-            if (steer_deg > 0.5) *p++ = 'L';
-            else if (steer_deg < -0.5) *p++ = 'R';
-            b.text({buf, static_cast<std::size_t>(p - buf)}, r_x0, fy + 9.0f * u, 6.5f * u,
-                   counter ? kAmber : kWhite, false);
-        }
-    }
-
-    // ---- dynamic 7: pause card (modal) ------------------------------------------------------------
-    if (L.pause.visible()) {
-        b.rect(0, 0, W, H, {0.012f, 0.016f, 0.014f, 0.58f});
-        const HudRect& r = L.pause;
-        const float cut = 8.0f * u;
-        b.cut_rect_material(r.x, r.y, r.w, r.h, cut, kPlate, 56.0f * u);
-        const float line = std::max(1.0f, std::floor(0.5f * u));
-        b.rect(r.x + cut, r.y, std::max(0.0f, r.w - 2.0f * cut), line, kHair);
-        b.rect(r.x, r.y + cut, 3.0f * u, std::max(0.0f, r.h - 2.0f * cut), kAccent);
-        const float split = r.x + 0.57f * r.w;
-        b.rect(split, r.y + 9.0f * u, line, r.h - 18.0f * u, kHair);
-        const float x0 = r.x + 11.0f * u;
-        const float y0 = r.y + 9.0f * u;
-        const float title_px = std::min(28.0f * u, r.w * 0.085f);
-        b.text("PAUSED", x0, y0, title_px, kWhite, true, 0.4f * u);
-        const float jp_y = y0 + title_px * 1.02f;
-        b.text("一時停止", x0, jp_y, 8.5f * u, kSand, false, 0.9f * u, hud_atlas::Face::Serif);
-        const float rule_y = jp_y + 11.0f * u;
-        b.rect(x0, rule_y, split - x0 - 12.0f * u, line, kHair);
-        const float list_y = rule_y + 5.5f * u;
-        const float row_h = std::min(10.0f * u, (r.y + r.h - 8.0f * u - list_y) / 6.0f);
-        struct PauseRow { const char* key; const char* label; };
-        const PauseRow rows[6]{{"P / ESC", "RESUME"}, {"R", "RESET RUN"}, {"H", "HIDE / SHOW CONTROLS"},
-                               {"G", "TELEMETRY"}, {"N", "NEXT COURSE"}, {"CMD+Q", "QUIT"}};
-        const float key_px = 6.0f * u;
-        const float label_px = 6.8f * u;
-        for (int i = 0; i < 6; ++i) {
-            const float y = list_y + static_cast<float>(i) * row_h;
-            const float kw = HudBatch::text_width(rows[i].key, key_px, 0.3f * u, hud_atlas::Face::Mono);
-            b.cut_rect(x0, y - 0.5f * u, kw + 5.0f * u, row_h - 1.2f * u, 1.4f * u, kTrack);
-            b.text(rows[i].key, x0 + 2.5f * u, y + 0.4f * u, key_px, kWhite, false, 0.3f * u,
-                   hud_atlas::Face::Mono);
-            b.text(rows[i].label, x0 + 56.0f * u, y, label_px, kDim, false, 0.2f * u);
-        }
-        const float rx = split + 9.0f * u;
-        const float rx1 = r.x + r.w - 11.0f * u;
-        b.text("SESSION", rx, y0, 5.8f * u, kDim, false, 0.55f * u, hud_atlas::Face::Mono);
-        b.text(s.level_name != nullptr ? s.level_name : "", rx, y0 + 9.0f * u, 11.0f * u, kWhite, true);
-        const std::string_view jp = japanese_course(safe_sv(s.level_name));
-        if (!jp.empty()) {
-            b.text(jp, rx, y0 + 21.0f * u, 6.4f * u, kSand, false, 0.5f * u, hud_atlas::Face::Serif);
-        }
-        const float val_y = y0 + 33.0f * u;
-        b.text("TOTAL", rx, val_y, 5.4f * u, kDim, false, 0.45f * u, hud_atlas::Face::Mono);
-        char* p = append_with_commas(buf, s.total);
-        b.text({buf, static_cast<std::size_t>(p - buf)}, rx, val_y + 7.0f * u, 11.0f * u, kWhite, true);
-        b.text("BEST", rx, val_y + 23.0f * u, 5.4f * u, kDim, false, 0.45f * u, hud_atlas::Face::Mono);
-        p = append_with_commas(buf, s.best);
-        draw_text_right(b, {buf, static_cast<std::size_t>(p - buf)}, rx1, val_y + 23.0f * u, 9.5f * u,
-                        kAccent, true);
-        const float info_y = val_y + 40.0f * u;
-        const float info_px = 5.8f * u;
-        const float info_step = 8.5f * u;
-        float y = info_y;
-        if (const auto paint = safe_sv(s.paint_name); !paint.empty()) {
-            b.text(paint, rx, y, info_px, kDim, false, 0.25f * u);
-            y += info_step;
-        }
-        if (const auto diff = safe_sv(s.diff_name); !diff.empty()) {
-            b.text(diff, rx, y, info_px, kDim, false, 0.25f * u);
-            y += info_step;
-        }
-        if (const auto map = safe_sv(s.engine_map_name); !map.empty()) {
-            b.text(map, rx, y, info_px, kDim, false, 0.25f * u);
-            y += info_step;
-        }
-        if (y + info_px <= r.y + r.h - 5.0f * u) {
-            b.text(safe_sv(s.camera_name), rx, y, info_px, kDim, false, 0.25f * u);
-        }
-    }
+    draw_score(b, L, s);
+    draw_needles(b, L, s);
+    if (L.banner.visible()) draw_banner(b, L);
+    if (L.telemetry.visible()) draw_telemetry(b, L, s);
+    if (L.pause.visible()) draw_ticket(b, L, s, W, H);
 
     b.end_frame();
     return L;

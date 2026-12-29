@@ -247,6 +247,11 @@ bool inside(const gfx::HudRect& r, float W, float H) {
     return !r.visible() || (r.x >= 0.0f && r.y >= 0.0f && r.x + r.w <= W && r.y + r.h <= H);
 }
 
+bool encloses(const gfx::HudRect& outer, const gfx::HudRect& inner) {
+    return inner.visible() && outer.contains(inner.x, inner.y) &&
+           inner.x + inner.w <= outer.x + outer.w && inner.y + inner.h <= outer.y + outer.h;
+}
+
 }  // namespace
 
 TEST_CASE(hud, every_panel_stays_on_screen_and_clear_of_the_others_at_every_size) {
@@ -290,6 +295,9 @@ TEST_CASE(hud, every_panel_stays_on_screen_and_clear_of_the_others_at_every_size
                 CHECK(L.score.visible());
                 CHECK(L.tach.visible());
                 CHECK(L.status.visible());
+                CHECK(encloses(L.score, L.slip));
+                CHECK(encloses(L.tach, L.chassis));
+                if (s.show_help) CHECK(L.help.visible());
                 for (const gfx::HudRect& r : L.buttons) CHECK(r.visible());
             }
         }
@@ -303,6 +311,52 @@ TEST_CASE(hud, the_banner_and_load_panel_show_on_ordinary_windows) {
         CHECK_MSG(L.banner.visible(), "%ux%u: no drift banner", w, h);
         CHECK_MSG(L.chassis.visible(), "%ux%u: no load panel", w, h);
         CHECK_MSG(L.help.visible(), "%ux%u: no help", w, h);
+    }
+}
+
+TEST_CASE(hud, static_dial_and_switches_refresh_without_rebuilding_for_speed) {
+    gfx::HudState s{};
+    auto cached = build(s);
+    auto revision = cached.static_revision();
+    s.speed_kmh = 108;
+    s.rpm = 5200;
+    gfx::build_hud_cached(cached, s, 1280, 720);
+    CHECK(cached.static_revision() == revision);
+    CHECK(same_batch(cached, build(s)));
+
+    auto check_refresh = [&] {
+        gfx::build_hud_cached(cached, s, 1280, 720);
+        CHECK(cached.static_revision() != revision);
+        CHECK(same_batch(cached, build(s)));
+        revision = cached.static_revision();
+    };
+    s.redline = 7300;
+    check_refresh();
+    s.rpm_max = 10000;
+    check_refresh();
+    s.hovered = gfx::HudButton::Camera;
+    check_refresh();
+    s.hovered = gfx::HudButton::None;
+    check_refresh();
+}
+
+TEST_CASE(hud, pause_ticket_captures_clicks_even_when_it_covers_the_switches) {
+    using Button = gfx::HudButton;
+    gfx::HudState s{};
+    s.paused = true;
+    constexpr Button actions[]{Button::Pause, Button::Reset, Button::NextFloor, Button::Controls,
+                               Button::Telemetry, Button::Mute};
+    for (const auto& [w, h] : kSizes) {
+        const auto layout = gfx::hud_layout(s, w, h);
+        const auto& r = layout.pause;
+        const float u = std::min({layout.u, r.w / 334.0f, r.h / 168.0f});
+        for (std::size_t i = 0; i < std::size(actions); ++i) {
+            const float y = r.y + (78.0f + 14.5f * static_cast<float>(i)) * u;
+            CHECK(gfx::hud_hit(layout, r.x + 75.0f * u, y) == actions[i]);
+            CHECK(gfx::hud_hit(layout, r.x + 215.0f * u, y) == Button::None);
+        }
+        const auto& reset = layout.buttons[1];
+        CHECK(gfx::hud_hit(layout, reset.x + reset.w / 2, reset.y + reset.h / 2) == Button::None);
     }
 }
 
