@@ -112,6 +112,31 @@ bool Renderer::init_device_and_resources(const drift::Garage& garage,
         return false;
     }
 
+    // HUD SDF + material atlas (RGBA8, linear data).
+    {
+        std::vector<std::uint8_t> rgba;
+        if (!hud_atlas::decode_atlas(rgba) ||
+            rgba.size() != static_cast<std::size_t>(hud_atlas::kAtlasWidth) *
+                               static_cast<std::size_t>(hud_atlas::kAtlasHeight) * 4u) {
+            error = "failed to decode HUD atlas";
+            return false;
+        }
+        MTL::TextureDescriptor* td = MTL::TextureDescriptor::texture2DDescriptor(
+            MTL::PixelFormatRGBA8Unorm, static_cast<NS::UInteger>(hud_atlas::kAtlasWidth),
+            static_cast<NS::UInteger>(hud_atlas::kAtlasHeight), false);
+        td->setUsage(MTL::TextureUsageShaderRead);
+        td->setStorageMode(MTL::StorageModeShared);
+        hud_atlas_ = device_->newTexture(td);
+        if (hud_atlas_ == nullptr) {
+            error = "failed to allocate HUD atlas texture";
+            return false;
+        }
+        hud_atlas_->replaceRegion(
+            MTL::Region::Make2D(0, 0, static_cast<NS::UInteger>(hud_atlas::kAtlasWidth),
+                                static_cast<NS::UInteger>(hud_atlas::kAtlasHeight)),
+            0, rgba.data(), static_cast<NS::UInteger>(hud_atlas::kAtlasWidth) * 4u);
+    }
+
     // ---- depth states: reverse-Z (clear 0, GREATER passes) ---------------------------------
     MTL::DepthStencilDescriptor* dsd = MTL::DepthStencilDescriptor::alloc()->init();
     dsd->setDepthCompareFunction(MTL::CompareFunctionGreater);
@@ -229,6 +254,7 @@ void Renderer::shutdown() {
     release(scene_opaque_);
     release(scene_blend_);
     release(hud_pipeline_);
+    release(hud_atlas_);
     release(queue_);
     release(device_);
     layer_ = nullptr;  // owned by SDL's metal view
@@ -518,6 +544,10 @@ bool Renderer::encode_frame(MTL::CommandBuffer* cmd, MTL::Texture* resolve_targe
         hu->viewport[0] = static_cast<float>(width_);
         hu->viewport[1] = static_cast<float>(height_);
         hu->pad[0] = hu->pad[1] = 0.0f;
+        hu->material[0] = hud_atlas::kMaterialU0;
+        hu->material[1] = hud_atlas::kMaterialV0;
+        hu->material[2] = hud_atlas::kMaterialU1 - hud_atlas::kMaterialU0;
+        hu->material[3] = hud_atlas::kMaterialV1 - hud_atlas::kMaterialV0;
     }
 
     if (dyn_skid_bytes) std::memcpy(base + off_dyn_skid, f.skids->data(), dyn_skid_bytes);
@@ -617,6 +647,8 @@ bool Renderer::encode_frame(MTL::CommandBuffer* cmd, MTL::Texture* resolve_targe
         enc->setRenderPipelineState(hud_pipeline_);
         enc->setDepthStencilState(depth_off_);
         enc->setVertexBufferOffset(kOffHudUniforms, 1);
+        enc->setFragmentTexture(hud_atlas_, 0);
+        enc->setFragmentBuffer(dynamic_[s], static_cast<NS::UInteger>(kOffHudUniforms), 1);
         if (hud_pre_count > 0) {
             enc->setVertexBuffer(dynamic_[s], static_cast<NS::UInteger>(off_hud_pre), 0);
             enc->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(0),

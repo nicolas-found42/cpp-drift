@@ -27,16 +27,16 @@ once and use **Launch the native macOS app** in the macOS quick start.
 
 ## Courses
 
-All seven courses are extended to a unified 168 m × 124 m parking-structure footprint and stacked vertically into a single seven-story Tokyo parking tower (`B2F` through `RF`), linked by six alternating east/west express ramps (`N` or D-pad Up still jumps directly to any floor's start box).
+All seven courses share a compact 100 m × 88 m parking-structure footprint and are stacked vertically into a single seven-story Tokyo parking tower (`B2F` through `RF`), linked by six alternating east/west express ramps (`N` or D-pad Up still jumps directly to any floor's start box).
 
 | Floor | Course | Layout |
 |---|---|---|
-| B2F | B2 Garage | Low beams, narrow bays, a two-way pillar spine, outer express rings and east ramp up |
-| B1F | B2 Practice | Extended indoor floor with the 5.56 m central practice ring and four outer corner drift rings |
-| 1F | Gymkhana | Open central plaza with a 9.85 m drift ring and flanking 16-pillar slalom wings |
-| 2F | Figure Eight | Open-sided elevated deck with twin median islands, outer sweeper islands and skyline views |
-| 3F | P2 Night Shift | Open-sided covered parking with a wide central spine and dual extended column bays |
-| 4F | P3 Slalom | Two 112 m parallel slalom pillar rows and sweeping return boulevards feeding the rooftop ramp |
+| B2F | B2 Garage | Low beams, tight structural bays, two-way pillar spine, outer express lanes and east ramp up |
+| B1F | B2 Practice | Compact indoor floor with the 5.56 m central practice ring and four outer corner drift rings |
+| 1F | Gymkhana | Tight central plaza with a 9.85 m drift ring and flanking slalom pillar wings |
+| 2F | Figure Eight | Compact open-sided elevated deck with twin median islands, outer sweeper islands and skyline views |
+| 3F | P2 Night Shift | Covered parking deck with a compact central spine and dual structural column bays |
+| 4F | P3 Slalom | Two parallel slalom pillar rows and sweeping return boulevards feeding the rooftop ramp |
 | RF | Roof Deck | Open-air rooftop with night skyline, median planters and a painted drift ring around the centre mast |
 
 ## Controls
@@ -55,6 +55,8 @@ All seven courses are extended to a unified 168 m × 124 m parking-structure foo
 | R | reset to spawn and wipe the skid marks (the session's BEST is kept) | B |
 | M | mute (click-free ramp) | Back |
 | C | camera: chase (pulls back with speed) / low / wide / bonnet / TV / orbit | Y |
+| , / . | look left / right (bounded camera rotation in Chase / Low / Wide / Bonnet) | right stick X |
+| - / = / 0 | zoom in / out / reset (realistic bounded camera distance and FOV) | right stick Y |
 | L | headlights (animated pop-up pods) | |
 | K | cycle factory FD3S paint (Vintage Red / Yellow / Blue / White / Black) | |
 | N | cycle the seven courses | D-pad Up |
@@ -76,20 +78,34 @@ to compare the default 2-Way LSD against 1.5-Way LSD, OEM Torsen T-1, and welded
 unbroken drift (to 5× on a single floor, or up to **8×** when chaining across multiple stories).
 Drifting with 1.5 m or less between the car and a fresh pillar is a **pillar clip**: the combo and
 multiplier build 1.65× faster. Carrying a drift chain up or down a connecting ramp onto a new floor
-(with an extended 2.5 s link grace window on ramps and a 25 s per-floor revisit cooldown that
+(with an extended 4.5 s link grace window on ramps and a 25 s per-floor revisit cooldown that
 prevents ramp ping-pong) raises the multiplier cap by `+0.5×`, resets spatial heat, and awards an
 escalating `+1,000 × multiplier × (1 + 0.5 × (new_floors − 1))` floor chain bonus. Going in circles or camping a single pillar is penalized: continuous same-direction
 rotation beyond 243°, revisiting the same patch of concrete, or orbiting one pillar triggers
 `CIRCLING!`, halts scoring, and bleeds the multiplier and combo until you transition direction or
-sweep into fresh ground. Touching a wall, pillar or barrier pauses the score. Contact above 4.2 m/s
+sweep into fresh ground. Rapid straight-line fish-tailing or ramp weaving triggers `ZIG-ZAG!`,
+halts scoring, cancels floor-chain bonuses, and bleeds the combo until you commit to one clean arc. Touching a wall, pillar or barrier pauses the score. Contact above 4.2 m/s
 normal approach speed cancels the combo, or above 3.2 m/s on Gymkhana. Catching the next drift
 within 1.2 s links it into the same combo; otherwise it banks into TOTAL. BEST keeps the session's
 best combo across resets.
 
-**HUD.** The score panel with a signed slip gauge (fills toward the side the tail hangs out), a centre
-banner (DRIFT / PILLAR CLIP / CIRCLING / SCRAPING / LINK IT / banked points), floor/ramp status,
-load pads per tyre and a G-ball above the tachometer, a HANDBRAKE light, and AUDIO OFF when there is
-no audio device (MUTED is the `M` key).
+**HUD.** A bayside-service-counter instrument cluster drawn on chamfered anodized-graphite plates:
+SDF typography (Noto Sans Condensed SemiBold, Liberation Mono, Shippori Mincho accents), a signed
+slip tape (±90°, fills toward the side the tail hangs out), a 260° tachometer with redline band and
+8 Hz limiter blink, floor tab and Japanese course subtitle, utility buttons, load pads and G-ball,
+optional telemetry table (`G`), compact controls card (`H`), banner (`DRIFT!` / `PILLAR CLIP!` /
+`CIRCLING!` / `ZIG-ZAG!` / `SCRAPING` / `LINK IT` / `CRASH!` / banked points), pause pit card, and
+`AUDIO OFF` when there is no audio device (`MUTED` is the `M` key). The SDF glyph/icon/material atlas
+is generated by `tools/build_hud_atlas.py` and shared by the Metal and OpenGL/WebGL2 shaders.
+
+![Refined RX-7 Drift HUD in B2 Garage](docs/media/hud-b2-garage.webp)
+
+The full art direction, three-direction exploration, palette/type/layout specification, tool
+provenance and adversarial review are in the [HUD Art Direction PDF](docs/ui/RX-7-HUD-Art-Direction.pdf)
+([Markdown source](docs/ui/RX-7-HUD-Art-Direction.md)); the [design board](docs/ui/rx7-hud-design.png),
+[four-slide review deck](docs/ui/RX-7-HUD-Review.pdf) and
+[12-second before/after reel](docs/ui/rx7-hud-before-after.mp4) show the finished direction alongside
+the previous HUD.
 
 ## Verification and tools
 
@@ -109,9 +125,10 @@ window smoke exercise drives into a collision, changes course, and saves real dr
 at wide and portrait sizes. [Automated and hands-on checks](docs/VALIDATION.md)
 
 - `physics/` contains the 240 Hz vehicle simulation, combined-slip tyres, drivetrain, swept collisions and course layouts.
-- `game/` contains the SDL entry point, both renderers, procedural scenery, HUD and stereo DSP.
+- `game/` contains the SDL entry point, both renderers, procedural scenery, HUD and stereo DSP. The generated HUD atlas lives in `game/hud_atlas.hpp`/`game/hud_atlas.cpp`; regenerate it with `python3 tools/build_hud_atlas.py` from the OFL fonts in `game/assets/fonts/`, the VectorCraft pictogram sheet and the MaterialCraft graphite tile in `docs/ui/sources/`.
+- `docs/ui/` holds the HUD art-direction source files and printable artefacts produced with Storytold's open-source tools (FigCraft, VectorCraft, MaterialCraft, CADCraft, TextureCraft, PhotoCraft, LightCraft, EffectCraft, AniCraft, SoundCraft, FilmCraft, DeckCraft, DesignCraft, GridCraft, WordCraft and PDFCraft); [tool provenance and layout measurements](docs/ui/RX-7-HUD-Art-Direction.md) are recorded alongside them. No generative imagery was used.
 - `tools/drift_bench.cpp` reports handling figures by engine map and differential. The `car_glb` build target exports the current car for comparison with `tools/glb_scan.py`.
-- `tools/drift_ai_train.cpp` and `tools/drift_ai_bench.cpp` train and benchmark the headless, muted neural drift AI (`physics/include/drift/drift_ai.hpp`) constrained strictly to legal 30 Hz 16-bit SDL2 gamepad inputs (`--ai` lets the trained policy drive in `rx7drift`). [RL training and telemetry research](docs/drift-ai-training-research.md)
-- `tools/drift_ai_tui.py` and `tools/drift_drone_render.cpp` (macOS Metal) provide a zero-dependency racing-HUD terminal dashboard (`--demo`, `--train`, `--watch-log`, `--snapshot`) with a 60 fps real-pixel overhead drone camera (Kitty shared-memory / iTerm2 / half-block fallback), 7-story garage cutaway, Braille gauges, and live score chart.
+- `tools/drift_ai_train.cpp` and `tools/drift_ai_bench.cpp` train and benchmark the headless, muted neural drift AI (`physics/include/drift/drift_ai.hpp`) constrained strictly to player-camera-viewpoint perception (no 360° x-ray, through-wall GPS, or hidden physics/scoring internals), legal car/camera setup parity (transmission, diff, engine map, camera mode, bounded camera rotation & zoom), and 30 Hz 16-bit SDL2 gamepad inputs (`--ai` lets the trained policy drive in `rx7drift`, and `--telemetry-csv` exports 71-channel 60 Hz telemetry). [RL training and telemetry research](docs/drift-ai-training-research.md)
+- `tools/drift_ai_tui.py` and `tools/drift_drone_render.cpp` (macOS Metal) provide a zero-dependency racing-HUD terminal dashboard (`--demo`, `--train`, `--watch-log`, `--snapshot`) with a 60 fps real-pixel overhead drone camera (Kitty shared-memory / iTerm2 / half-block fallback), strict camera-frustum AI Vision overlay (`V`), AI Brain & Frustum Radar view (`B`), 7-story garage cutaway, Braille gauges, and live score chart.
 - The SDL-free `handling_bench` runs 500 scripted driving cases and pairs results against a frozen baseline. [Handling benchmark and tuning workflow](docs/HANDLING.md)
 - `tools/glb_bake.py` creates the baked mesh header from a donor GLB. [Model reference catalogue](docs/rx7-fd3s-reference-images.md), [third-party notes](docs/THIRD_PARTY.md)

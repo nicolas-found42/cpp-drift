@@ -3,7 +3,12 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <limits>
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#define DRIFT_GARAGE_HAS_NEON 1
+#endif
 
 namespace drift {
 
@@ -104,10 +109,10 @@ void add_tower_perimeter_walls(Garage& g) {
     g.min_y = -kTowerHalfY;
     g.max_y = kTowerHalfY;
     g.walls = {
-        Wall{{1.0, 0.0}, g.min_x},    // west wall:  x >= -84
-        Wall{{-1.0, 0.0}, -g.max_x},  // east wall:  x <= +84
-        Wall{{0.0, 1.0}, g.min_y},    // south wall: y >= -62
-        Wall{{0.0, -1.0}, -g.max_y},  // north wall: y <= +62
+        Wall{{1.0, 0.0}, g.min_x},    // west wall:  x >= -50
+        Wall{{-1.0, 0.0}, -g.max_x},  // east wall:  x <= +50
+        Wall{{0.0, 1.0}, g.min_y},    // south wall: y >= -44
+        Wall{{0.0, -1.0}, -g.max_y},  // north wall: y <= +44
     };
 }
 
@@ -145,18 +150,18 @@ void attach_ramps_to_floor(Garage& g, const std::vector<Ramp>& ramps) {
         const double cx = 0.5 * (r.min_x + r.max_x);
         const PaintColor arrow_col = is_lower ? PaintColor::Yellow : PaintColor::White;
         // Approach arrows outside the open portal.
-        for (const double dist : {14.0, 6.0}) {
-            const double y0 = open_y - entry_dir * (dist + 3.0);
-            const double y1 = open_y - entry_dir * (dist - 1.5);
-            g.markings.push_back({{cx, y0}, {cx, y1}, 1.4, arrow_col, true});
+        for (const double dist : {11.0, 4.5}) {
+            const double y0 = open_y - entry_dir * (dist + 2.5);
+            const double y1 = open_y - entry_dir * (dist - 1.2);
+            g.markings.push_back({{cx, y0}, {cx, y1}, 1.15, arrow_col, true});
         }
         // Portal threshold line across the ramp entrance.
-        add_line({r.min_x + 0.9, open_y}, {r.max_x - 0.9, open_y},
-                 is_lower ? PaintColor::Yellow : PaintColor::Red, 0.30);
+        add_line({r.min_x + 0.7, open_y}, {r.max_x - 0.7, open_y},
+                 is_lower ? PaintColor::Yellow : PaintColor::Red, 0.28);
         // Approach lane edge stripes framing the entrance apron.
-        const double apron_y0 = open_y - entry_dir * 18.0;
-        add_line({r.min_x + 0.85, apron_y0}, {r.min_x + 0.85, open_y}, PaintColor::Yellow, 0.16);
-        add_line({r.max_x - 0.85, apron_y0}, {r.max_x - 0.85, open_y}, PaintColor::Yellow, 0.16);
+        const double apron_y0 = open_y - entry_dir * 13.0;
+        add_line({r.min_x + 0.85, apron_y0}, {r.min_x + 0.85, open_y}, PaintColor::Yellow, 0.14);
+        add_line({r.max_x - 0.85, apron_y0}, {r.max_x - 0.85, open_y}, PaintColor::Yellow, 0.14);
         // Hatched keep-clear zone outside the closed end.
         const double hatch_y0 = closed_y + outward_sign * 1.4;
         const double hatch_y1 = closed_y + outward_sign * 3.8;
@@ -176,7 +181,7 @@ Garage build_tokyo_b2_floor() {
     g.light_power = 1.0;
     add_tower_perimeter_walls(g);
 
-    // Core Tokyo B2F structural columns (0.9 m square) on the iconic 12 m grid.
+    // Core Tokyo B2F structural columns (0.9 m square) on the tight 12 m grid.
     const Vec2 pillar_half{0.45, 0.45};
     for (const double x : {-30.0, -18.0, -6.0, 6.0, 18.0, 30.0}) {
         for (const double y : {-13.5, 13.5}) {
@@ -186,39 +191,40 @@ Garage build_tokyo_b2_floor() {
     for (const double x : {-24.0, -12.0, 0.0, 12.0, 24.0}) {
         g.obstacles.push_back({OBB{{x, 0.0}, pillar_half, 0.0}, ObstacleKind::Pillar});
     }
-    // Extended outer structural column bays (wide 18 m spacing for high-speed sweepers).
-    for (const double x : {-54.0, -36.0, -18.0, 0.0, 18.0, 36.0, 54.0}) {
-        for (const double y : {-38.0, 38.0}) {
+    // Tight outer north/south structural bay columns (12 m grid at y = +/-30 m).
+    for (const double x : {-30.0, -18.0, -6.0, 6.0, 18.0, 30.0}) {
+        for (const double y : {-30.0, 30.0}) {
             g.obstacles.push_back({OBB{{x, y}, pillar_half, 0.0}, ObstacleKind::Pillar});
         }
     }
-    for (const double x : {-54.0, 54.0}) {
-        for (const double y : {-13.5, 13.5}) {
-            g.obstacles.push_back({OBB{{x, y}, pillar_half, 0.0}, ObstacleKind::Pillar});
+    // Compact north/south concrete parking-bay islands eliminating long straight wall runs.
+    for (const double x : {-18.0, 18.0}) {
+        for (const double y : {-37.5, 37.5}) {
+            g.obstacles.push_back({OBB{{x, y}, {5.0, 0.80}, 0.0}, ObstacleKind::Barrier});
         }
     }
-    // Angled jersey barriers cutting the four outer structure corners.
-    const Vec2 barrier_half{2.2, 0.35};
-    g.obstacles.push_back({OBB{{-80.8, -58.8}, barrier_half, -kPi / 4.0}, ObstacleKind::Barrier});
-    g.obstacles.push_back({OBB{{80.8, 58.8}, barrier_half, -kPi / 4.0}, ObstacleKind::Barrier});
-    g.obstacles.push_back({OBB{{-80.8, 58.8}, barrier_half, kPi / 4.0}, ObstacleKind::Barrier});
-    g.obstacles.push_back({OBB{{80.8, -58.8}, barrier_half, kPi / 4.0}, ObstacleKind::Barrier});
+    // Angled jersey barriers cutting the four compact structure corners.
+    const Vec2 barrier_half{2.0, 0.35};
+    g.obstacles.push_back({OBB{{-47.0, -41.0}, barrier_half, -kPi / 4.0}, ObstacleKind::Barrier});
+    g.obstacles.push_back({OBB{{47.0, 41.0}, barrier_half, -kPi / 4.0}, ObstacleKind::Barrier});
+    g.obstacles.push_back({OBB{{-47.0, 41.0}, barrier_half, kPi / 4.0}, ObstacleKind::Barrier});
+    g.obstacles.push_back({OBB{{47.0, -41.0}, barrier_half, kPi / 4.0}, ObstacleKind::Barrier});
 
     // ---- floor paint ---------------------------------------------------------------------
     auto line = [&g](Vec2 a, Vec2 b, PaintColor c, double w = 0.12) {
         g.markings.push_back({a, b, w, c, false});
     };
-    // Extended perimeter bays (6 m deep, 3 m wide) along north and south walls.
-    for (int i = 0; i <= 44; ++i) {
-        const double x = -66.0 + 3.0 * static_cast<double>(i);
-        line({x, g.max_y - 6.0}, {x, g.max_y - 0.4}, PaintColor::White);
-        line({x, g.min_y + 0.4}, {x, g.min_y + 6.0}, PaintColor::White);
+    // Perimeter bays (5.5 m deep, 3 m wide) along north and south walls.
+    for (int i = 0; i <= 26; ++i) {
+        const double x = -39.0 + 3.0 * static_cast<double>(i);
+        line({x, g.max_y - 5.5}, {x, g.max_y - 0.4}, PaintColor::White);
+        line({x, g.min_y + 0.4}, {x, g.min_y + 5.5}, PaintColor::White);
     }
-    line({-66.0, g.max_y - 6.0}, {66.0, g.max_y - 6.0}, PaintColor::White);
-    line({-66.0, g.min_y + 6.0}, {66.0, g.min_y + 6.0}, PaintColor::White);
-    // Mid-bay dividers along y = +/-26 (the original B2F bay boundary, now open drive-through).
-    line({-42.0, 26.0}, {42.0, 26.0}, PaintColor::White, 0.14);
-    line({-42.0, -26.0}, {42.0, -26.0}, PaintColor::White, 0.14);
+    line({-39.0, g.max_y - 5.5}, {39.0, g.max_y - 5.5}, PaintColor::White);
+    line({-39.0, g.min_y + 5.5}, {39.0, g.min_y + 5.5}, PaintColor::White);
+    // Mid-bay dividers along y = +/-24.5.
+    line({-36.0, 24.5}, {36.0, 24.5}, PaintColor::White, 0.14);
+    line({-36.0, -24.5}, {36.0, -24.5}, PaintColor::White, 0.14);
     // Central double-sided island with the pillar spine on its divider.
     for (int i = 0; i <= 22; ++i) {
         const double x = -27.5 + 2.5 * static_cast<double>(i);
@@ -227,13 +233,13 @@ Garage build_tokyo_b2_floor() {
     line({-27.5, 0.0}, {27.5, 0.0}, PaintColor::Yellow, 0.15);
     line({-27.5, 5.0}, {27.5, 5.0}, PaintColor::White);
     line({-27.5, -5.0}, {27.5, -5.0}, PaintColor::White);
-    // Dashed yellow lane centre lines across the inner and outer express rings.
-    for (int i = 0; i < 24; ++i) {
-        const double x = -60.0 + 5.0 * static_cast<double>(i);
+    // Dashed yellow lane centre lines across inner and outer aisles.
+    for (int i = 0; i < 14; ++i) {
+        const double x = -35.0 + 5.0 * static_cast<double>(i);
         line({x, 9.25}, {x + 2.5, 9.25}, PaintColor::Yellow, 0.14);
         line({x, -9.25}, {x + 2.5, -9.25}, PaintColor::Yellow, 0.14);
-        line({x, 48.0}, {x + 2.5, 48.0}, PaintColor::Yellow, 0.14);
-        line({x, -48.0}, {x + 2.5, -48.0}, PaintColor::Yellow, 0.14);
+        line({x, 33.8}, {x + 2.5, 33.8}, PaintColor::Yellow, 0.14);
+        line({x, -33.8}, {x + 2.5, -33.8}, PaintColor::Yellow, 0.14);
     }
     for (int i = 0; i < 5; ++i) {
         const double y = -4.0 + 2.0 * static_cast<double>(i);
@@ -248,33 +254,32 @@ Garage build_tokyo_b2_floor() {
     line({-30.2, -20.4}, {-30.2, -17.6}, PaintColor::Yellow, 0.14);
     line({34.0, 15.5}, {34.0, 20.5}, PaintColor::Red, 0.3);
     // Counter-clockwise flow arrows on inner and outer rings.
-    for (const double x : {-44.0, -20.0, 0.0, 20.0, 44.0}) {
+    for (const double x : {-24.0, 0.0, 24.0}) {
         g.markings.push_back({{x - 1.8, -18.0}, {x + 1.8, -18.0}, 0.9, PaintColor::White, true});
         g.markings.push_back({{x + 1.8, 18.0}, {x - 1.8, 18.0}, 0.9, PaintColor::White, true});
-        g.markings.push_back({{x - 2.0, -48.0}, {x + 2.0, -48.0}, 1.0, PaintColor::White, true});
-        g.markings.push_back({{x + 2.0, 48.0}, {x - 2.0, 48.0}, 1.0, PaintColor::White, true});
+        g.markings.push_back({{x - 1.8, -33.8}, {x + 1.8, -33.8}, 0.9, PaintColor::White, true});
+        g.markings.push_back({{x + 1.8, 33.8}, {x - 1.8, 33.8}, 0.9, PaintColor::White, true});
     }
-    for (const double y : {-24.0, 0.0, 24.0}) {
-        g.markings.push_back({{62.0, y - 2.0}, {62.0, y + 2.0}, 0.95, PaintColor::White, true});
-        g.markings.push_back({{-68.0, y + 2.0}, {-68.0, y - 2.0}, 0.95, PaintColor::White, true});
+    for (const double y : {-16.0, 0.0, 16.0}) {
+        g.markings.push_back({{36.0, y - 1.8}, {36.0, y + 1.8}, 0.85, PaintColor::White, true});
+        g.markings.push_back({{-36.0, y + 1.8}, {-36.0, y - 1.8}, 0.85, PaintColor::White, true});
     }
 
-    // ---- ceiling fluorescent fixtures (core + extended wings) ------------------------------
+    // ---- ceiling fluorescent fixtures (compact Tokyo hall grid) ----------------------------
     for (int ix = 0; ix < 10; ++ix) {
         for (const double y : {-19.0, -9.25, 9.25, 19.0}) {
             g.lights.push_back({-36.0 + 8.0 * static_cast<double>(ix), y});
             g.light_tones.push_back(LightTone::Cool);
         }
     }
-    // Outer extended hall lighting (every 16 m along X, north/south boulevards & east/west wings).
-    for (const double x : {-72.0, -56.0, -40.0, -24.0, -8.0, 8.0, 24.0, 40.0, 56.0, 72.0}) {
-        for (const double y : {-48.0, -32.0, 32.0, 48.0}) {
+    for (const double x : {-36.0, -24.0, -12.0, 0.0, 12.0, 24.0, 36.0}) {
+        for (const double y : {-34.0, 34.0}) {
             g.lights.push_back({x, y});
             g.light_tones.push_back(LightTone::Cool);
         }
     }
-    for (const double x : {-68.0, -52.0, 52.0, 62.0}) {
-        for (const double y : {-16.0, 0.0, 16.0}) {
+    for (const double x : {-45.0, 45.0}) {
+        for (const double y : {-28.0, 0.0, 28.0}) {
             g.lights.push_back({x, y});
             g.light_tones.push_back(LightTone::Cool);
         }
@@ -300,28 +305,32 @@ Garage build_open_deck_floor(double base_z) {
     g.light_power = 3.6;
     add_tower_perimeter_walls(g);
 
-    // Core twin median islands + extended north/south rooftop landscaped islands.
+    // Core twin median islands + compact north/south rooftop landscaped planters.
     const Vec2 island_half{7.6, 0.9};
     for (const double x : {-18.0, 18.0}) {
         g.obstacles.push_back({OBB{{x, 0.0}, island_half, 0.0}, ObstacleKind::Barrier});
     }
-    const Vec2 outer_island_half{12.0, 1.0};
-    for (const double y : {-38.0, 38.0}) {
+    const Vec2 outer_island_half{8.5, 0.95};
+    for (const double y : {-28.0, 28.0}) {
         g.obstacles.push_back({OBB{{0.0, y}, outer_island_half, 0.0}, ObstacleKind::Barrier});
     }
+    for (const double x : {-26.0, 26.0}) {
+        for (const double y : {-33.0, 33.0}) {
+            g.obstacles.push_back({OBB{{x, y}, {3.8, 0.90}, 0.0}, ObstacleKind::Barrier});
+        }
+    }
 
-    // Lamp posts count as pillars so clipping one mid-slide earns the pillar bonus:
-    // warm parapet rows along the north/south rooftop edges + extended wing posts + cool central mast & median posts.
+    // Lamp posts count as pillars so clipping one mid-slide earns the pillar bonus.
     const Vec2 post_half{0.2, 0.2};
-    for (const double x : {-64.0, -48.0, -32.0, -16.0, 0.0, 16.0, 32.0, 48.0, 64.0}) {
-        for (const double y : {-57.0, 57.0}) {
+    for (const double x : {-36.0, -24.0, -12.0, 0.0, 12.0, 24.0, 36.0}) {
+        for (const double y : {-37.5, 37.5}) {
             g.obstacles.push_back({OBB{{x, y}, post_half, 0.0}, ObstacleKind::Pillar});
             g.lights.push_back({x, y});
             g.light_tones.push_back(LightTone::Warm);
         }
     }
-    for (const double x : {-52.0, 52.0}) {
-        for (const double y : {-28.0, 0.0, 28.0}) {
+    for (const double x : {-36.0, 36.0}) {
+        for (const double y : {-14.0, 14.0}) {
             g.obstacles.push_back({OBB{{x, y}, post_half, 0.0}, ObstacleKind::Pillar});
             g.lights.push_back({x, y});
             g.light_tones.push_back(LightTone::Warm);
@@ -333,8 +342,8 @@ Garage build_open_deck_floor(double base_z) {
         g.lights.push_back({x, 0.0});
         g.light_tones.push_back(LightTone::Cool);
     }
-    for (const double y : {-38.0, 38.0}) {
-        for (const double x : {-14.5, 14.5}) {
+    for (const double y : {-28.0, 28.0}) {
+        for (const double x : {-10.5, 10.5}) {
             g.obstacles.push_back({OBB{{x, y}, post_half, 0.0}, ObstacleKind::Pillar});
             g.lights.push_back({x, y});
             g.light_tones.push_back(LightTone::Cool);
@@ -348,9 +357,9 @@ Garage build_open_deck_floor(double base_z) {
     auto line = [&g](Vec2 a, Vec2 b, PaintColor c, double w = 0.12) {
         g.markings.push_back({a, b, w, c, false});
     };
-    // The drift ring round the mast: red and white kerb segments, 8 m radius.
+    // The drift ring round the mast: red and white kerb segments, 7.5 m radius.
     constexpr int kRingSegments = 48;
-    constexpr double kRingRadius = 8.0;
+    constexpr double kRingRadius = 7.5;
     for (int i = 0; i < kRingSegments; ++i) {
         const double a0 = 2.0 * kPi * static_cast<double>(i) / kRingSegments;
         const double a1 = 2.0 * kPi * static_cast<double>(i + 1) / kRingSegments;
@@ -359,12 +368,12 @@ Garage build_open_deck_floor(double base_z) {
              i % 2 == 0 ? PaintColor::Red : PaintColor::White, 0.35);
     }
     // Outer rooftop run-off boundary + inner core loop boundary.
-    line({-66.0, -54.0}, {78.0, -54.0}, PaintColor::White, 0.18);
-    line({-66.0, 54.0}, {78.0, 54.0}, PaintColor::White, 0.18);
-    line({78.0, -54.0}, {78.0, 54.0}, PaintColor::White, 0.18);
-    line({-66.0, -54.0}, {-66.0, 54.0}, PaintColor::White, 0.18);
-    line({-38.0, -21.0}, {38.0, -21.0}, PaintColor::White, 0.14);
-    line({-38.0, 21.0}, {38.0, 21.0}, PaintColor::White, 0.14);
+    line({-39.0, -37.0}, {46.0, -37.0}, PaintColor::White, 0.18);
+    line({-39.0, 37.0}, {46.0, 37.0}, PaintColor::White, 0.18);
+    line({46.0, -37.0}, {46.0, 37.0}, PaintColor::White, 0.18);
+    line({-39.0, -37.0}, {-39.0, 37.0}, PaintColor::White, 0.18);
+    line({-34.0, -21.0}, {34.0, -21.0}, PaintColor::White, 0.14);
+    line({-34.0, 21.0}, {34.0, 21.0}, PaintColor::White, 0.14);
     // Yellow keep-off hatching at island noses.
     for (const double cx : {-18.0, 18.0}) {
         for (const double side : {-1.0, 1.0}) {
@@ -375,15 +384,15 @@ Garage build_open_deck_floor(double base_z) {
             }
         }
     }
-    // Counter-clockwise flow arrows across core and extended rooftop decks.
-    for (const double x : {-40.0, -20.0, 0.0, 20.0, 40.0}) {
+    // Counter-clockwise flow arrows across the compact rooftop deck.
+    for (const double x : {-22.0, 0.0, 22.0}) {
         g.markings.push_back({{x - 1.6, -15.0}, {x + 1.6, -15.0}, 0.9, PaintColor::White, true});
         g.markings.push_back({{x + 1.6, 15.0}, {x - 1.6, 15.0}, 0.9, PaintColor::White, true});
-        g.markings.push_back({{x - 2.0, -47.0}, {x + 2.0, -47.0}, 1.0, PaintColor::White, true});
-        g.markings.push_back({{x + 2.0, 47.0}, {x - 2.0, 47.0}, 1.0, PaintColor::White, true});
+        g.markings.push_back({{x - 1.8, -33.5}, {x + 1.8, -33.5}, 0.95, PaintColor::White, true});
+        g.markings.push_back({{x + 1.8, 33.5}, {x - 1.8, 33.5}, 0.95, PaintColor::White, true});
     }
-    g.markings.push_back({{66.0, -10.0}, {66.0, 10.0}, 1.1, PaintColor::White, true});
-    g.markings.push_back({{-60.0, 10.0}, {-60.0, -10.0}, 1.1, PaintColor::White, true});
+    g.markings.push_back({{40.0, -10.0}, {40.0, 10.0}, 1.0, PaintColor::White, true});
+    g.markings.push_back({{-35.0, 10.0}, {-35.0, -10.0}, 1.0, PaintColor::White, true});
     // The start box the car spawns in.
     line({-36.0, -20.5}, {-30.0, -20.5}, PaintColor::Red, 0.2);
     line({-36.0, -17.5}, {-30.0, -17.5}, PaintColor::Red, 0.2);
@@ -460,6 +469,79 @@ std::shared_ptr<const ParkingTower> shared_parking_tower() {
             fl.connected_tower = true;
             fl.tower_ref = t.get();
             attach_ramps_to_floor(fl, t->ramps);
+            // Build L1-resident 20x18 spatial grid once per floor (~1.7 KB).
+            auto grid = std::make_shared<ObstacleGrid>();
+            grid->min_x = fl.min_x;
+            grid->min_y = fl.min_y;
+            const double span_x = std::max(fl.max_x - fl.min_x, 1.0);
+            const double span_y = std::max(fl.max_y - fl.min_y, 1.0);
+            grid->inv_cell_x = static_cast<double>(ObstacleGrid::kNx) / span_x;
+            grid->inv_cell_y = static_cast<double>(ObstacleGrid::kNy) / span_y;
+            grid->obs_count = fl.obstacles.size();
+            if (!fl.obstacles.empty()) {
+                grid->first_x = fl.obstacles.front().box.center.x;
+                grid->last_x = fl.obstacles.back().box.center.x;
+            }
+            constexpr int kCells = ObstacleGrid::kNx * ObstacleGrid::kNy;
+            std::array<std::uint16_t, kCells> counts{};
+            std::array<std::uint16_t, kCells> pcounts{};
+            auto cell_bounds = [&](const OBB& b, int& x0, int& x1, int& y0, int& y1) noexcept {
+                const double r = b.half.x + b.half.y;
+                x0 = std::clamp(static_cast<int>(std::floor((b.center.x - r - grid->min_x) * grid->inv_cell_x)),
+                                0, ObstacleGrid::kNx - 1);
+                x1 = std::clamp(static_cast<int>(std::floor((b.center.x + r - grid->min_x) * grid->inv_cell_x)),
+                                0, ObstacleGrid::kNx - 1);
+                y0 = std::clamp(static_cast<int>(std::floor((b.center.y - r - grid->min_y) * grid->inv_cell_y)),
+                                0, ObstacleGrid::kNy - 1);
+                y1 = std::clamp(static_cast<int>(std::floor((b.center.y + r - grid->min_y) * grid->inv_cell_y)),
+                                0, ObstacleGrid::kNy - 1);
+            };
+            for (std::size_t idx = 0; idx < fl.obstacles.size(); ++idx) {
+                int x0, x1, y0, y1;
+                cell_bounds(fl.obstacles[idx].box, x0, x1, y0, y1);
+                const bool is_p = (fl.obstacles[idx].kind == ObstacleKind::Pillar);
+                for (int cy = y0; cy <= y1; ++cy) {
+                    for (int cx = x0; cx <= x1; ++cx) {
+                        const auto cell = static_cast<std::size_t>(cy * ObstacleGrid::kNx + cx);
+                        ++counts[cell];
+                        if (is_p) ++pcounts[cell];
+                    }
+                }
+            }
+            std::uint16_t acc = 0, pacc = 0;
+            for (int c = 0; c < kCells; ++c) {
+                const auto cu = static_cast<std::size_t>(c);
+                grid->cell_offsets[cu] = acc;
+                grid->pillar_offsets[cu] = pacc;
+                acc = static_cast<std::uint16_t>(acc + counts[cu]);
+                pacc = static_cast<std::uint16_t>(pacc + pcounts[cu]);
+            }
+            grid->cell_offsets[kCells] = acc;
+            grid->pillar_offsets[kCells] = pacc;
+            grid->obs_indices.resize(acc);
+            grid->pillar_indices.resize(pacc);
+            std::array<std::uint16_t, kCells> cursor = counts;
+            std::array<std::uint16_t, kCells> pcursor = pcounts;
+            for (int c = 0; c < kCells; ++c) {
+                const auto cu = static_cast<std::size_t>(c);
+                cursor[cu] = grid->cell_offsets[cu];
+                pcursor[cu] = grid->pillar_offsets[cu];
+            }
+            for (std::size_t idx = 0; idx < fl.obstacles.size(); ++idx) {
+                int x0, x1, y0, y1;
+                cell_bounds(fl.obstacles[idx].box, x0, x1, y0, y1);
+                const bool is_p = (fl.obstacles[idx].kind == ObstacleKind::Pillar);
+                for (int cy = y0; cy <= y1; ++cy) {
+                    for (int cx = x0; cx <= x1; ++cx) {
+                        const auto cell = static_cast<std::size_t>(cy * ObstacleGrid::kNx + cx);
+                        grid->obs_indices[cursor[cell]++] = static_cast<std::uint16_t>(idx);
+                        if (is_p) {
+                            grid->pillar_indices[pcursor[cell]++] = static_cast<std::uint16_t>(idx);
+                        }
+                    }
+                }
+            }
+            fl.obstacle_grid = std::move(grid);
         }
         return std::const_pointer_cast<const ParkingTower>(t);
     }();
@@ -518,6 +600,63 @@ double floor_fbm(double px, double py) noexcept {
     return s;
 }
 
+#ifdef DRIFT_GARAGE_HAS_NEON
+// Bit-exact 2-lane FP64 NEON evaluator for floor_fbm (no FMA -> identical rounding under -ffp-contract=off).
+inline float64x2_t fract_d2(float64x2_t x) noexcept {
+    return vsubq_f64(x, vrndmq_f64(x));
+}
+
+inline float64x2_t floor_hash_from_fract2(float64x2_t px, float64x2_t py) noexcept {
+    const float64x2_t c45 = vdupq_n_f64(45.32);
+    const float64x2_t d = vaddq_f64(vmulq_f64(px, vaddq_f64(px, c45)),
+                                    vmulq_f64(py, vaddq_f64(py, c45)));
+    return fract_d2(vmulq_f64(vaddq_f64(px, d), vaddq_f64(py, d)));
+}
+
+inline float64x2_t lerp_d2(float64x2_t a, float64x2_t b, float64x2_t t) noexcept {
+    return vaddq_f64(a, vmulq_f64(vsubq_f64(b, a), t));
+}
+
+inline float64x2_t floor_vnoise2(float64x2_t px, float64x2_t py) noexcept {
+    const float64x2_t one = vdupq_n_f64(1.0);
+    const float64x2_t ix = vrndmq_f64(px);
+    const float64x2_t iy = vrndmq_f64(py);
+    const float64x2_t fx = vsubq_f64(px, ix);
+    const float64x2_t fy = vsubq_f64(py, iy);
+    const float64x2_t kx = vdupq_n_f64(123.34);
+    const float64x2_t ky = vdupq_n_f64(456.21);
+    const float64x2_t px0 = fract_d2(vmulq_f64(ix, kx));
+    const float64x2_t px1 = fract_d2(vmulq_f64(vaddq_f64(ix, one), kx));
+    const float64x2_t py0 = fract_d2(vmulq_f64(iy, ky));
+    const float64x2_t py1 = fract_d2(vmulq_f64(vaddq_f64(iy, one), ky));
+    const float64x2_t a = floor_hash_from_fract2(px0, py0);
+    const float64x2_t b = floor_hash_from_fract2(px1, py0);
+    const float64x2_t c = floor_hash_from_fract2(px0, py1);
+    const float64x2_t d = floor_hash_from_fract2(px1, py1);
+    const float64x2_t three = vdupq_n_f64(3.0);
+    const float64x2_t two = vdupq_n_f64(2.0);
+    const float64x2_t ux = vmulq_f64(vmulq_f64(fx, fx), vsubq_f64(three, vmulq_f64(two, fx)));
+    const float64x2_t uy = vmulq_f64(vmulq_f64(fy, fy), vsubq_f64(three, vmulq_f64(two, fy)));
+    return lerp_d2(lerp_d2(a, b, ux), lerp_d2(c, d, ux), uy);
+}
+
+inline float64x2_t floor_fbm2(float64x2_t px, float64x2_t py) noexcept {
+    float64x2_t s = vdupq_n_f64(0.0);
+    float64x2_t a = vdupq_n_f64(0.5);
+    const float64x2_t lac = vdupq_n_f64(2.03);
+    const float64x2_t ox = vdupq_n_f64(17.1);
+    const float64x2_t oy = vdupq_n_f64(9.7);
+    const float64x2_t half = vdupq_n_f64(0.5);
+    for (int i = 0; i < 4; ++i) {
+        s = vaddq_f64(s, vmulq_f64(a, floor_vnoise2(px, py)));
+        px = vaddq_f64(vmulq_f64(px, lac), ox);
+        py = vaddq_f64(vmulq_f64(py, lac), oy);
+        a = vmulq_f64(a, half);
+    }
+    return s;
+}
+#endif
+
 }  // namespace
 
 double surface_grip_at(const Garage& g, Vec2 world_pt) noexcept {
@@ -525,12 +664,12 @@ double surface_grip_at(const Garage& g, Vec2 world_pt) noexcept {
     const double ay = std::abs(world_pt.y);
     const double ax = std::abs(world_pt.x);
     // Smooth painted parking bays: original core bays (|y| in [21, 26], |x| <= 35),
-    // extended outer perimeter bays (|y| > 56, |x| <= 66), and center island (|y| < 5, |x| <= 28).
+    // compact perimeter bays (|y| > 38.5, |x| <= 39), and center island (|y| < 5, |x| <= 28).
     const double core_bay =
         smoothstep_d(20.6, 21.4, ay) * (1.0 - smoothstep_d(25.6, 26.4, ay)) *
         (1.0 - smoothstep_d(35.0, 36.0, ax));
     const double outer_bay =
-        smoothstep_d(55.6, 56.4, ay) * (1.0 - smoothstep_d(66.0, 67.0, ax));
+        smoothstep_d(38.1, 38.9, ay) * (1.0 - smoothstep_d(39.0, 40.0, ax));
     const double inner_bay =
         (1.0 - smoothstep_d(4.6, 5.4, ay)) * (1.0 - smoothstep_d(27.5, 28.5, ax));
     const double bay_factor = lerp(1.0, 0.93, std::max({core_bay, outer_bay, inner_bay}));
@@ -542,6 +681,41 @@ double surface_grip_at(const Garage& g, Vec2 world_pt) noexcept {
     return bay_factor * sheen_factor;
 }
 
+std::array<double, 4> surface_grip_at_4(const Garage& g,
+                                        const std::array<Vec2, 4>& world_pts) noexcept {
+    std::array<double, 4> out{1.0, 1.0, 1.0, 1.0};
+    if (!g.surface_variation) return out;
+#ifdef DRIFT_GARAGE_HAS_NEON
+    if (is_finite(world_pts[0]) && is_finite(world_pts[1]) &&
+        is_finite(world_pts[2]) && is_finite(world_pts[3])) {
+        const double px01[2] = {world_pts[0].x * 0.12 + 7.3, world_pts[1].x * 0.12 + 7.3};
+        const double py01[2] = {-world_pts[0].y * 0.12 + 1.9, -world_pts[1].y * 0.12 + 1.9};
+        const double px23[2] = {world_pts[2].x * 0.12 + 7.3, world_pts[3].x * 0.12 + 7.3};
+        const double py23[2] = {-world_pts[2].y * 0.12 + 1.9, -world_pts[3].y * 0.12 + 1.9};
+        double n_arr[4];
+        vst1q_f64(n_arr, floor_fbm2(vld1q_f64(px01), vld1q_f64(py01)));
+        vst1q_f64(n_arr + 2, floor_fbm2(vld1q_f64(px23), vld1q_f64(py23)));
+        for (std::size_t w = 0; w < 4; ++w) {
+            const double ay = std::abs(world_pts[w].y);
+            const double ax = std::abs(world_pts[w].x);
+            const double core_bay =
+                smoothstep_d(20.6, 21.4, ay) * (1.0 - smoothstep_d(25.6, 26.4, ay)) *
+                (1.0 - smoothstep_d(35.0, 36.0, ax));
+            const double outer_bay =
+                smoothstep_d(38.1, 38.9, ay) * (1.0 - smoothstep_d(39.0, 40.0, ax));
+            const double inner_bay =
+                (1.0 - smoothstep_d(4.6, 5.4, ay)) * (1.0 - smoothstep_d(27.5, 28.5, ax));
+            const double bay_factor = lerp(1.0, 0.93, std::max({core_bay, outer_bay, inner_bay}));
+            const double sheen = smoothstep_d(0.50, 0.82, n_arr[w]);
+            out[w] = bay_factor * lerp(1.0, 0.82, sheen);
+        }
+        return out;
+    }
+#endif
+    for (std::size_t w = 0; w < 4; ++w) out[w] = surface_grip_at(g, world_pts[w]);
+    return out;
+}
+
 Contact deepest_contact(const Garage& g, const OBB& car) noexcept {
     Contact best{};
     const double car_reach = car.half.x + car.half.y;
@@ -549,6 +723,48 @@ Contact deepest_contact(const Garage& g, const OBB& car) noexcept {
         if (dot(w.normal, car.center) - w.offset > car_reach) continue;
         const Contact c = collide_obb_wall(car, w);
         if (c.hit && (!best.hit || c.depth > best.depth)) best = c;
+    }
+    const ObstacleGrid* grid = g.obstacle_grid.get();
+    if (grid != nullptr && grid->obs_count <= 256u && grid->matches(g.obstacles)) {
+        const int x0 = std::clamp(
+            static_cast<int>(std::floor((car.center.x - car_reach - grid->min_x) * grid->inv_cell_x)),
+            0, ObstacleGrid::kNx - 1);
+        const int x1 = std::clamp(
+            static_cast<int>(std::floor((car.center.x + car_reach - grid->min_x) * grid->inv_cell_x)),
+            0, ObstacleGrid::kNx - 1);
+        const int y0 = std::clamp(
+            static_cast<int>(std::floor((car.center.y - car_reach - grid->min_y) * grid->inv_cell_y)),
+            0, ObstacleGrid::kNy - 1);
+        const int y1 = std::clamp(
+            static_cast<int>(std::floor((car.center.y + car_reach - grid->min_y) * grid->inv_cell_y)),
+            0, ObstacleGrid::kNy - 1);
+        std::array<std::uint64_t, 4> seen{};
+        std::size_t best_idx = std::numeric_limits<std::size_t>::max();
+        for (int cy = y0; cy <= y1; ++cy) {
+            const int row_base = cy * ObstacleGrid::kNx;
+            for (int cx = x0; cx <= x1; ++cx) {
+                const auto cell = static_cast<std::size_t>(row_base + cx);
+                const std::uint16_t beg = grid->cell_offsets[cell];
+                const std::uint16_t end = grid->cell_offsets[cell + 1u];
+                for (std::uint16_t k = beg; k < end; ++k) {
+                    const std::size_t idx = grid->obs_indices[k];
+                    const std::uint64_t bit = 1ULL << (idx & 63u);
+                    if ((seen[idx >> 6u] & bit) != 0ULL) continue;
+                    seen[idx >> 6u] |= bit;
+                    const Obstacle& o = g.obstacles[idx];
+                    const Vec2 d = car.center - o.box.center;
+                    const double reach = car_reach + o.box.half.x + o.box.half.y;
+                    if (std::abs(d.x) > reach || std::abs(d.y) > reach) continue;
+                    const Contact c = collide_obb_obb(car, o.box);
+                    if (c.hit && (!best.hit || c.depth > best.depth ||
+                                  (c.depth == best.depth && idx < best_idx))) {
+                        best = c;
+                        best_idx = idx;
+                    }
+                }
+            }
+        }
+        return best;
     }
     for (const Obstacle& o : g.obstacles) {
         const Vec2 d = car.center - o.box.center;
@@ -593,14 +809,17 @@ PillarClearance pillar_clearance_info(const Garage& g, const OBB& car, double wi
     bool have_car_pts = false;
     std::array<Vec2, 4> car_pts{};
     double c_car = 1.0, s_car = 0.0;
-    for (std::size_t idx = 0; idx < g.obstacles.size(); ++idx) {
+
+    auto check_pillar = [&](std::size_t idx) noexcept -> bool {
         const Obstacle& o = g.obstacles[idx];
-        if (o.kind != ObstacleKind::Pillar) continue;
         const Vec2 d = car.center - o.box.center;
         const double reach = car_reach + o.box.half.x + o.box.half.y;
-        if (std::abs(d.x) > reach || std::abs(d.y) > reach) continue;
+        if (std::abs(d.x) > reach || std::abs(d.y) > reach) return false;
         const int pid = g.floor_index * 1024 + static_cast<int>(idx);
-        if (collide_obb_obb(car, o.box).hit) return {0.0, pid};
+        if (collide_obb_obb(car, o.box).hit) {
+            result = {0.0, pid};
+            return true;
+        }
         if (!have_car_pts) {
             c_car = std::cos(car.angle);
             s_car = std::sin(car.angle);
@@ -620,10 +839,50 @@ PillarClearance pillar_clearance_info(const Garage& g, const OBB& car, double wi
             const double dy = std::max(std::abs(ly) - car.half.y, 0.0);
             dist_o = std::min(dist_o, std::sqrt(dx * dx + dy * dy));
         }
-        if (dist_o < result.gap) {
+        if (dist_o < result.gap || (dist_o == result.gap && pid < result.pillar_id)) {
             result.gap = dist_o;
             result.pillar_id = pid;
         }
+        return false;
+    };
+
+    const ObstacleGrid* grid = g.obstacle_grid.get();
+    if (grid != nullptr && std::isfinite(within) && grid->obs_count <= 256u &&
+        grid->matches(g.obstacles)) {
+        const int x0 = std::clamp(
+            static_cast<int>(std::floor((car.center.x - car_reach - grid->min_x) * grid->inv_cell_x)),
+            0, ObstacleGrid::kNx - 1);
+        const int x1 = std::clamp(
+            static_cast<int>(std::floor((car.center.x + car_reach - grid->min_x) * grid->inv_cell_x)),
+            0, ObstacleGrid::kNx - 1);
+        const int y0 = std::clamp(
+            static_cast<int>(std::floor((car.center.y - car_reach - grid->min_y) * grid->inv_cell_y)),
+            0, ObstacleGrid::kNy - 1);
+        const int y1 = std::clamp(
+            static_cast<int>(std::floor((car.center.y + car_reach - grid->min_y) * grid->inv_cell_y)),
+            0, ObstacleGrid::kNy - 1);
+        std::array<std::uint64_t, 4> seen{};
+        for (int cy = y0; cy <= y1; ++cy) {
+            const int row_base = cy * ObstacleGrid::kNx;
+            for (int cx = x0; cx <= x1; ++cx) {
+                const auto cell = static_cast<std::size_t>(row_base + cx);
+                const std::uint16_t beg = grid->pillar_offsets[cell];
+                const std::uint16_t end = grid->pillar_offsets[cell + 1u];
+                for (std::uint16_t k = beg; k < end; ++k) {
+                    const std::size_t idx = grid->pillar_indices[k];
+                    const std::uint64_t bit = 1ULL << (idx & 63u);
+                    if ((seen[idx >> 6u] & bit) != 0ULL) continue;
+                    seen[idx >> 6u] |= bit;
+                    if (check_pillar(idx)) return result;
+                }
+            }
+        }
+        return result;
+    }
+
+    for (std::size_t idx = 0; idx < g.obstacles.size(); ++idx) {
+        if (g.obstacles[idx].kind != ObstacleKind::Pillar) continue;
+        if (check_pillar(idx)) return result;
     }
     return result;
 }

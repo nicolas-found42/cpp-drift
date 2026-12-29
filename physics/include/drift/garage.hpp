@@ -36,12 +36,12 @@ enum class LightTone : std::uint8_t { Cool, Warm, Neon };
 /// The playable levels, in the order the level key cycles through them.
 enum class Level : std::uint8_t { TokyoB2, OpenDeck, Practice, Plaza, FigureEight, NightShift, Slalom, Count };
 
-/// Shared dimensions of the extended 7-story Tokyo parking structure.
-inline constexpr double kTowerHalfX = 84.0;          ///< 168 m wide per floor
-inline constexpr double kTowerHalfY = 62.0;          ///< 124 m deep per floor
-inline constexpr double kRampInnerEdgeX = 70.0;      ///< 14 m wide East/West ramp galleries
-inline constexpr double kRampDividerThick = 1.0;     ///< inner divider wall [69, 70] / [-70, -69]
-inline constexpr double kRampHalfY = 24.0;           ///< 48 m long ramp chute (y in [-24, +24])
+/// Shared dimensions of the compact 7-story Tokyo parking structure.
+inline constexpr double kTowerHalfX = 50.0;          ///< 100 m wide per floor
+inline constexpr double kTowerHalfY = 44.0;          ///< 88 m deep per floor
+inline constexpr double kRampInnerEdgeX = 41.5;      ///< 8.5 m wide East/West ramp galleries
+inline constexpr double kRampDividerThick = 0.8;     ///< inner divider wall [40.7, 41.5] / [-41.5, -40.7]
+inline constexpr double kRampHalfY = 18.0;           ///< 36 m long ramp chute (y in [-18, +18])
 inline constexpr double kFloorSlabThickness = 0.60;  ///< structural deck slab thickness (m)
 
 /// One vertical ramp connecting `lower_floor` (at y = low_y, z = low_z) to `upper_floor`
@@ -68,6 +68,29 @@ struct Ramp {
 
 struct ParkingTower;
 
+/// Compact L1-resident uniform 2D grid accelerating collision and pillar-clearance queries.
+struct ObstacleGrid {
+    static constexpr int kNx = 20;
+    static constexpr int kNy = 18;
+    double min_x{-50.0};
+    double min_y{-44.0};
+    double inv_cell_x{0.2};
+    double inv_cell_y{0.20454545454545456};
+    std::size_t obs_count{0};
+    double first_x{0.0};
+    double last_x{0.0};
+    std::array<std::uint16_t, kNx * kNy + 1> cell_offsets{};
+    std::vector<std::uint16_t> obs_indices;
+    std::array<std::uint16_t, kNx * kNy + 1> pillar_offsets{};
+    std::vector<std::uint16_t> pillar_indices;
+
+    bool matches(const std::vector<Obstacle>& obs) const noexcept {
+        if (obs.size() != obs_count) return false;
+        if (obs_count == 0u) return true;
+        return obs[0].box.center.x == first_x && obs[obs_count - 1u].box.center.x == last_x;
+    }
+};
+
 struct Garage {
     Level level{Level::TokyoB2};
     /// No ceiling slab: the renderer draws night sky and skyline above low parapets instead.
@@ -90,6 +113,7 @@ struct Garage {
         return tower != nullptr ? tower.get() : tower_ref;
     }
     std::vector<Obstacle> obstacles;
+    std::shared_ptr<const ObstacleGrid> obstacle_grid;  ///< optional L1 spatial grid (size-validated)
     std::vector<Wall> walls;
     std::vector<Marking> markings;
     std::vector<Vec2> lights;            ///< light fixture positions (x, y on plan)
@@ -155,6 +179,10 @@ LightTone light_tone(const Garage& g, std::size_t i) noexcept;
 /// Deterministic floor grip multiplier at world plan coordinates (1.0 on uniform test pads;
 /// slightly lower in smooth painted parking bays and damp epoxy sheen patches in Tokyo B2F).
 double surface_grip_at(const Garage& g, Vec2 world_pt) noexcept;
+
+/// Evaluates surface_grip_at() for all 4 wheel contact points simultaneously (bit-exact).
+std::array<double, 4> surface_grip_at_4(const Garage& g,
+                                        const std::array<Vec2, 4>& world_pts) noexcept;
 
 /// Deepest contact between the car box and any wall or obstacle (hit == false if none).
 Contact deepest_contact(const Garage& g, const OBB& car) noexcept;

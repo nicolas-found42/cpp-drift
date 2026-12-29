@@ -23,6 +23,51 @@ gfx::HudBatch build(const gfx::HudState& s) {
 
 }  // namespace
 
+TEST_CASE(hud, generated_atlas_has_glyphs_icons_white_texel_and_material_tile) {
+    std::vector<std::uint8_t> rgba;
+    REQUIRE(gfx::hud_atlas::decode_atlas(rgba));
+    const std::size_t w = static_cast<std::size_t>(gfx::hud_atlas::kAtlasWidth);
+    const std::size_t h = static_cast<std::size_t>(gfx::hud_atlas::kAtlasHeight);
+    REQUIRE(rgba.size() == w * h * 4u);
+    auto alpha = [&](std::size_t x, std::size_t y) { return rgba[(y * w + x) * 4u + 3u]; };
+    // Untextured geometry samples the reserved solid white block.
+    CHECK(alpha(2, 2) == 255u);
+    // The display and mono faces cover ASCII; the serif face covers the Japanese accents.
+    for (const char ch : {'A', 'Z', '0', '9', '[', '/', '%'}) {
+        const auto* g = gfx::hud_atlas::find(gfx::hud_atlas::Face::Display, static_cast<std::uint32_t>(ch));
+        REQUIRE(g != nullptr);
+        CHECK(g->advance > 0.0f);
+        CHECK(g->u1 > g->u0 && g->v1 > g->v0);
+        const auto x0 = static_cast<std::size_t>(g->u0 * static_cast<float>(w));
+        const auto y0 = static_cast<std::size_t>(g->v0 * static_cast<float>(h));
+        const auto x1 = std::min(w, static_cast<std::size_t>(g->u1 * static_cast<float>(w)) + 1u);
+        const auto y1 = std::min(h, static_cast<std::size_t>(g->v1 * static_cast<float>(h)) + 1u);
+        int peak = 0;
+        for (std::size_t y = y0; y < y1; ++y) {
+            for (std::size_t x = x0; x < x1; ++x) peak = std::max(peak, static_cast<int>(alpha(x, y)));
+        }
+        CHECK_MSG(peak > 180, "glyph %c has no solid SDF core", ch);
+    }
+    const auto* jp = gfx::hud_atlas::find(gfx::hud_atlas::Face::Serif, 0x6771u);  // 東
+    REQUIRE(jp != nullptr);
+    CHECK(jp->width > 0.5f && jp->height > 0.5f);
+    // The MaterialCraft graphite tile sits at the bottom-right and is opaque with subtle contrast.
+    const std::size_t mx = w - static_cast<std::size_t>(gfx::hud_atlas::kMaterialSize);
+    const std::size_t my = h - static_cast<std::size_t>(gfx::hud_atlas::kMaterialSize);
+    int lo = 255, hi = 0;
+    for (std::size_t y = my; y < h; ++y) {
+        for (std::size_t x = mx; x < w; ++x) {
+            CHECK(alpha(x, y) == 255u);
+            const int v = rgba[(y * w + x) * 4u];
+            lo = std::min(lo, v);
+            hi = std::max(hi, v);
+        }
+    }
+    CHECK(hi - lo >= 4);
+    CHECK(lo >= 170);
+    CHECK(hi <= 255);
+}
+
 TEST_CASE(hud, over_redline_tach_blinks_over_time_at_a_steady_frame_rate) {
     for (const double fps : {60.0, 120.0, 59.0}) {
         gfx::HudState s{};
@@ -281,6 +326,10 @@ TEST_CASE(hud, banner_says_what_the_drift_is_doing) {
     s.circling = true;
     L = gfx::hud_layout(s, 1280, 720);
     CHECK(L.banner_title == "CIRCLING!");
+    s.zigzagging = true;
+    L = gfx::hud_layout(s, 1280, 720);
+    CHECK(L.banner_title == "ZIG-ZAG!");
+    s.zigzagging = false;
     s.circling = false;
     s.floor_changes = 0;
     s.near_pillar = false;
@@ -393,15 +442,16 @@ TEST_CASE(hud, slip_gauge_fills_toward_the_tail) {
         const gfx::HudLayout L = gfx::build_hud(b, s, 1280, 720);
         float lo = 1e9f;
         float hi = -1e9f;
-        // The gauge row sits 27u below the top margin inside the score panel.
-        const float row = L.m + 27.0f * L.u;
+        const gfx::HudRect& g = L.slip;
+        REQUIRE(g.visible());
         for (const gfx::HudVertex& v : b.verts) {
-            if (v.r == kAmber.r && v.g == kAmber.g && v.b == kAmber.b && v.y >= row - 0.5f && v.y <= row + 2.0f * L.u + 0.5f) {
+            if (v.r == kAmber.r && v.g == kAmber.g && v.b == kAmber.b && v.y >= g.y - 0.5f &&
+                v.y <= g.y + g.h + 0.5f) {
                 lo = std::min(lo, v.x);
                 hi = std::max(hi, v.x);
             }
         }
-        const float mid = L.m + std::floor(0.5f * (L.score.w - 6.0f * L.u));
+        const float mid = g.x + std::floor(0.5f * g.w);
         return std::pair<float, float>{lo - mid, hi - mid};
     };
     const auto [l_lo, l_hi] = amber_span(45.0);   // velocity left of the nose: tail out left

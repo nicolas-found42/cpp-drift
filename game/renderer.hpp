@@ -34,7 +34,9 @@ static_assert(sizeof(ObjectUniforms) == 80, "ObjectUniforms must match MSL");
 struct HudUniforms {
     float viewport[2];
     float pad[2];
+    float material[4];
 };
+static_assert(sizeof(HudUniforms) == 32, "HudUniforms must match MSL");
 
 class Renderer {
 public:
@@ -104,6 +106,7 @@ private:
     MTL::RenderPipelineState* scene_opaque_{nullptr};
     MTL::RenderPipelineState* scene_blend_{nullptr};
     MTL::RenderPipelineState* hud_pipeline_{nullptr};
+    MTL::Texture* hud_atlas_{nullptr};
     MTL::DepthStencilState* depth_write_{nullptr};
     MTL::DepthStencilState* depth_test_only_{nullptr};
     MTL::DepthStencilState* depth_off_{nullptr};

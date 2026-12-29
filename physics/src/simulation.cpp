@@ -8,9 +8,12 @@ namespace drift {
 
 namespace {
 
-// Anti-circle thresholds: generous for real 90-240 deg sweepers, unforgiving on continuous circles.
+// Anti-circle & anti-zigzag thresholds: generous for real committed 45-240 deg corner arcs and
+// clean pillar S-turns, unforgiving on continuous circles or straight-line fish-tailing ("manji").
 constexpr double kTurnFreeRad = 1.35 * kPi;   // ~243 deg in one direction before penalty starts
 constexpr double kTurnFullRad = 1.85 * kPi;   // ~333 deg -> full circle penalty
+constexpr double kZigZagMinLegSec = 1.55;     // committed drift leg duration before clean reversal
+constexpr double kZigZagMinLegRad = 0.55;     // ~31.5 deg real heading arc before clean reversal
 constexpr double kTrailSamplePeriod = 0.5;    // 0.5 s between breadcrumbs (32 * 0.5 = 16 s window)
 constexpr double kStaleRadiusSq = 16.0 * 16.0;
 constexpr double kSmallLoopRadiusSq = 12.0 * 12.0;
@@ -37,8 +40,10 @@ void reset_combo_fields(DriftScore& sc) noexcept {
     sc.floor_changes = 0;
     sc.visited_floors_mask = 0;
     sc.circling = false;
+    sc.zigzagging = false;
     sc.circle_penalty_rate = 0.0;
     sc.same_dir_turn_rad = 0.0;
+    sc.same_dir_drift_time = 0.0;
     sc.turn_sign = 0;
 }
 
@@ -78,17 +83,20 @@ void update_drift_score(DriftScore& sc, const CarState& s, double dt, bool impac
     if (changed_floor) {
         const int prev_floor = sc.last_floor;
         sc.last_floor = s.floor_index;
-        // Arriving on a new floor refreshes spatial heat and turn accumulation.
+        // Arriving on a new floor refreshes spatial heat and circling turn budget, but does NOT
+        // wipe zig-zag heat: you must earn floor bonuses cleanly without straight-line wiggles.
         sc.stale_heat = 0.0;
         sc.same_dir_turn_rad = 0.0;
+        sc.same_dir_drift_time = 0.0;
         sc.turn_sign = 0;
         sc.same_pillar_time = 0.0;
         sc.last_pillar_id = -1;
+        const bool clean_climb = (sc.zigzag_heat < 0.35);
         if (prev_floor >= 0 && prev_floor < static_cast<int>(sc.floor_cooldown.size())) {
             sc.floor_cooldown[static_cast<std::size_t>(prev_floor)] = kFloorBonusCooldown;
         }
         const bool real_chain = sc.combo >= 100.0 || sc.drift_time >= kFloorChainMinDriftTime;
-        if (!impact && real_chain) {
+        if (!impact && real_chain && clean_climb) {
             if (sc.visited_floors_mask == 0u) {
                 sc.visited_floors_mask = floor_bit(prev_floor);
             }
@@ -130,6 +138,7 @@ void update_drift_score(DriftScore& sc, const CarState& s, double dt, bool impac
         sc.near_pillar = false;
         sc.scraping = contact;
         sc.stale_heat = 0.0;
+        sc.zigzag_heat = 0.0;
         sc.same_pillar_time = 0.0;
         sc.last_pillar_id = -1;
         return;
@@ -170,28 +179,57 @@ void update_drift_score(DriftScore& sc, const CarState& s, double dt, bool impac
         }
     }
 
-    // ---- Signal A: continuous same-direction revolution counter --------------------------------
+    // ---- Signal A: continuous same-direction revolution counter + anti-zigzag ("manji") --------
     double turn_pen = 0.0;
     if (sc.drifting && !contact) {
         const int cur_sign = (beta < 0.0) ? 1 : -1;  // left drift (tail right) => +1
-        if (sc.turn_sign != 0 && cur_sign != sc.turn_sign && beta_deg > 14.0) {
-            // Clean opposite-direction transition resets continuous revolution counter.
+        if (sc.turn_sign != 0 && cur_sign != sc.turn_sign && beta_deg > 12.0) {
+            const double leg_time = sc.same_dir_drift_time;
+            const double leg_turn = std::abs(sc.same_dir_turn_rad);
+            if (s.ramp_index >= 0) {
+                // Fish-tailing back and forth inside a straight connecting ramp chute is forbidden.
+                sc.zigzag_heat = std::min(1.0, sc.zigzag_heat + 0.95);
+                ++sc.rapid_flips;
+            } else if (leg_time < kZigZagMinLegSec || leg_turn < kZigZagMinLegRad) {
+                // Rapid or low-curvature straight-line reversal ("manji" zig-zag): heat up!
+                const double short_t = clamp01((kZigZagMinLegSec - leg_time) / 0.85);
+                const double flat_turn = clamp01((kZigZagMinLegRad - leg_turn) / 0.40);
+                const double sev = std::max(short_t, flat_turn);
+                sc.zigzag_heat = std::min(1.0, sc.zigzag_heat + 0.30 + 0.14 * sev);
+                ++sc.rapid_flips;
+            }
             sc.same_dir_turn_rad = 0.0;
+            sc.same_dir_drift_time = 0.0;
         }
         sc.turn_sign = cur_sign;
+        sc.same_dir_drift_time += dt;
         sc.same_dir_turn_rad += s.yaw_rate * dt;
         const double abs_turn = std::abs(sc.same_dir_turn_rad);
         if (abs_turn > kTurnFreeRad) {
             turn_pen = clamp01((abs_turn - kTurnFreeRad) / (kTurnFullRad - kTurnFreeRad));
         }
-    } else if (!sc.drifting && !contact && speed > 2.0) {
-        const double decay = speed * dt * 0.15;
-        if (std::abs(sc.same_dir_turn_rad) <= decay) {
-            sc.same_dir_turn_rad = 0.0;
-            sc.turn_sign = 0;
+        // Only a genuinely committed curving arc cools zig-zag heat meaningfully.
+        if (sc.same_dir_drift_time >= 1.25 && abs_turn >= 0.50) {
+            sc.zigzag_heat = std::max(0.0, sc.zigzag_heat - 0.55 * dt);
         } else {
-            sc.same_dir_turn_rad -= std::copysign(decay, sc.same_dir_turn_rad);
+            sc.zigzag_heat = std::max(0.0, sc.zigzag_heat - 0.05 * dt);
         }
+    } else if (!sc.drifting && !contact && speed > 2.0) {
+        // Hold turn_sign and same_dir_turn_rad briefly across fast direction-change crossings
+        // through beta == 0 so straight-line manji flicks cannot reset the anti-zigzag detector.
+        if (sc.idle_time > 0.35) {
+            const double decay = speed * dt * 0.15;
+            if (std::abs(sc.same_dir_turn_rad) <= decay) {
+                sc.same_dir_turn_rad = 0.0;
+            } else {
+                sc.same_dir_turn_rad -= std::copysign(decay, sc.same_dir_turn_rad);
+            }
+        }
+        if (sc.idle_time > 0.90) {
+            sc.turn_sign = 0;
+            sc.same_dir_drift_time = 0.0;
+        }
+        sc.zigzag_heat = std::max(0.0, sc.zigzag_heat - 0.15 * dt);
     }
 
     // ---- Signal B: spatial breadcrumb revisit & tight-loop detector ----------------------------
@@ -245,15 +283,18 @@ void update_drift_score(DriftScore& sc, const CarState& s, double dt, bool impac
     }
 
     const double circle_pen = std::max({turn_pen, sc.stale_heat, pillar_pen});
-    sc.circle_penalty_rate = sc.drifting ? circle_pen : 0.0;
+    const double zigzag_pen = clamp01((sc.zigzag_heat - 0.52) / 0.42);
+    const double bad_line_pen = std::max(circle_pen, zigzag_pen);
+    sc.circle_penalty_rate = sc.drifting ? bad_line_pen : 0.0;
     sc.circling = sc.drifting && !contact && circle_pen > 0.35;
-    sc.near_pillar = raw_near_pillar && pillar_fresh > 0.25 && !sc.circling;
+    sc.zigzagging = sc.drifting && !contact && zigzag_pen > 0.35;
+    sc.near_pillar = raw_near_pillar && pillar_fresh > 0.25 && !sc.circling && !sc.zigzagging;
 
     if (sc.drifting) {
         if (!was_drifting && sc.combo > 0.0) ++sc.links;  // caught again inside the grace window
         sc.idle_time = 0.0;
         if (!contact) {
-            const double freshness = clamp01(1.0 - circle_pen);
+            const double freshness = clamp01(1.0 - bad_line_pen);
             const double mult_cap = max_multiplier_for(sc);
             if (freshness > 0.0) {
                 if (sc.visited_floors_mask == 0u) {
@@ -265,9 +306,10 @@ void update_drift_score(DriftScore& sc, const CarState& s, double dt, bool impac
                 sc.multiplier = std::min(mult_cap, 1.0 + 0.5 * std::floor(sc.drift_time / 2.0));
                 sc.combo += beta_deg * speed * 0.1 * sc.multiplier * bonus * freshness * dt;
             }
-            // Active circling penalty: bleed multiplier and combo when stubbornly orbiting in place.
-            if (circle_pen > 0.5) {
-                const double excess = (circle_pen - 0.5) * 2.0;  // 0..1
+            // Active circling / zig-zagging penalty: bleed multiplier and combo when orbiting in
+            // place or fish-tailing down straights.
+            if (bad_line_pen > 0.5) {
+                const double excess = (bad_line_pen - 0.5) * 2.0;  // 0..1
                 sc.drift_time = std::max(0.0, sc.drift_time - 3.5 * excess * dt);
                 sc.multiplier = std::min(mult_cap, 1.0 + 0.5 * std::floor(sc.drift_time / 2.0));
                 sc.combo = std::max(0.0, sc.combo - (260.0 + 0.22 * sc.combo) * excess * dt);
@@ -474,11 +516,12 @@ void Simulation::step_dt(const ControlInput& raw, double dt) {
     if (next.ramp_index < 0 && active_g.surface_variation) {
         const double cy = std::cos(next.yaw);
         const double sy = std::sin(next.yaw);
+        std::array<Vec2, kWheelCount> wheel_pts{};
         for (std::size_t w = 0; w < kWheelCount; ++w) {
             const Vec2 o = params_.wheel_offset(w);
-            const Vec2 wp{next.pos.x + cy * o.x - sy * o.y, next.pos.y + sy * o.x + cy * o.y};
-            wheel_grip[w] = surface_grip_at(active_g, wp);
+            wheel_pts[w] = {next.pos.x + cy * o.x - sy * o.y, next.pos.y + sy * o.x + cy * o.y};
         }
+        wheel_grip = surface_grip_at_4(active_g, wheel_pts);
     }
 
     // Apply exact Newtonian slope gravity only when driving on a vertical ramp.

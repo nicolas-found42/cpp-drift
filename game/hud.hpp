@@ -1,4 +1,4 @@
-// hud.hpp — screen-space HUD built from coloured quads (no textures, no font files).
+// hud.hpp — screen-space HUD built from SDF glyph/icon quads and a small material tile.
 #pragma once
 
 #include <array>
@@ -8,14 +8,18 @@
 #include <string_view>
 #include <vector>
 
+#include "hud_atlas.hpp"
+
 namespace gfx {
 
-/// Matches `struct HudVertex` in MSL (packed_float2 + packed_float4 = 24 bytes).
+/// Matches `struct HudVertex` in MSL (packed_float2 + packed_float4 + packed_float2 + float).
 struct HudVertex {
     float x, y;
     float r, g, b, a;
+    float u, v;
+    float mode;  ///< 0 = SDF atlas coverage, 1 = material tile
 };
-static_assert(sizeof(HudVertex) == 24, "HudVertex layout must match the MSL struct");
+static_assert(sizeof(HudVertex) == 36, "HudVertex layout must match the MSL struct");
 
 struct Rgba {
     float r, g, b, a;
@@ -48,6 +52,7 @@ struct HudState {
     bool near_pillar{false}; ///< "PILLAR CLIP" bonus running
     bool scraping{false};    ///< touching something: the slide earns nothing
     bool circling{false};    ///< going in circles / donutting: penalized
+    bool zigzagging{false};  ///< straight-line fish-tailing ("manji"): penalized
     int links{0};            ///< drifts chained into the running combo
     int floor_changes{0};    ///< floors climbed/descended during the running combo
     double banked{0};        ///< points of the last combo that banked
@@ -98,15 +103,17 @@ enum class HudButton { Mute = 0, Reset, Pause, Camera, Count, None = Count };
 /// Where every HUD element sits for a given state and drawable size. build_hud draws into
 /// exactly these rects; tests check them for bounds and overlaps, main hit-tests clicks.
 struct HudLayout {
-    float u{1};  ///< font pixel size
-    float m{6};  ///< margin
+    float u{1};  ///< HUD logical pixel size
+    float m{8};  ///< outer margin
     HudRect score, telemetry, status, chassis, tach, help, banner, pause;
+    HudRect slip;  ///< signed slip gauge inside the score plate
     std::array<HudRect, static_cast<std::size_t>(HudButton::Count)> buttons{};
     std::vector<std::string> help_lines;
     std::string banner_title, banner_line;
     Rgba banner_colour{1, 1, 1, 1};
-    float banner_scale{1};
-    bool status_compact{false};  ///< level name folded onto the camera line (short windows)
+    float banner_scale{1};      ///< title em size in drawable pixels
+    float banner_line_scale{1}; ///< detail em size in drawable pixels
+    bool status_compact{false}; ///< level name folded onto the camera line (short windows)
     /// Every element that must not overlap another (the pause panel is a modal overlay).
     std::vector<HudRect> panels() const;
 };
@@ -122,10 +129,25 @@ public:
     /// Drops whatever the previous frame drew past the end of this one.
     void end_frame();
     void quad(float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3, Rgba c);
+    void quad_uv(float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3,
+                 float u0, float v0, float u1, float v1, Rgba c, float mode);
+    void triangle(float x0, float y0, float x1, float y1, float x2, float y2, Rgba c);
+    void triangle_uv(float x0, float y0, float x1, float y1, float x2, float y2,
+                     float u0, float v0, float u1, float v1, float u2, float v2, Rgba c, float mode);
     void rect(float x, float y, float w, float h, Rgba c);
-    /// Draws text with the 5x7 font at integer pixel `scale`; returns width in pixels.
-    float text(std::string_view s, float x, float y, float scale, Rgba c, bool shadow = true);
-    static float text_width(std::string_view s, float scale);
+    void rect_material(float x, float y, float w, float h, Rgba c, float tile_px);
+    /// Axis-aligned rectangle with the top-right and bottom-left corners chamfered.
+    void cut_rect(float x, float y, float w, float h, float cut, Rgba c);
+    void cut_rect_material(float x, float y, float w, float h, float cut, Rgba c, float tile_px);
+    void line(float x0, float y0, float x1, float y1, float thickness, Rgba c);
+    /// Draws text with SDF glyphs; `px` is the em height in drawable pixels and `y` is the em-box
+    /// top. Returns the drawn width in pixels.
+    float text(std::string_view s, float x, float y, float px, Rgba c, bool shadow = true,
+               float tracking = 0.0f,
+               hud_atlas::Face face = hud_atlas::Face::Display);
+    float icon(hud_atlas::Icon id, float x, float y, float px, Rgba c);
+    static float text_width(std::string_view s, float px, float tracking = 0.0f,
+                            hud_atlas::Face face = hud_atlas::Face::Display);
 
     /// Partition of `verts` for GPU-retained static HUD upload:
     ///   [0, pre_vertex_count())                           — pre-panel flash overlay (0 or 6 verts)
@@ -141,13 +163,14 @@ private:
                                              std::uint32_t w, std::uint32_t h);
 
     struct Line {
-        static constexpr std::size_t kInlineCap = 96;
+        static constexpr std::size_t kInlineCap = 128;
         std::array<char, kInlineCap> inline_buf{};
         std::string overflow;
         std::size_t len{0};
-        float x{0}, y{0}, scale{0};
+        float x{0}, y{0}, px{0}, tracking{0};
         Rgba colour{0, 0, 0, 0};
         bool shadow{false};
+        std::uint8_t face{0};
         std::size_t begin{0}, end{0};  ///< vertex range in `verts`
         float width{0};
 
@@ -169,8 +192,6 @@ private:
         bool manual{false};
         bool handbrake{false};
         int physics_hz{0};
-        int fps_width_px{0};
-        bool fps_split{false};
         std::string camera_name;
         std::string level_name;
         std::string floor_code;
@@ -181,7 +202,8 @@ private:
     };
 
     HudVertex* append(std::size_t count);
-    float glyphs(std::string_view s, float x, float y, float scale, Rgba c);
+    float glyphs(std::string_view s, float x, float y, float px, Rgba c,
+                 float tracking, hud_atlas::Face face, bool shadow);
 
     std::vector<Line> lines_;
     std::size_t vertex_{0};  ///< where the next vertex goes
@@ -194,20 +216,19 @@ private:
     std::size_t static_line_end_{0};
     std::size_t last_frame_verts_{0};
     std::uint64_t static_revision_{0};
-    // Cached status-line geometry for zero-alloc dynamic FPS placement.
     float cached_fps_y_{0.0f};
-    float cached_total_num_x_{0.0f};
-    float cached_best_num_x_{0.0f};
+    float cached_score_x_{0.0f};
 };
 
-/// UI scale for a drawable of w x h pixels: integer font-pixel size that keeps the HUD legible
+/// UI scale for a drawable of w x h pixels: logical pixel size that keeps the HUD legible
 /// on a 1x display, unchanged in physical size on Retina, and inside narrow windows.
 int hud_scale(std::uint32_t w, std::uint32_t h);
 
 HudLayout hud_layout(const HudState& s, std::uint32_t w, std::uint32_t h);
 
 /// Builds the HUD and returns a reference to the batch's cached layout (zero per-frame heap copy).
-const HudLayout& build_hud_cached(HudBatch& batch, const HudState& s, std::uint32_t w, std::uint32_t h);
+const HudLayout& build_hud_cached(HudBatch& batch, const HudState& s, std::uint32_t w,
+                                  std::uint32_t h);
 
 /// Builds the HUD and returns the layout it used.
 HudLayout build_hud(HudBatch& batch, const HudState& s, std::uint32_t w, std::uint32_t h);

@@ -91,113 +91,114 @@ void spawn_box(Garage& g) {
 namespace detail {
 
 Garage build_practice_floor(double base_z) {
-    // B1F: Extended Tokyo practice floor — keeps the original central 5.56 m practice zone intact,
-    // surrounded by huge outer drift wings and four 10 m corner drift rings.
-    Garage g = covered_floor(Level::Practice, base_z, 3.8, 0.0, {-16.0, 0.0});
-    // Original core practice columns.
+    // B1F: Tight compact Tokyo practice floor — keeps the iconic 5.56 m central practice zone
+    // surrounded by dense 12 m concrete column bays and four tight corner drift rings.
+    Garage g = covered_floor(Level::Practice, base_z, 3.6, 0.0, {-16.0, 0.0});
+    // Core practice columns.
     pillars(g, {-14.0, -7.0, 0.0, 7.0, 14.0}, {-6.5, 6.5}, 0.35);
-    // Extended structural bay grid (wide 18 m aisles).
-    pillars(g, {-54.0, -36.0, -18.0, 0.0, 18.0, 36.0, 54.0}, {-46.0, -24.0, 24.0, 46.0}, 0.55);
-    pillars(g, {-54.0, -36.0, 36.0, 54.0}, {-6.5, 6.5}, 0.55);
-    lights(g, {-64.0, -48.0, -32.0, -16.0, 0.0, 16.0, 32.0, 48.0, 64.0},
-           {-50.0, -34.0, -16.0, 0.0, 16.0, 34.0, 50.0});
-    bays(g, 64.0, 55.0, 61.2, 3.2);
-    for (double y : {-2.5, 2.5}) line(g, {-62.0, y}, {62.0, y}, PaintColor::Yellow, 0.12);
-    for (double y : {-35.0, 35.0}) dashed_lane(g, 64.0, y, 7.0, 3.2);
+    // Compact surrounding structural column grid (12 m tight bays).
+    pillars(g, {-30.0, -18.0, -6.0, 6.0, 18.0, 30.0}, {-32.0, -19.0, 19.0, 32.0}, 0.50);
+    pillars(g, {-30.0, 30.0}, {-6.5, 6.5}, 0.50);
+    lights(g, {-36.0, -24.0, -12.0, 0.0, 12.0, 24.0, 36.0},
+           {-34.0, -20.0, -6.5, 6.5, 20.0, 34.0});
+    bays(g, 38.0, 38.5, 43.2, 3.0);
+    for (double y : {-2.5, 2.5}) line(g, {-36.0, y}, {36.0, y}, PaintColor::Yellow, 0.12);
+    for (double y : {-25.5, 25.5}) dashed_lane(g, 38.0, y, 6.5, 3.0);
     ring_at(g, {0.0, 0.0}, 5.56, 0.14, 48, PaintColor::White, PaintColor::White);
-    for (double cx : {-45.0, 45.0}) {
-        for (double cy : {-35.0, 35.0}) {
-            ring_at(g, {cx, cy}, 8.5, 0.24, 36, PaintColor::Yellow, PaintColor::White);
+    for (double cx : {-24.0, 24.0}) {
+        for (double cy : {-25.5, 25.5}) {
+            ring_at(g, {cx, cy}, 5.2, 0.22, 32, PaintColor::Yellow, PaintColor::White);
         }
     }
-    for (double x : {-40.0, 0.0, 40.0}) {
-        g.markings.push_back({{x - 2.0, -52.0}, {x + 2.0, -52.0}, 1.0, PaintColor::White, true});
-        g.markings.push_back({{x + 2.0, 52.0}, {x - 2.0, 52.0}, 1.0, PaintColor::White, true});
+    for (double x : {-24.0, 0.0, 24.0}) {
+        g.markings.push_back({{x - 1.8, -36.5}, {x + 1.8, -36.5}, 0.9, PaintColor::White, true});
+        g.markings.push_back({{x + 1.8, 36.5}, {x - 1.8, 36.5}, 0.9, PaintColor::White, true});
     }
     spawn_box(g);
     return g;
 }
 
 Garage build_plaza_floor(double base_z) {
-    // 1F: Grand Gymkhana Hall — massive open central drift plaza with the 9.85 m ring, flanked by
-    // dual slalom column rows and outer perimeter sweepers.
-    Garage g = covered_floor(Level::Plaza, base_z, 5.0, 0.0, {0.0, -28.0});
+    // 1F: Compact Gymkhana Hall — central 9.85 m drift ring framed tightly by dual column rows
+    // and compact corner columns inside the 100 m x 88 m footprint.
+    Garage g = covered_floor(Level::Plaza, base_z, 4.6, 0.0, {0.0, -28.0});
     g.combo_crash_speed = 3.2;
-    // Core 16 gymkhana pillars.
+    // Core 16 gymkhana pillars + compact outer corner columns.
     pillars(g, {-30.0, -16.0, 16.0, 30.0}, {-38.0, -18.0, 18.0, 38.0}, 0.85);
-    // Extended east/west slalom wings (clear of the ramp galleries at |x| >= 69).
-    pillars(g, {-52.0, 52.0}, {-42.0, -18.0, 18.0, 42.0}, 0.80);
-    lights(g, {-64.0, -48.0, -32.0, -16.0, 0.0, 16.0, 32.0, 48.0, 64.0},
-           {-48.0, -24.0, 0.0, 24.0, 48.0});
+    pillars(g, {-38.0, 38.0}, {-38.0, 38.0}, 0.75);
+    lights(g, {-36.0, -24.0, -12.0, 0.0, 12.0, 24.0, 36.0},
+           {-36.0, -18.0, 0.0, 18.0, 36.0});
     ring_at(g, {0.0, 0.0}, 9.85, 0.50, 32, PaintColor::Yellow, PaintColor::Red);
-    bays(g, 64.0, 54.0, 61.0, 3.2);
-    for (double y : {-14.0, 14.0, -48.0, 48.0}) dashed_lane(g, 64.0, y, 7.0, 3.0);
-    for (double x : {-40.0, 0.0, 40.0}) {
-        g.markings.push_back({{x - 2.0, -50.0}, {x + 2.0, -50.0}, 1.0, PaintColor::White, true});
-        g.markings.push_back({{x + 2.0, 50.0}, {x - 2.0, 50.0}, 1.0, PaintColor::White, true});
+    bays(g, 38.0, 39.5, 43.2, 3.0);
+    for (double y : {-14.0, 14.0, -34.0, 34.0}) dashed_lane(g, 38.0, y, 6.5, 2.8);
+    for (double x : {-24.0, 0.0, 24.0}) {
+        g.markings.push_back({{x - 1.8, -36.5}, {x + 1.8, -36.5}, 0.9, PaintColor::White, true});
+        g.markings.push_back({{x + 1.8, 36.5}, {x - 1.8, 36.5}, 0.9, PaintColor::White, true});
     }
     spawn_box(g);
     return g;
 }
 
 Garage build_figure_eight_floor(double base_z) {
-    // 2F: Open-sided elevated Figure-Eight deck with dual central median islands, outer twin
-    // sweeper islands, and skyline views over the parapets.
-    Garage g = covered_floor(Level::FigureEight, base_z, 4.8, 1.15, {-31.0, -18.0});
-    // Original core columns + central median islands.
+    // 2F: Tight open-sided Figure-Eight deck with dual central median islands, outer apex
+    // islands, and compact structural columns framing a crisp technical double loop.
+    Garage g = covered_floor(Level::FigureEight, base_z, 4.4, 1.15, {-31.0, -18.0});
+    // Core columns + central median islands.
     pillars(g, {-24.0, -8.0, 8.0, 24.0}, {-10.0, 10.0}, 0.85);
     for (double x : {-16.0, 16.0}) {
         g.obstacles.push_back({{{x, 0.0}, {3.2, 0.85}, 0.0}, ObstacleKind::Barrier});
     }
-    // Extended outer structural columns + outer sweeper islands.
-    pillars(g, {-48.0, -24.0, 0.0, 24.0, 48.0}, {-40.0, 40.0}, 0.80);
-    pillars(g, {-50.0, 50.0}, {-14.0, 14.0}, 0.80);
-    for (double y : {-34.0, 34.0}) {
-        g.obstacles.push_back({{{0.0, y}, {8.0, 0.85}, 0.0}, ObstacleKind::Barrier});
-    }
-    lights(g, {-64.0, -48.0, -32.0, -16.0, 0.0, 16.0, 32.0, 48.0, 64.0},
-           {-48.0, -24.0, 0.0, 24.0, 48.0}, true);
-    bays(g, 64.0, 54.0, 60.5, 4.0);
-    for (double y : {-52.0, 52.0}) line(g, {-66.0, y}, {66.0, y}, PaintColor::Yellow, 0.22);
-    for (double y : {-20.0, 20.0}) dashed_lane(g, 60.0, y, 6.5, 3.0);
+    // Compact outer structural columns + south/east sweeper islands.
+    pillars(g, {-32.0, -16.0, 0.0, 16.0, 32.0}, {-32.0, 34.0}, 0.75);
+    g.obstacles.push_back({{{0.0, -26.0}, {6.5, 0.85}, 0.0}, ObstacleKind::Barrier});
+    g.obstacles.push_back({{{20.0, 26.0}, {5.5, 0.85}, 0.0}, ObstacleKind::Barrier});
+    lights(g, {-36.0, -24.0, -12.0, 0.0, 12.0, 24.0, 36.0},
+           {-34.0, -17.0, 0.0, 17.0, 34.0}, true);
+    bays(g, 38.0, 38.5, 43.2, 3.6);
+    for (double y : {-36.5, 36.5}) line(g, {-39.0, y}, {39.0, y}, PaintColor::Yellow, 0.20);
+    for (double y : {-20.0, 20.0}) dashed_lane(g, 36.0, y, 6.0, 2.8);
     for (double y : {-6.2, 6.2}) line(g, {-6.0, y}, {6.0, y}, PaintColor::Yellow, 0.18);
     spawn_box(g);
     return g;
 }
 
 Garage build_night_shift_floor(double base_z) {
-    // 3F: Open-sided P2 Night Shift deck with wide north-south spine and dual extended bays.
-    Garage g = covered_floor(Level::NightShift, base_z, 5.4, 1.16, {0.0, 0.0});
-    // Core columns.
+    // 3F: Tight open-sided P2 Night Shift deck with central north-south spine flanked by dense
+    // technical column bays and east-wing apex columns.
+    Garage g = covered_floor(Level::NightShift, base_z, 4.8, 1.16, {0.0, 0.0});
+    // Core spine columns.
     pillars(g, {-28.0, -14.0, 14.0, 28.0}, {-28.0, 0.0, 28.0}, 0.70);
-    // Extended east/west bay columns.
-    pillars(g, {-50.0, 50.0}, {-36.0, 0.0, 36.0}, 0.70);
-    lights(g, {-64.0, -48.0, -32.0, -16.0, 0.0, 16.0, 32.0, 48.0, 64.0},
-           {-50.0, -34.0, -17.0, 0.0, 17.0, 34.0, 50.0});
-    bays(g, 64.0, 53.0, 60.5, 3.5);
-    for (double y : {-44.0, -20.0, 20.0, 44.0}) dashed_lane(g, 64.0, y, 6.5, 3.0);
-    for (double y : {-28.0, 0.0, 28.0}) {
-        g.markings.push_back({{0.0, y - 2.2}, {0.0, y + 2.2}, 1.0, PaintColor::White, true});
+    // Tight east-wing & outer north/south columns (keeping the west handbrake & center spine clear).
+    pillars(g, {18.0, 32.0}, {-14.0, 14.0}, 0.65);
+    pillars(g, {-28.0, -14.0, 14.0, 28.0}, {36.0}, 0.65);
+    pillars(g, {-28.0, 28.0}, {-36.0}, 0.65);
+    lights(g, {-36.0, -24.0, -12.0, 0.0, 12.0, 24.0, 36.0},
+           {-36.0, -24.0, -12.0, 0.0, 12.0, 24.0, 36.0});
+    bays(g, 38.0, 39.5, 43.2, 3.2);
+    for (double y : {-20.0, 20.0}) dashed_lane(g, 38.0, y, 6.0, 2.8);
+    for (double y : {-24.0, 0.0, 24.0}) {
+        g.markings.push_back({{0.0, y - 2.0}, {0.0, y + 2.0}, 0.95, PaintColor::White, true});
     }
     spawn_box(g);
     return g;
 }
 
 Garage build_slalom_floor(double base_z) {
-    // 4F: Open-sided P3 Slalom expressway — 112 m long twin-row slalom corridor with sweeping
-    // north/south return boulevards feeding the final climb to the Roof Deck.
-    Garage g = covered_floor(Level::Slalom, base_z, 5.8, 1.80, {-28.0, 0.0});
-    // Extended 112 m twin slalom rows (9 pillars per side!).
-    pillars(g, {-56.0, -42.0, -28.0, -14.0, 0.0, 14.0, 28.0, 42.0, 56.0}, {-16.0, 16.0}, 0.65);
-    // Outer return-boulevard structural columns.
-    pillars(g, {-52.0, -26.0, 0.0, 26.0, 52.0}, {-44.0, 44.0}, 0.65);
-    lights(g, {-64.0, -48.0, -32.0, -16.0, 0.0, 16.0, 32.0, 48.0, 64.0},
-           {-50.0, -30.0, -8.0, 8.0, 30.0, 50.0}, true);
-    bays(g, 64.0, 53.0, 60.5, 4.0);
-    dashed_lane(g, 64.0, 0.0, 8.0, 3.2);
-    for (double y : {-32.0, 32.0}) dashed_lane(g, 64.0, y, 8.0, 3.2);
-    for (double x = -54.0; x <= 54.0; x += 12.0) {
-        g.markings.push_back({{x - 0.8, 3.3}, {x + 2.0, 3.3}, 1.10, PaintColor::White, true});
+    // 4F: Tight open-sided P3 Slalom deck — compact twin-row slalom corridor with tight return
+    // loops and south apex barrier feeding the final climb to the Roof Deck.
+    Garage g = covered_floor(Level::Slalom, base_z, 5.0, 1.80, {-28.0, 0.0});
+    // Compact twin slalom rows (preserving the core 14 m central columns + tight ends).
+    pillars(g, {-36.0, -28.0, -14.0, 0.0, 14.0, 28.0, 36.0}, {-16.0, 16.0}, 0.65);
+    // Tight outer return-loop columns.
+    pillars(g, {-36.0, -24.0, -12.0, 0.0, 12.0, 24.0, 36.0}, {-32.0, 34.0}, 0.65);
+    g.obstacles.push_back({{{0.0, -24.5}, {5.0, 0.75}, 0.0}, ObstacleKind::Barrier});
+    lights(g, {-36.0, -24.0, -12.0, 0.0, 12.0, 24.0, 36.0},
+           {-34.0, -16.0, 0.0, 16.0, 34.0}, true);
+    bays(g, 38.0, 38.5, 43.2, 3.6);
+    dashed_lane(g, 38.0, 0.0, 7.0, 3.0);
+    for (double y : {-24.0, 24.0}) dashed_lane(g, 36.0, y, 7.0, 3.0);
+    for (double x = -30.0; x <= 30.0; x += 12.0) {
+        g.markings.push_back({{x - 0.8, 3.3}, {x + 2.0, 3.3}, 1.0, PaintColor::White, true});
     }
     spawn_box(g);
     return g;

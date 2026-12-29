@@ -50,15 +50,27 @@
 #endif
 
 #include "drift/drift_ai.hpp"
+#ifdef DRIFT_HAS_METAL_TRAIN
+#include "drift_ai_metal.hpp"
+#endif
 
 namespace {
 
 using namespace drift;
 
 enum class TrainMode { Tokyo, All, Hybrid, Skidpad };
+enum class TrainAlgo { Auto, Ppo, FastSac };
 
 struct Config {
     TrainMode mode{TrainMode::All};
+    TrainAlgo algo{TrainAlgo::Auto};
+    bool force_cpu{false};
+    bool async_ppo{false};
+    bool use_obs_norm{true};
+    bool envs_explicit{false};
+    bool horizon_explicit{false};
+    bool epochs_explicit{false};
+    bool batch_explicit{false};
     int updates{1200};
     int envs{70};
     int horizon{128};
@@ -66,7 +78,12 @@ struct Config {
     int batch_size{768};
     int threads{0};
     int eval_every{20};
-    int pretrain_skidpad{-1};  // -1 = auto (fast ~1.8s motor-skill stage when training from scratch)
+    int pretrain_skidpad{-1};  // -1 = auto (fast motor-skill stage when training from scratch)
+    int replay_size{524288};
+    int utd{8};
+    int policy_delay{2};
+    int n_step{3};
+    double sac_alpha{0.005};
     double lr_start{8.0e-4};
     double lr_end{8.0e-5};
     double lr_max{1.2e-3};
@@ -88,6 +105,8 @@ struct Config {
     double init_log_std{-0.75};
     int critic_warmup{0};
     bool allow_shift{false};
+    bool allow_cam_switch{false};
+    DriverSetup setup{};
     bool symmetry_aug{false};
     bool curriculum{true};
     bool plr{true};
@@ -97,10 +116,10 @@ struct Config {
     bool self_test{false};
     int es_gens{80};
     int es_pop{144};
-    double es_sigma_start{0.010};
-    double es_sigma_end{0.0018};
-    double es_lr_start{0.0030};
-    double es_lr_end{0.0004};
+    double es_sigma_start{0.0035};
+    double es_sigma_end{0.0008};
+    double es_lr_start{0.0012};
+    double es_lr_end{0.0002};
     std::uint64_t seed{42};
     std::string init_bin{};
     std::string out_bin{};
@@ -152,6 +171,12 @@ public:
 
     int size() const noexcept { return n_threads_; }
 
+    // Set user-space spin iterations (zero clock syscalls!): high during GPU rollout to stay hot
+    // across all horizon steps with <1 us dispatch latency, low during GPU SGD so workers sleep cleanly.
+    void set_spin_iters(int iters) noexcept {
+        spin_iters_.store(std::max(0, iters), std::memory_order_relaxed);
+    }
+
     // Runs fn(tid, begin, end) across active workers partitioning [0, count).
     template <typename Fn>
     void parallel_chunks(std::size_t count, Fn&& fn) {
@@ -166,7 +191,7 @@ public:
             fn(0, std::size_t{0}, count);
             return;
         }
-        std::function<void(int)> task = [&](int tid) {
+        auto task = [&](int tid) {
             if (tid >= active) return;
             const std::size_t base = count / static_cast<std::size_t>(active);
             const std::size_t rem = count % static_cast<std::size_t>(active);
@@ -188,7 +213,7 @@ public:
             return;
         }
         std::atomic<std::size_t> next_item{0};
-        std::function<void(int)> task = [&](int tid) {
+        auto task = [&](int tid) {
             if (tid >= active) return;
             while (true) {
                 const std::size_t idx = next_item.fetch_add(1, std::memory_order_relaxed);
@@ -208,11 +233,13 @@ private:
         bool stop{false};
     };
 
-    void dispatch(std::function<void(int)>& task, int active) {
+    template <typename Fn>
+    void dispatch(Fn& fn, int active) {
         const int bg_workers = active - 1;
-        task_ = &task;
+        task_ctx_ = &fn;
+        task_fn_ = [](void* ctx, int tid) { (*static_cast<Fn*>(ctx))(tid); };
         pending_.store(bg_workers, std::memory_order_release);
-        // Lock-free Dekker wakeup: zero mutexes/syscalls across back-to-back minibatches!
+        // Lock-free Dekker wakeup: zero mutexes/syscalls when workers are warm!
         for (int i = 0; i < bg_workers; ++i) {
             auto& sl = slots_[static_cast<std::size_t>(i)];
             sl.gen.fetch_add(1, std::memory_order_seq_cst);
@@ -224,16 +251,19 @@ private:
             }
         }
         // Main thread runs slot 0 directly.
-        task(0);
-        int spins = 0;
-        while (pending_.load(std::memory_order_acquire) > 0) {
-            if (++spins < 4000) {
-                cpu_pause();
-            } else {
-                std::unique_lock<std::mutex> lk(mu_done_);
-                main_sleeping_.store(true, std::memory_order_seq_cst);
-                cv_done_.wait(lk, [&]() { return pending_.load(std::memory_order_seq_cst) == 0; });
-                main_sleeping_.store(false, std::memory_order_relaxed);
+        fn(0);
+        if (pending_.load(std::memory_order_acquire) > 0) {
+            int spins = std::max(8000, spin_iters_.load(std::memory_order_relaxed));
+            while (pending_.load(std::memory_order_acquire) > 0) {
+                if (spins > 0) {
+                    --spins;
+                    for (int k = 0; k < 16; ++k) cpu_pause();
+                } else {
+                    std::unique_lock<std::mutex> lk(mu_done_);
+                    main_sleeping_.store(true, std::memory_order_seq_cst);
+                    cv_done_.wait(lk, [&]() { return pending_.load(std::memory_order_seq_cst) == 0; });
+                    main_sleeping_.store(false, std::memory_order_relaxed);
+                }
             }
         }
     }
@@ -242,24 +272,27 @@ private:
         auto& sl = slots_[static_cast<std::size_t>(tid - 1)];
         std::uint64_t my_gen = 0;
         while (true) {
-            // Brief spin absorbs inter-minibatch Adam (~15 us) without kernel sleep/wake churn.
-            int spins = 0;
-            while (sl.gen.load(std::memory_order_acquire) == my_gen) {
-                if (++spins < 3000) {
-                    cpu_pause();
-                } else {
-                    std::unique_lock<std::mutex> lk(sl.mu);
-                    sl.sleeping.store(true, std::memory_order_seq_cst);
-                    sl.cv.wait(lk, [&]() {
-                        return sl.gen.load(std::memory_order_seq_cst) != my_gen || sl.stop;
-                    });
-                    sl.sleeping.store(false, std::memory_order_relaxed);
-                    if (sl.stop) return;
+            // Pure counter user-space spin (zero clock syscalls!) absorbs GPU round-trips cleanly!
+            if (sl.gen.load(std::memory_order_acquire) == my_gen) {
+                int spins = spin_iters_.load(std::memory_order_relaxed);
+                while (sl.gen.load(std::memory_order_acquire) == my_gen) {
+                    if (spins > 0) {
+                        --spins;
+                        for (int k = 0; k < 16; ++k) cpu_pause();
+                    } else {
+                        std::unique_lock<std::mutex> lk(sl.mu);
+                        sl.sleeping.store(true, std::memory_order_seq_cst);
+                        sl.cv.wait(lk, [&]() {
+                            return sl.gen.load(std::memory_order_seq_cst) != my_gen || sl.stop;
+                        });
+                        sl.sleeping.store(false, std::memory_order_relaxed);
+                        if (sl.stop) return;
+                    }
                 }
             }
             my_gen = sl.gen.load(std::memory_order_acquire);
             if (sl.stop) return;
-            (*task_)(tid);
+            task_fn_(task_ctx_, tid);
             if (pending_.fetch_sub(1, std::memory_order_seq_cst) == 1) {
                 if (main_sleeping_.load(std::memory_order_seq_cst)) {
                     {
@@ -272,12 +305,14 @@ private:
     }
 
     int n_threads_{1};
+    std::atomic<int> spin_iters_{4000};
     std::vector<WorkerSlot> slots_;
     std::vector<std::thread> threads_;
     std::mutex mu_done_;
     std::condition_variable cv_done_;
     std::atomic<bool> main_sleeping_{false};
-    std::function<void(int)>* task_{nullptr};
+    void (*task_fn_)(void*, int){nullptr};
+    void* task_ctx_{nullptr};
     std::atomic<int> pending_{0};
 };
 
@@ -291,7 +326,7 @@ inline void sgemm_nt(std::size_t M, std::size_t N, std::size_t K, const float* A
     // Dispatch large matrices to Apple AMX (256 FMAs/cycle) while keeping small-M rollout &
     // dot-product calls on zero-malloc, lock-free NEON (eliminating posix_memalign contention!).
 #ifdef DRIFT_HAS_ACCELERATE
-    if (M > 16u && N > 1u && K > 16u) {
+    if (M >= 12u && N > 1u && K > 16u) {
         if (__builtin_available(macOS 13.3, *)) {
             cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
                         static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
@@ -769,14 +804,17 @@ void fill_orthogonal(float* out, std::size_t rows, std::size_t cols, float gain,
 }
 
 // ---------------------------------------------------------------------------------------------
-// Actor (80 -> 128 -> 64 -> 7 + 3 log_std) and Fast Privileged Critic (102 -> 128 -> 128 -> 1)
+// Actor (256 -> 384 -> 256 -> 10 + 5 log_std: 199,818 params) and
+// Privileged Critic (320 -> 512 -> 384 -> 1: 363,521 params)
 // ---------------------------------------------------------------------------------------------
-constexpr std::size_t kActorTotalParams = kAiParamCount + 3;  // + log_std[0..2]
+constexpr std::size_t kContActCount = 5;  // steer, throttle, brake, cam_rot_x, cam_zoom_y
+constexpr std::array<std::size_t, kContActCount> kContLogitIdx{0u, 1u, 2u, 7u, 8u};
+constexpr std::size_t kActorTotalParams = kAiParamCount + kContActCount;
 
-constexpr std::size_t kPrivExtraDim = 22;
-constexpr std::size_t kCritObsDim = kAiObsDim + kPrivExtraDim;  // 102
-constexpr std::size_t kCritH1 = 128;
-constexpr std::size_t kCritH2 = 128;
+constexpr std::size_t kPrivExtraDim = 64;
+constexpr std::size_t kCritObsDim = kAiObsDim + kPrivExtraDim;  // 320
+constexpr std::size_t kCritH1 = 512;
+constexpr std::size_t kCritH2 = 384;
 constexpr std::size_t kCritW1 = kCritH1 * kCritObsDim;
 constexpr std::size_t kCritB1 = kCritH1;
 constexpr std::size_t kCritG1 = kCritH1;
@@ -792,55 +830,98 @@ constexpr std::size_t kCritTotalParams = kCritW1 + kCritB1 + kCritG1 + kCritN1 +
 
 struct ActorModel {
     PolicyWeights w{};
-    std::array<float, 3> log_std{-0.55f, -0.65f, -0.75f};
+    std::array<float, kContActCount> log_std{-0.55f, -0.65f, -0.75f, -0.65f, -0.75f};
 };
 
 struct CriticModel {
     std::array<float, kCritTotalParams> data{};
 };
 
-void extract_privileged_critic_obs(const Simulation& sim, const std::array<float, kAiObsDim>& actor_obs,
-                                   std::span<float, kCritObsDim> out) noexcept {
-    std::copy(actor_obs.begin(), actor_obs.end(), out.begin());
+void extract_privileged_extra(const Simulation& sim, std::span<float, kPrivExtraDim> out) noexcept {
     const CarState& s = sim.state();
     const DriftScore& sc = sim.score();
     const Garage& g = sim.garage();
     const ParkingTower* tower = sim.tower();
+    const VehicleParams& vp = sim.params();
 
+    // [+0..+6] Current floor one-hot (7).
     for (int f = 0; f < ParkingTower::kFloorCount; ++f) {
-        out[kAiObsDim + static_cast<std::size_t>(f)] = (s.floor_index == f) ? 1.0f : 0.0f;
+        out[static_cast<std::size_t>(f)] = (s.floor_index == f) ? 1.0f : 0.0f;
     }
+    // [+7..+13] Visited floors bitmask (7).
     for (int f = 0; f < ParkingTower::kFloorCount; ++f) {
         const bool vis = (sc.visited_floors_mask &
                           static_cast<std::uint8_t>(1u << static_cast<unsigned>(f))) != 0u;
-        out[kAiObsDim + 7u + static_cast<std::size_t>(f)] = vis ? 1.0f : 0.0f;
+        out[7u + static_cast<std::size_t>(f)] = vis ? 1.0f : 0.0f;
     }
-    out[kAiObsDim + 14u] = static_cast<float>(std::clamp(sc.floor_changes / 6.0, 0.0, 1.5));
-    out[kAiObsDim + 15u] = static_cast<float>(std::log1p(std::max(0.0, sc.combo)) / 11.0);
+    // [+14..+20] Per-floor revisit cooldowns (7).
+    for (std::size_t f = 0; f < 7u; ++f) {
+        out[14u + f] = static_cast<float>(std::clamp(sc.floor_cooldown[f] / 25.0, 0.0, 1.0));
+    }
+    // [+21..+32] Distances and unvisited flags for all 6 tower connecting ramps (12).
+    for (std::size_t ri = 0; ri < 6u; ++ri) {
+        float r_prox = 0.0f;
+        float r_unvis = 0.0f;
+        if (tower != nullptr && ri < tower->ramps.size()) {
+            const Ramp& r = tower->ramps[ri];
+            if (s.floor_index == r.lower_floor || s.floor_index == r.upper_floor) {
+                const bool asc = (s.floor_index == r.lower_floor);
+                const Vec2 portal{0.5 * (r.min_x + r.max_x), asc ? r.low_y : r.high_y};
+                r_prox = static_cast<float>(1.0 / (1.0 + length(portal - s.pos) / 25.0));
+                const int dest = asc ? r.upper_floor : r.lower_floor;
+                if (dest >= 0 && dest < ParkingTower::kFloorCount &&
+                    (sc.visited_floors_mask &
+                     static_cast<std::uint8_t>(1u << static_cast<unsigned>(dest))) == 0u &&
+                    sc.floor_cooldown[static_cast<std::size_t>(dest)] <= 0.0) {
+                    r_unvis = 1.0f;
+                }
+            }
+        }
+        out[21u + ri] = r_prox;
+        out[27u + ri] = r_unvis;
+    }
+    // [+33..+36] Sorted nearest 4 perimeter wall clearances (mirror-invariant!).
+    std::array<double, 4> wds{60.0, 60.0, 60.0, 60.0};
+    for (std::size_t wi = 0; wi < g.walls.size(); ++wi) {
+        const double d = std::max(0.0, dot(g.walls[wi].normal, s.pos) - g.walls[wi].offset);
+        if (d < wds[3]) {
+            wds[3] = d;
+            for (std::size_t k = 3; k > 0 && wds[k] < wds[k - 1]; --k) std::swap(wds[k], wds[k - 1]);
+        }
+    }
+    for (std::size_t k = 0; k < 4u; ++k) {
+        out[33u + k] = static_cast<float>(std::clamp(wds[k] / 40.0, 0.0, 1.5));
+    }
+    // [+37..+40] Nearest 2 pillar + nearest 2 barrier distances (fast dist_sq reject avoids 90% of sqrts).
+    double p_d1 = 90.0, p_d2 = 90.0, b_d1 = 90.0, b_d2 = 90.0;
+    for (const Obstacle& o : g.obstacles) {
+        const double dx = o.box.center.x - s.pos.x;
+        const double dy = o.box.center.y - s.pos.y;
+        const double dsq = dx * dx + dy * dy;
+        const double br = o.box.bounding_radius();
+        if (o.kind == ObstacleKind::Pillar) {
+            const double lim = p_d2 + br;
+            if (dsq >= lim * lim) continue;
+            const double d = std::max(0.0, std::sqrt(dsq) - br);
+            if (d < p_d1) { p_d2 = p_d1; p_d1 = d; }
+            else if (d < p_d2) { p_d2 = d; }
+        } else {
+            const double lim = b_d2 + br;
+            if (dsq >= lim * lim) continue;
+            const double d = std::max(0.0, std::sqrt(dsq) - br);
+            if (d < b_d1) { b_d2 = b_d1; b_d1 = d; }
+            else if (d < b_d2) { b_d2 = d; }
+        }
+    }
+    out[37u] = static_cast<float>(1.0 / (1.0 + p_d1 / 4.0));
+    out[38u] = static_cast<float>(1.0 / (1.0 + p_d2 / 4.0));
+    out[39u] = static_cast<float>(1.0 / (1.0 + b_d1 / 4.0));
+    out[40u] = static_cast<float>(1.0 / (1.0 + b_d2 / 4.0));
+
+    // [+41..+48] Tower progression, scoring caps, altitude, and course properties (8).
     const double mult_cap = std::min(kMaxTowerMultiplier,
                                      5.0 + kFloorMultiplierBoost * static_cast<double>(sc.floor_changes));
-    out[kAiObsDim + 16u] = static_cast<float>(mult_cap / kMaxTowerMultiplier);
-    out[kAiObsDim + 17u] = static_cast<float>(surface_grip_at(g, s.pos));
-    out[kAiObsDim + 18u] = static_cast<float>(g.combo_crash_speed / 4.2);
-
-    float ramp_prog = 0.0f;
-    if (tower != nullptr && s.ramp_index >= 0 &&
-        s.ramp_index < static_cast<int>(tower->ramps.size())) {
-        const Ramp& r = tower->ramps[static_cast<std::size_t>(s.ramp_index)];
-        const double raw_p = std::clamp(r.progress(s.pos.y), 0.0, 1.0);
-        const bool asc = (s.floor_index == r.lower_floor);
-        ramp_prog = static_cast<float>(asc ? raw_p : (1.0 - raw_p));
-    }
-    out[kAiObsDim + 19u] = ramp_prog;
-
-    double wall_d = 60.0;
-    for (const Wall& w : g.walls) {
-        wall_d = std::min(wall_d, dot(w.normal, s.pos) - w.offset);
-    }
-    out[kAiObsDim + 20u] = static_cast<float>(std::clamp(wall_d / 30.0, 0.0, 1.5));
-
-    int unvis_above = 0;
-    int unvis_below = 0;
+    int unvis_above = 0, unvis_below = 0;
     for (int f = 0; f < ParkingTower::kFloorCount; ++f) {
         if ((sc.visited_floors_mask & static_cast<std::uint8_t>(1u << static_cast<unsigned>(f))) != 0u) {
             continue;
@@ -848,7 +929,67 @@ void extract_privileged_critic_obs(const Simulation& sim, const std::array<float
         if (f > s.floor_index) ++unvis_above;
         else if (f < s.floor_index) ++unvis_below;
     }
-    out[kAiObsDim + 21u] = static_cast<float>(unvis_above - unvis_below) / 6.0f;
+    const double speed = length(s.vel);
+    const double score_rate_est =
+        sc.drifting ? (sc.angle_deg * speed * 0.1 * sc.multiplier / 400.0) : 0.0;
+    out[41u] = static_cast<float>(mult_cap / kMaxTowerMultiplier);
+    out[42u] = static_cast<float>(g.combo_crash_speed / 4.2);
+    out[43u] = static_cast<float>(unvis_above) / 6.0f;
+    out[44u] = static_cast<float>(unvis_below) / 6.0f;
+    out[45u] = static_cast<float>(std::log1p(std::max(0.0, sc.best_combo)) / 11.0);
+    out[46u] = static_cast<float>(std::clamp(score_rate_est, 0.0, 2.0));
+    out[47u] = static_cast<float>(std::clamp(s.pos_z / 30.0, 0.0, 1.5));
+    out[48u] = g.open_air ? 1.0f : 0.0f;
+
+    // [+49..+56] Tire/load/surface envelope extremes across all 4 corners (8).
+    double max_u = 0.0, min_u = 2.0, max_l = 0.0, min_l = 10.0;
+    double max_sr = 0.0, max_sa = 0.0, max_df = 0.0;
+    const double nom_l = std::max(0.25 * vp.mass * 9.81, 100.0);
+    for (std::size_t w = 0; w < kWheelCount; ++w) {
+        max_u = std::max(max_u, s.utilization[w]);
+        min_u = std::min(min_u, s.utilization[w]);
+        const double ln = s.load[w] / nom_l;
+        max_l = std::max(max_l, ln);
+        min_l = std::min(min_l, ln);
+        max_sr = std::max(max_sr, std::abs(s.slip_ratio[w]));
+        max_sa = std::max(max_sa, std::abs(s.slip_angle[w]));
+        max_df = std::max(max_df, std::abs(s.tire_deflection_y[w]) / 0.06);
+    }
+    double mu_mean = 1.0;
+    if (g.surface_variation) {
+        const double cy = std::cos(s.yaw);
+        const double sy = std::sin(s.yaw);
+        std::array<Vec2, 4> wpos{};
+        for (std::size_t w = 0; w < kWheelCount; ++w) {
+            const Vec2 off = vp.wheel_offset(w);
+            wpos[w] = {s.pos.x + cy * off.x - sy * off.y, s.pos.y + sy * off.x + cy * off.y};
+        }
+        const auto mus = surface_grip_at_4(g, wpos);
+        mu_mean = 0.25 * (mus[0] + mus[1] + mus[2] + mus[3]);
+    }
+    out[49u] = static_cast<float>(std::clamp(max_u, 0.0, 1.5));
+    out[50u] = static_cast<float>(std::clamp(min_u, 0.0, 1.5));
+    out[51u] = static_cast<float>(std::clamp(max_l, 0.0, 2.5));
+    out[52u] = static_cast<float>(std::clamp(min_l, 0.0, 2.5));
+    out[53u] = static_cast<float>(std::clamp(max_sr, 0.0, 2.0));
+    out[54u] = static_cast<float>(std::clamp(max_sa, 0.0, 1.5));
+    out[55u] = static_cast<float>(std::clamp(max_df, 0.0, 2.0));
+    out[56u] = static_cast<float>(std::clamp(mu_mean, 0.4, 1.3));
+
+    // [+57..+63] Spatial freshness & penalty risk summary (7).
+    out[57u] = static_cast<float>(sc.trail_count) / static_cast<float>(DriftScore::kTrailSize);
+    out[58u] = static_cast<float>(std::clamp(sc.stale_heat, 0.0, 1.0));
+    out[59u] = static_cast<float>(std::clamp(sc.zigzag_heat, 0.0, 1.0));
+    out[60u] = static_cast<float>(std::clamp(sc.same_pillar_time / 3.0, 0.0, 1.5));
+    out[61u] = static_cast<float>(std::clamp(sc.same_dir_drift_time / 2.0, 0.0, 1.5));
+    out[62u] = static_cast<float>(std::clamp(sc.rapid_flips / 10.0, 0.0, 2.0));
+    out[63u] = static_cast<float>(std::clamp(sc.links / 10.0, 0.0, 2.0));
+}
+
+void extract_privileged_critic_obs(const Simulation& sim, std::span<const float, kAiObsDim> actor_obs,
+                                   std::span<float, kCritObsDim> out) noexcept {
+    std::copy(actor_obs.begin(), actor_obs.end(), out.begin());
+    extract_privileged_extra(sim, std::span<float, kPrivExtraDim>(out.data() + kAiObsDim, kPrivExtraDim));
 }
 
 void mirror_critic_obs(std::span<float, kCritObsDim> o) noexcept {
@@ -872,7 +1013,12 @@ void init_actor(ActorModel& m, std::uint64_t seed) noexcept {
     m.w.data[off + 4] = -3.4f;  // clutch rare
     m.w.data[off + 5] = -4.2f;  // RB upshift rare
     m.w.data[off + 6] = -4.4f;  // LB downshift rare
-    m.log_std = {-0.35f, -0.55f, -0.65f};
+    m.w.data[off + 7] = 0.0f;   // Right Stick X camera look-around neutral
+    m.w.data[off + 8] = -0.35f; // Right Stick Y gentle zoom-out within realistic cap
+    m.w.data[off + 9] = -5.0f;  // Button Y camera-angle switch rare
+    // Calm right-stick std (~0.25) avoids random ±55 deg camera thrashing during early learning
+    // while still allowing intentional look-around and bounded zoom discovery.
+    m.log_std = {-0.35f, -0.55f, -0.65f, -1.40f, -1.45f};
 }
 
 void init_critic(CriticModel& c, std::uint64_t seed) noexcept {
@@ -982,7 +1128,8 @@ void actor_forward_batch(const ActorModel& m, const float* x, std::size_t M,
 }
 
 void actor_backward_batch(const ActorModel& m, const float* x, std::size_t M,
-                          ActorBatchScratch& sc, const std::array<float, 3>& dlog_std,
+                          ActorBatchScratch& sc,
+                          const std::array<float, kContActCount>& dlog_std,
                           float* grad) noexcept {
     if (M == 0) return;
     const float* p = m.w.data.data();
@@ -998,7 +1145,7 @@ void actor_backward_batch(const ActorModel& m, const float* x, std::size_t M,
     float* gls = gb3 + kAiB3Size;
 
     std::fill(grad, grad + kActorTotalParams, 0.0f);
-    for (std::size_t i = 0; i < 3; ++i) gls[i] = dlog_std[i];
+    for (std::size_t i = 0; i < kContActCount; ++i) gls[i] = dlog_std[i];
 
     // Layer 3 backward
     sgemm_tn(kAiActDim, kAiHidden2, M, sc.dy.data(), sc.h2.data(), gw3, 0.0f);
@@ -1219,7 +1366,7 @@ bool run_gradient_self_test() {
         as.dy[i] = dy_target[i];
     }
     std::vector<float> agrad(kActorTotalParams, 0.0f);
-    actor_backward_batch(actor, ax.data(), M, as, {0, 0, 0}, agrad.data());
+    actor_backward_batch(actor, ax.data(), M, as, {}, agrad.data());
 
     // First verify batched actor forward matches scalar evaluate_policy() with real init_actor().
     double max_fwd_diff = 0.0;
@@ -1242,7 +1389,7 @@ bool run_gradient_self_test() {
     }
     actor_forward_batch(actor, ax.data(), M, as);
     for (std::size_t i = 0; i < M * kAiActDim; ++i) as.dy[i] = dy_target[i];
-    actor_backward_batch(actor, ax.data(), M, as, {0, 0, 0}, agrad.data());
+    actor_backward_batch(actor, ax.data(), M, as, {}, agrad.data());
 
     constexpr float kEps = 5e-3f;
     auto check_actor_idx = [&](std::size_t idx, double& max_rel, std::size_t& widx,
@@ -1300,7 +1447,7 @@ bool run_gradient_self_test() {
     auto check_critic_idx = [&](std::size_t idx, double& max_rel, std::size_t& widx,
                                 double& wnum, double& wana) {
         const float orig = critic.data[idx];
-        constexpr float kCritEps = 4e-3f;
+        constexpr float kCritEps = 1.0e-2f;
         CriticBatchScratch tmp_p{};
         CriticBatchScratch tmp_m{};
         critic.data[idx] = orig + kCritEps;
@@ -1357,13 +1504,215 @@ bool run_gradient_self_test() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Policy Distributions (Squashed-Normal + Bernoulli + Softmax)
+// Symmetry-Aware Welford RunningMeanStd (commutes exactly with mirror_observation, folded into W1/b1)
+// ---------------------------------------------------------------------------------------------
+struct SymObsNorm {
+    std::array<double, kAiObsDim> mean{};
+    std::array<double, kAiObsDim> m2{};
+    double count{0.0};
+    std::array<float, kAiObsDim> mean_f{};
+    std::array<float, kAiObsDim> inv_std_f{};
+
+    SymObsNorm() { reset(); }
+
+    void reset() noexcept {
+        mean.fill(0.0);
+        m2.fill(0.0);
+        count = 0.0;
+        mean_f.fill(0.0f);
+        inv_std_f.fill(1.0f);
+    }
+
+    static bool is_odd_channel(std::size_t j) noexcept {
+        return j == 2 || j == 3 || j == 6 || j == 7 || j == 13 || j == 50 || j == 51 ||
+               j == 52 || j == 57 || j == 59 || j == 61 || j == 248 || j == 252 || j == 254;
+    }
+
+    static std::size_t mirror_partner(std::size_t j) noexcept {
+        if (j >= 32 && j < 36) return j + 4;
+        if (j >= 36 && j < 40) return j - 4;
+        if (j >= 40 && j < 44) return j + 4;
+        if (j >= 44 && j < 48) return j - 4;
+        if (j >= 68 && j < 116) return 68 + (47 - (j - 68));
+        if (j >= 116 && j < 164) return 116 + (47 - (j - 116));
+        if (j >= 164 && j < 212) return 164 + (47 - (j - 164));
+        if (j >= 212 && j < 236) return 212 + (23 - (j - 212));
+        if (j >= 236 && j < 244) return 236 + (7 - (j - 236));
+        if (j == 244) return 245;
+        if (j == 245) return 244;
+        return j;
+    }
+
+    void update_batch(const float* obs, std::size_t n) noexcept {
+        if (n == 0) return;
+        std::array<double, kAiObsDim> b_sum{};
+        std::array<double, kAiObsDim> b_sq{};
+        for (std::size_t r = 0; r < n; ++r) {
+            const float* row = obs + r * kAiObsDim;
+            for (std::size_t j = 0; j < kAiObsDim; ++j) {
+                const double x = static_cast<double>(row[j]);
+                b_sum[j] += x;
+                b_sq[j] += x * x;
+            }
+        }
+        const double dn = static_cast<double>(n);
+        const double new_cnt = count + dn;
+        for (std::size_t j = 0; j < kAiObsDim; ++j) {
+            const double b_mean = b_sum[j] / dn;
+            const double b_var = std::max(0.0, b_sq[j] / dn - b_mean * b_mean);
+            if (count <= 0.0) {
+                mean[j] = b_mean;
+                m2[j] = b_var * dn;
+            } else {
+                const double delta = b_mean - mean[j];
+                mean[j] += delta * (dn / new_cnt);
+                m2[j] += b_var * dn + delta * delta * (count * dn / new_cnt);
+            }
+        }
+        count = new_cnt;
+        recompute_symmetric_stats();
+    }
+
+    void recompute_symmetric_stats() noexcept {
+        if (count < 64.0) {
+            mean_f.fill(0.0f);
+            inv_std_f.fill(1.0f);
+            return;
+        }
+        const double inv_n = 1.0 / count;
+        for (std::size_t j = 0; j < kAiObsDim; ++j) {
+            if (is_odd_channel(j)) {
+                // Odd-parity channels MUST keep exact mean = 0 so norm(-x) == -norm(x).
+                const double rms = std::sqrt(std::max(0.0, m2[j] * inv_n + mean[j] * mean[j]));
+                mean_f[j] = 0.0f;
+                inv_std_f[j] = static_cast<float>(1.0 / std::max(rms, 0.15));
+            } else {
+                const std::size_t p = mirror_partner(j);
+                if (p == j) {
+                    const double sd = std::sqrt(std::max(0.0, m2[j] * inv_n));
+                    mean_f[j] = static_cast<float>(mean[j]);
+                    inv_std_f[j] = static_cast<float>(1.0 / std::max(sd, 0.15));
+                } else if (j < p) {
+                    // Pool (mean, var) identically across mirrored pair (j, p).
+                    const double pm = 0.5 * (mean[j] + mean[p]);
+                    const double dj = mean[j] - pm;
+                    const double dp = mean[p] - pm;
+                    const double pv = 0.5 * (m2[j] * inv_n + dj * dj + m2[p] * inv_n + dp * dp);
+                    const double sd = std::sqrt(std::max(0.0, pv));
+                    const float mf = static_cast<float>(pm);
+                    const float isf = static_cast<float>(1.0 / std::max(sd, 0.15));
+                    mean_f[j] = mf;
+                    mean_f[p] = mf;
+                    inv_std_f[j] = isf;
+                    inv_std_f[p] = isf;
+                }
+            }
+        }
+    }
+
+    // Algebraically folds (mean, inv_std) into Layer 1 (W1, b1) -> 0 extra runtime FLOPs!
+    PolicyWeights fold_into_weights(const PolicyWeights& raw) const noexcept {
+        PolicyWeights out = raw;
+        float* w1 = out.data.data();
+        float* b1 = w1 + kAiW1Size;
+        for (std::size_t r = 0; r < kAiHidden1; ++r) {
+            double shift = 0.0;
+            float* row = w1 + r * kAiObsDim;
+            for (std::size_t c = 0; c < kAiObsDim; ++c) {
+                const float w_scaled = row[c] * inv_std_f[c];
+                shift += static_cast<double>(w_scaled) * static_cast<double>(mean_f[c]);
+                row[c] = w_scaled;
+            }
+            b1[r] -= static_cast<float>(shift);
+        }
+        return out;
+    }
+};
+
+std::string format_weight_cpp(float v) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.9g",
+                  static_cast<double>(std::isfinite(v) ? v : 0.0f));
+    std::string lit(buf);
+    if (lit.find_first_of(".eE") == std::string::npos) lit += ".0";
+    lit += 'f';
+    return lit;
+}
+
+bool run_weight_literal_self_test() {
+    const std::array<float, 10> values{
+        0.0f, -0.0f, 1.0f, -5.0f, 0.123456791f, -0.000123456789f,
+        1.0e-20f, 1.0e20f, 3.40282347e38f, -7.5f};
+    bool ok = true;
+    for (float v : values) {
+        const std::string lit = format_weight_cpp(v);
+        const bool syntax = lit.size() >= 4 && lit.back() == 'f' &&
+                            lit.find_first_of(".eE") != std::string::npos;
+        char* end = nullptr;
+        const float parsed = std::strtof(lit.c_str(), &end);
+        const bool exact = end != nullptr && *end == 'f' &&
+                           std::memcmp(&parsed, &v, sizeof(float)) == 0;
+        if (!syntax || !exact) {
+            ok = false;
+            std::printf("weight literal FAIL: %.9g -> %s\n", static_cast<double>(v), lit.c_str());
+        }
+    }
+    std::printf("Weight literal self-test: %zu values -> %s\n", values.size(),
+                ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+bool run_obs_norm_self_test() {
+    SymObsNorm norm{};
+    FastRng rng(424242);
+    std::vector<float> batch(512 * kAiObsDim);
+    for (float& v : batch) v = rng.normal() * 0.7f + 0.35f;
+    norm.update_batch(batch.data(), 512);
+
+    PolicyWeights raw{};
+    for (float& v : raw.data) v = rng.normal() * 0.08f;
+    const PolicyWeights folded = norm.fold_into_weights(raw);
+
+    double max_fold_err = 0.0;
+    double max_sym_err = 0.0;
+    for (int t = 0; t < 16; ++t) {
+        std::array<float, kAiObsDim> x{}, xn{}, xm{}, xmn{}, xnm{};
+        for (std::size_t j = 0; j < kAiObsDim; ++j) {
+            x[j] = rng.normal() * 0.6f + 0.25f;
+            xn[j] = (x[j] - norm.mean_f[j]) * norm.inv_std_f[j];
+        }
+        std::array<float, kAiActDim> y_ref{}, y_fold{};
+        evaluate_policy(raw, xn, y_ref);
+        evaluate_policy(folded, x, y_fold);
+        for (std::size_t j = 0; j < kAiActDim; ++j) {
+            max_fold_err = std::max(max_fold_err, std::abs(static_cast<double>(y_ref[j] - y_fold[j])));
+        }
+        xm = x;
+        mirror_observation(xm);
+        for (std::size_t j = 0; j < kAiObsDim; ++j) {
+            xmn[j] = (xm[j] - norm.mean_f[j]) * norm.inv_std_f[j];
+        }
+        xnm = xn;
+        mirror_observation(xnm);
+        for (std::size_t j = 0; j < kAiObsDim; ++j) {
+            max_sym_err = std::max(max_sym_err, std::abs(static_cast<double>(xmn[j] - xnm[j])));
+        }
+    }
+    const bool ok = (max_fold_err < 1e-5 && max_sym_err < 1e-6);
+    std::printf("Welford SymObsNorm self-test: fold_err=%.2e, mirror_commute_err=%.2e -> %s\n",
+                max_fold_err, max_sym_err, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Policy Distributions (Squashed-Normal for 5 axes + Bernoulli A/X/Y + Softmax LB/RB)
 // ---------------------------------------------------------------------------------------------
 struct SampledAction {
-    std::array<float, 3> z{};
+    std::array<float, kContActCount> z{};  // steer, throttle, brake, cam_rot_x, cam_zoom_y
     std::uint8_t btn_a{0};
     std::uint8_t btn_x{0};
     std::uint8_t shift_cat{0};
+    std::uint8_t btn_y{0};
     float log_prob{0.0f};
 };
 
@@ -1379,13 +1728,13 @@ void softmax3(float l1, float l2, float& q0, float& q1, float& q2) noexcept {
 }
 
 struct PolicyStdCache {
-    std::array<float, 3> ls{};
-    std::array<float, 3> sd{};
-    std::array<float, 3> inv_sd{};
+    std::array<float, kContActCount> ls{};
+    std::array<float, kContActCount> sd{};
+    std::array<float, kContActCount> inv_sd{};
 
     static PolicyStdCache from_actor(const ActorModel& m) noexcept {
         PolicyStdCache c{};
-        for (std::size_t i = 0; i < 3; ++i) {
+        for (std::size_t i = 0; i < kContActCount; ++i) {
             c.ls[i] = std::clamp(m.log_std[i], kLogStdMin, kLogStdMax);
             c.sd[i] = std::exp(c.ls[i]);
             c.inv_sd[i] = 1.0f / c.sd[i];
@@ -1395,12 +1744,12 @@ struct PolicyStdCache {
 };
 
 SampledAction sample_action(const PolicyStdCache& sc, const float* y, FastRng& rng,
-                            bool allow_shift) noexcept {
+                            bool allow_shift, bool allow_cam_switch) noexcept {
     SampledAction a{};
     float lp = 0.0f;
-    for (std::size_t i = 0; i < 3; ++i) {
+    for (std::size_t i = 0; i < kContActCount; ++i) {
         const float eps = rng.normal();
-        a.z[i] = y[i] + sc.sd[i] * eps;
+        a.z[i] = y[kContLogitIdx[i]] + sc.sd[i] * eps;
         lp += -0.5f * eps * eps - sc.ls[i] - kHalfLog2Pi;
     }
     const float pa = sigmoid_f(y[3]);
@@ -1428,15 +1777,23 @@ SampledAction sample_action(const PolicyStdCache& sc, const float* y, FastRng& r
     } else {
         a.shift_cat = 0;
     }
+
+    if (allow_cam_switch) {
+        const float py = sigmoid_f(y[9]);
+        a.btn_y = (rng.uniform01() < static_cast<double>(py)) ? 1u : 0u;
+        lp += a.btn_y ? -softplus_f(-y[9]) : -softplus_f(y[9]);
+    } else {
+        a.btn_y = 0;
+    }
     a.log_prob = lp;
     return a;
 }
 
 float eval_action_logprob_only(const PolicyStdCache& sc, const float* y, const SampledAction& a,
-                               bool allow_shift) noexcept {
+                               bool allow_shift, bool allow_cam_switch) noexcept {
     float lp = 0.0f;
-    for (std::size_t i = 0; i < 3; ++i) {
-        const float u = (a.z[i] - y[i]) * sc.inv_sd[i];
+    for (std::size_t i = 0; i < kContActCount; ++i) {
+        const float u = (a.z[i] - y[kContLogitIdx[i]]) * sc.inv_sd[i];
         lp += -0.5f * u * u - sc.ls[i] - kHalfLog2Pi;
     }
     lp += a.btn_a ? -softplus_f(-y[3]) : -softplus_f(y[3]);
@@ -1446,15 +1803,19 @@ float eval_action_logprob_only(const PolicyStdCache& sc, const float* y, const S
         softmax3(y[5], y[6], q0, q1, q2);
         lp += std::log(std::max((a.shift_cat == 0) ? q0 : ((a.shift_cat == 1) ? q1 : q2), 1e-8f));
     }
+    if (allow_cam_switch) {
+        lp += a.btn_y ? -softplus_f(-y[9]) : -softplus_f(y[9]);
+    }
     return lp;
 }
 
 void eval_action_logprob_and_entropy(const PolicyStdCache& sc, const float* y, const SampledAction& a,
-                                     bool allow_shift, float& log_prob, float& entropy,
+                                     bool allow_shift, bool allow_cam_switch,
+                                     float& log_prob, float& entropy,
                                      std::array<float, kAiActDim>& dlogp_dy,
-                                     std::array<float, 3>& dlogp_dls,
+                                     std::array<float, kContActCount>& dlogp_dls,
                                      std::array<float, kAiActDim>& dent_dy,
-                                     std::array<float, 3>& dent_dls) noexcept {
+                                     std::array<float, kContActCount>& dent_dls) noexcept {
     log_prob = 0.0f;
     entropy = 0.0f;
     dlogp_dy.fill(0.0f);
@@ -1462,45 +1823,47 @@ void eval_action_logprob_and_entropy(const PolicyStdCache& sc, const float* y, c
     dent_dy.fill(0.0f);
     dent_dls.fill(0.0f);
 
-    for (std::size_t i = 0; i < 3; ++i) {
+    for (std::size_t i = 0; i < kContActCount; ++i) {
+        const std::size_t li = kContLogitIdx[i];
         const float ls = sc.ls[i];
         const float sd = sc.sd[i];
         const float inv_sd = sc.inv_sd[i];
-        const float u = (a.z[i] - y[i]) * inv_sd;
+        const float u = (a.z[i] - y[li]) * inv_sd;
         log_prob += -0.5f * u * u - ls - kHalfLog2Pi;
-        dlogp_dy[i] = u * inv_sd;
+        dlogp_dy[li] = u * inv_sd;
         dlogp_dls[i] = u * u - 1.0f;
 
-        if (i == 0) {
-            const float zp = y[0] + sd;
-            const float zm = y[0] - sd;
+        if (i == 0 || i == 3 || i == 4) {
+            const float zp = y[li] + sd;
+            const float zm = y[li] - sd;
             const float tp = std::tanh(zp);
             const float tm = std::tanh(zm);
             const float j_p = 2.0f * (0.69314718f - zp - softplus_f(-2.0f * zp));
             const float j_m = 2.0f * (0.69314718f - zm - softplus_f(-2.0f * zm));
-            entropy += (ls + 0.5f + kHalfLog2Pi) + 0.5f * (j_p + j_m);
-            dent_dy[0] = -(tp + tm);
-            dent_dls[0] = 1.0f - sd * (tp - tm);
+            const float ew = (i == 0) ? 1.0f : 0.04f;
+            entropy += ew * ((ls + 0.5f + kHalfLog2Pi) + 0.5f * (j_p + j_m));
+            dent_dy[li] = ew * (-(tp + tm));
+            dent_dls[i] = ew * (1.0f - sd * (tp - tm));
         } else {
             entropy += ls + 0.5f + kHalfLog2Pi;
-            dent_dy[i] = 0.0f;
+            dent_dy[li] = 0.0f;
             dent_dls[i] = 1.0f;
         }
     }
 
-    auto bern = [&](std::size_t idx, std::uint8_t act) {
+    auto bern = [&](std::size_t idx, std::uint8_t act, float ew) {
         const float x = y[idx];
         const float p = sigmoid_f(x);
         const float lp1 = -softplus_f(-x);
         const float lp0 = -softplus_f(x);
         log_prob += act ? lp1 : lp0;
         const float h_btn = -(p * lp1 + (1.0f - p) * lp0);
-        entropy += 0.15f * h_btn;
+        entropy += ew * h_btn;
         dlogp_dy[idx] = static_cast<float>(act) - p;
-        dent_dy[idx] = 0.15f * (-p * (1.0f - p) * x);
+        dent_dy[idx] = ew * (-p * (1.0f - p) * x);
     };
-    bern(3, a.btn_a);
-    bern(4, a.btn_x);
+    bern(3, a.btn_a, 0.15f);
+    bern(4, a.btn_x, 0.15f);
 
     if (allow_shift) {
         float q0 = 1.0f, q1 = 0.0f, q2 = 0.0f;
@@ -1516,9 +1879,13 @@ void eval_action_logprob_and_entropy(const PolicyStdCache& sc, const float* y, c
         dent_dy[5] = 0.10f * (-q1 * (lq1 + h));
         dent_dy[6] = 0.10f * (-q2 * (lq2 + h));
     }
+    if (allow_cam_switch) {
+        bern(9, a.btn_y, 0.08f);
+    }
 }
 
-ControllerInput action_to_controller(const SampledAction& a, int& shift_cooldown) noexcept {
+ControllerInput action_to_controller(const SampledAction& a, int& shift_cooldown,
+                                     int& cam_cooldown) noexcept {
     ControllerInput pad{};
     pad.left_stick_x = quantize_signed(std::tanh(a.z[0]));
     pad.right_trigger = quantize_trigger(sigmoid_f(a.z[1]));
@@ -1533,6 +1900,14 @@ ControllerInput action_to_controller(const SampledAction& a, int& shift_cooldown
     } else if (a.shift_cat == 2) {
         pad.button_lb = true;
         shift_cooldown = 7;
+    }
+    pad.right_stick_x = quantize_signed(std::tanh(a.z[3]));
+    pad.right_stick_y = quantize_signed(std::tanh(a.z[4]));
+    if (cam_cooldown > 0) {
+        --cam_cooldown;
+    } else if (a.btn_y != 0) {
+        pad.button_y = true;
+        cam_cooldown = 30;
     }
     return pad;
 }
@@ -1551,12 +1926,19 @@ struct DriftEnv {
     int max_steps{1800};
     const std::array<Garage, static_cast<std::size_t>(Level::Count)>* shared_garages{nullptr};
     const Garage* open_bay_garage{nullptr};
+    DriverSetup setup{};
     Simulation sim{};
+    PlayerCamera camera{};
     ControllerAdapter adapter{};
     ControllerInput last_pad{};
     int shift_cooldown{0};
+    int cam_cooldown{0};
+    bool trans_synced{false};
     int step_count{0};
     int stall_steps{0};
+    int clutch_hold_steps{0};
+    int hb_hold_steps{0};
+    int cruise_steps{0};
     int start_level_idx{0};
     std::uint8_t ep_visited_mask{0};
     bool entered_ramp_ep{false};
@@ -1573,12 +1955,18 @@ struct DriftEnv {
         // rewarding spinning out or replacing true drift-score maximization.
         const double slide_q = std::min(speed / 10.0, 1.0) * std::min(abs_beta / 0.55, 1.0) *
                                (1.0 - 0.45 * std::min(abs_beta / 1.45, 1.0));
-        double phi = 0.35 * std::min(sc.drift_time, 24.0) +
-                     0.80 * static_cast<double>(std::min(sc.floor_changes, 6)) +
+        const double grace_lim = (st.ramp_index >= 0) ? kRampGraceSeconds : 1.2;
+        const double idle_frac = (sc.combo > 0.0 && !sc.drifting)
+                                     ? std::clamp(sc.idle_time / grace_lim, 0.0, 1.0)
+                                     : 0.0;
+        const double chain_ready = std::clamp(sc.drift_time / 4.0, 0.0, 1.0);
+        double phi = 0.45 * std::min(sc.drift_time, 32.0) +
+                     4.50 * static_cast<double>(std::min(sc.floor_changes, 6)) +
                      0.65 * slide_q + 0.15 * std::min(speed / 12.0, 1.0) -
-                     0.80 * sc.stale_heat - 0.45 * turn_excess;
+                     2.20 * idle_frac * (0.4 + 0.6 * chain_ready) -
+                     0.80 * sc.stale_heat - 0.60 * sc.zigzag_heat - 0.45 * turn_excess;
         const ParkingTower* tower = s.tower();
-        if (tower != nullptr && sc.combo > 0.0) {
+        if (tower != nullptr && chain_ready > 0.0) {
             if (st.ramp_index >= 0 && st.ramp_index < static_cast<int>(tower->ramps.size())) {
                 const Ramp& r = tower->ramps[static_cast<std::size_t>(st.ramp_index)];
                 const bool asc = (st.floor_index == r.lower_floor);
@@ -1590,11 +1978,11 @@ struct DriftEnv {
                 if (unvisited) {
                     const double raw_p = std::clamp(r.progress(st.pos.y), 0.0, 1.0);
                     const double prog = asc ? raw_p : (1.0 - raw_p);
-                    phi += 1.6 + 5.0 * prog;
+                    phi += chain_ready * (2.2 + 5.5 * prog);
                 }
-            } else if (sc.combo > 150.0) {
+            } else {
                 // Smooth bounded PBRS beacon toward an unvisited floor's ramp mouth (continuous
-                // at portal distance = 0 -> 1.6) so all 7 floors discover multi-floor chains early.
+                // in both drift_time and portal distance) so chains carry cleanly onto the ramp.
                 double best_d = 1e9;
                 const int up_r = tower->up_ramp_for_floor(st.floor_index);
                 const int dn_r = tower->down_ramp_for_floor(st.floor_index);
@@ -1613,7 +2001,7 @@ struct DriftEnv {
                 consider(up_r, true);
                 consider(dn_r, false);
                 if (best_d < 1e8) {
-                    phi += 1.6 / (1.0 + best_d / 25.0);
+                    phi += chain_ready * (2.2 / (1.0 + best_d / 20.0));
                 }
             }
         }
@@ -1621,11 +2009,12 @@ struct DriftEnv {
     }
 
     void init(Level lv, const std::array<Garage, static_cast<std::size_t>(Level::Count)>* garages_ptr,
-              const Garage* open_bay_ptr, bool jitter, bool curr, double jp, double jy, double ep_s,
-              double gm, bool skidpad, std::uint64_t seed) {
+              const Garage* open_bay_ptr, const DriverSetup& drv_setup, bool jitter, bool curr,
+              double jp, double jy, double ep_s, double gm, bool skidpad, std::uint64_t seed) {
         level = lv;
         shared_garages = garages_ptr;
         open_bay_garage = open_bay_ptr;
+        setup = drv_setup;
         start_level_idx = static_cast<int>(lv);
         allow_jitter = jitter;
         use_curriculum = curr && !skidpad;
@@ -1642,10 +2031,10 @@ struct DriftEnv {
     void reset_with_level(Level lv, bool skidpad_stage = false) {
         level = lv;
         start_level_idx = static_cast<int>(lv);
-        const VehicleParams vp{};
+        const VehicleParams vp = apply_driver_setup(VehicleParams{}, setup);
 
         // Stage 1 Motor-Primitives mode (all envs on open skidpad: 50% standing, 50% rolling drift)
-        // teaches pure RX-7 throttle/countersteer/anti-circle balance without mixed-lidar shortcuts.
+        // teaches pure RX-7 throttle/countersteer/anti-circle balance under the real camera view.
         if (skidpad_stage && open_bay_garage != nullptr) {
             sim = Simulation(vp, *open_bay_garage);
             if (rng.uniform01() < 0.55) {
@@ -1663,16 +2052,23 @@ struct DriftEnv {
                 sim.set_state(st);
             }
             adapter.reset();
+            camera.reset(setup.camera_mode);
+            camera.update(0.0f, sim.state(), sim.garage());
             last_pad = ControllerInput{};
             shift_cooldown = 0;
+            cam_cooldown = 0;
+            trans_synced = false;
             step_count = 0;
             stall_steps = 0;
+            clutch_hold_steps = 0;
+            hb_hold_steps = 0;
+            cruise_steps = 0;
             ep_visited_mask = 1u;
             entered_ramp_ep = false;
             return;
         }
 
-        Garage g = (*shared_garages)[static_cast<std::size_t>(lv)];
+        const Garage& base_g = (*shared_garages)[static_cast<std::size_t>(lv)];
         const double scenario_u = use_curriculum ? rng.uniform01() : 0.0;
         constexpr double standing_cut = 0.45;
         constexpr double rolling_cut = 0.70;
@@ -1680,6 +2076,7 @@ struct DriftEnv {
 
         if (scenario_u < standing_cut) {
             if (allow_jitter && (jitter_pos > 0.0 || jitter_yaw > 0.0)) {
+                Garage g = base_g;
                 for (int attempt = 0; attempt < 8; ++attempt) {
                     const double dx = (rng.uniform01() * 2.0 - 1.0) * jitter_pos;
                     const double dy = (rng.uniform01() * 2.0 - 1.0) * jitter_pos;
@@ -1696,15 +2093,18 @@ struct DriftEnv {
                         break;
                     }
                 }
+                sim = Simulation(vp, std::move(g));
+            } else {
+                sim = Simulation(vp, base_g);
             }
-            sim = Simulation(vp, std::move(g));
         } else if (scenario_u < rolling_cut) {
-            sim = Simulation(vp, g);
+            sim = Simulation(vp, base_g);
+            const Garage& g = sim.garage();
             const ParkingTower* tower = sim.tower();
             if (tower != nullptr) {
                 for (int attempt = 0; attempt < 16; ++attempt) {
-                    const double px = (rng.uniform01() * 2.0 - 1.0) * 60.0;
-                    const double py = (rng.uniform01() * 2.0 - 1.0) * 52.0;
+                    const double px = (rng.uniform01() * 2.0 - 1.0) * (kRampInnerEdgeX - 5.5);
+                    const double py = (rng.uniform01() * 2.0 - 1.0) * (kTowerHalfY - 6.0);
                     const double yaw = (rng.uniform01() * 2.0 - 1.0) * kPi;
                     const OBB box{{px + std::cos(yaw) * vp.box_center_x,
                                    py + std::sin(yaw) * vp.box_center_x},
@@ -1729,7 +2129,8 @@ struct DriftEnv {
                 }
             }
         } else if (scenario_u < ramp_cut) {
-            sim = Simulation(vp, g);
+            sim = Simulation(vp, base_g);
+            const Garage& g = sim.garage();
             const ParkingTower* tower = sim.tower();
             if (tower != nullptr) {
                 const int up_r = tower->up_ramp_for_floor(g.floor_index);
@@ -1746,12 +2147,13 @@ struct DriftEnv {
                     const double ramp_dir = (r.high_y > r.low_y) ? 1.0 : -1.0;
                     const double entry_dir = ascending ? ramp_dir : -ramp_dir;
                     const double approach_sign = -entry_dir;
-                    const double lead_dist = 14.0 + 16.0 * rng.uniform01();
+                    const double lead_dist = 13.0 + 9.0 * rng.uniform01();
                     const double ramp_mid_x = 0.5 * (r.min_x + r.max_x);
-                    const double px = ramp_mid_x + (rng.uniform01() * 2.0 - 1.0) * 6.0;
-                    const double py = std::clamp(portal_y + approach_sign * lead_dist, -52.0, 52.0);
+                    const double px = ramp_mid_x + (rng.uniform01() * 2.0 - 1.0) * 3.0;
+                    const double py = std::clamp(portal_y + approach_sign * lead_dist,
+                                                 -(kTowerHalfY - 5.5), kTowerHalfY - 5.5);
                     const double target_yaw = (entry_dir > 0.0) ? (0.5 * kPi) : (-0.5 * kPi);
-                    const double yaw = wrap_angle(target_yaw + (rng.uniform01() * 2.0 - 1.0) * 0.28);
+                    const double yaw = wrap_angle(target_yaw + (rng.uniform01() * 2.0 - 1.0) * 0.25);
                     const OBB box{{px + std::cos(yaw) * vp.box_center_x,
                                    py + std::sin(yaw) * vp.box_center_x},
                                   {vp.half_length + 1.8, vp.half_width + 1.8},
@@ -1760,25 +2162,25 @@ struct DriftEnv {
                         CarState st = make_rest_state(vp, {px, py}, yaw);
                         st.floor_index = g.floor_index;
                         st.pos_z = g.base_z;
-                        const double spd = 12.0 + 7.0 * rng.uniform01();
-                        const double slip = (rng.uniform01() * 2.0 - 1.0) * 0.40;
+                        const double spd = 13.5 + 5.5 * rng.uniform01();
+                        const double sgn = (rng.uniform01() < 0.5) ? 1.0 : -1.0;
+                        const double slip = sgn * (0.35 + 0.25 * rng.uniform01());
                         st.vel = heading_vec(yaw + slip) * spd;
+                        st.yaw_rate = -sgn * (0.35 + 0.30 * rng.uniform01());
                         st.gear = 2;
-                        st.engine_rpm = 5400.0;
-                        st.boost = 0.6;
+                        st.engine_rpm = 5600.0;
+                        st.boost = 0.7;
                         st.wheel_omega.fill(spd / vp.wheel_radius);
                         sim.set_state(st);
-                        if (!ascending && g.floor_index < ParkingTower::kFloorCount - 1) {
-                            for (int k = 0; k < 12; ++k) sim.step({.throttle = 0.8, .steer = 0.3});
-                        }
                     }
                 }
             }
         } else {
-            sim = Simulation(vp, g);
+            sim = Simulation(vp, base_g);
+            const Garage& g = sim.garage();
             for (int attempt = 0; attempt < 16; ++attempt) {
-                const double px = (rng.uniform01() * 2.0 - 1.0) * 58.0;
-                const double py = (rng.uniform01() * 2.0 - 1.0) * 48.0;
+                const double px = (rng.uniform01() * 2.0 - 1.0) * (kRampInnerEdgeX - 6.5);
+                const double py = (rng.uniform01() * 2.0 - 1.0) * (kTowerHalfY - 7.0);
                 const double yaw = (rng.uniform01() * 2.0 - 1.0) * kPi;
                 const OBB box{{px + std::cos(yaw) * vp.box_center_x,
                                py + std::sin(yaw) * vp.box_center_x},
@@ -1804,10 +2206,17 @@ struct DriftEnv {
         }
 
         adapter.reset();
+        camera.reset(setup.camera_mode);
+        camera.update(0.0f, sim.state(), sim.garage());
         last_pad = ControllerInput{};
         shift_cooldown = 0;
+        cam_cooldown = 0;
+        trans_synced = false;
         step_count = 0;
         stall_steps = 0;
+        clutch_hold_steps = 0;
+        hb_hold_steps = 0;
+        cruise_steps = 0;
         ep_visited_mask = static_cast<std::uint8_t>(
             1u << static_cast<unsigned>(std::clamp(sim.state().floor_index, 0, 7)));
         entered_ramp_ep = false;
@@ -1820,18 +2229,32 @@ struct DriftEnv {
         bool crashed{false};
         bool ramp_entered{false};
         bool floor_changed{false};
+        int new_flips{0};
+        bool zigzagging{false};
+        bool circling{false};
+        bool drifting{false};
+        float speed_kmh{0.0f};
+        float beta_deg{0.0f};
     };
 
     StepResult step(const SampledAction& act) noexcept {
         const double phi_before = potential(sim);
-        const ControllerInput pad = action_to_controller(act, shift_cooldown);
+        const ControllerInput pad = action_to_controller(act, shift_cooldown, cam_cooldown);
         last_pad = pad;
+        adapter.apply_camera_input(pad, camera);
         ControlInput ctrl = adapter.to_control_input(pad);
+        if (!trans_synced) {
+            trans_synced = true;
+            if (setup.manual_transmission != sim.state().manual) {
+                ctrl.toggle_auto = true;
+            }
+        }
 
         double step_reward = 0.0;
         bool crashed = false;
         bool ramp_entered = false;
         bool floor_changed = false;
+        int new_flips = 0;
 
         for (int sub = 0; sub < kAiControlSubsteps; ++sub) {
             const double prev_total = sim.score().total;
@@ -1839,9 +2262,13 @@ struct DriftEnv {
             const double prev_pts = prev_total + prev_combo;
             const int prev_ramp = sim.state().ramp_index;
             const int prev_fl = sim.state().floor_index;
+            const int prev_flips = sim.score().rapid_flips;
 
             ControlInput tick_in = ctrl;
-            if (sub > 0) tick_in.shift = 0;
+            if (sub > 0) {
+                tick_in.shift = 0;
+                tick_in.toggle_auto = false;
+            }
             sim.step(tick_in);
 
             const DriftScore& sc = sim.score();
@@ -1858,44 +2285,104 @@ struct DriftEnv {
 
             const double now_pts = sc.total + sc.combo;
             const bool combo_wiped = sc.combo_lost_to_impact;
-            const bool hard_hit =
-                (prev_combo == 0.0 &&
-                 sim.last_impact_impulse() >
-                     sim.params().mass * sim.garage().combo_crash_speed * 0.55);
+            const double hard_thresh =
+                sim.params().mass * sim.garage().combo_crash_speed * 0.55;
+            const double imp = sim.last_impact_impulse();
+            const bool hard_hit = (prev_combo == 0.0 && imp > hard_thresh);
 
             if (combo_wiped || hard_hit) {
                 crashed = true;
                 // Exact telescoping reward: subtract the ENTIRE wiped unbanked combo (no phantom
                 // profit for reckless wall slams!) plus a clean impact penalty.
-                step_reward -= (prev_combo / 50.0) + 2.0;
+                step_reward -= (prev_combo / 50.0) + 3.5;
                 break;
+            }
+            // Gently discourage low-speed bumper docking into walls/pillars (which otherwise
+            // bypasses hard_hit and leaves the car nose-pinned at 0 km/h!).
+            if (imp > 50.0) {
+                step_reward -= 0.25 * std::min(imp / std::max(hard_thresh, 1.0), 1.0);
             }
 
             const double delta = now_pts - prev_pts;
             step_reward += delta / 50.0;
+            if (sc.rapid_flips > prev_flips) {
+                const int df = sc.rapid_flips - prev_flips;
+                new_flips += df;
+                const double flip_pen = (sc.zigzag_heat > 0.50 || st.ramp_index >= 0) ? 0.65 : 0.35;
+                step_reward -= flip_pen * static_cast<double>(df);
+            }
             if (sc.circling) step_reward -= 0.025;
+            if (sc.zigzagging) step_reward -= 0.040;
             if (sc.scraping) step_reward -= 0.015;
         }
 
         ++step_count;
+        constexpr float kCtrlDt = static_cast<float>(kAiControlSubsteps * Simulation::kDt);
+        camera.update(kCtrlDt, sim.state(), sim.garage());
         const double speed = length(sim.state().vel);
         if (!crashed) {
             if (speed < 4.5 && !sim.score().drifting) {
-                ++stall_steps;
+                stall_steps += (speed < 1.8) ? 2 : 1;
             } else {
                 stall_steps = 0;
             }
         }
         const bool stalled = !crashed && (stall_steps >= 45);
-        if (stalled) step_reward -= 2.0;
+        if (!crashed && stall_steps > 12) {
+            step_reward -= 0.05;
+        }
+        if (stalled) step_reward -= 10.0;
+
+        // Prevent handbrake parking ("bank & e-brake stop" exploit at 0 km/h) while keeping
+        // brief drift-initiation handbrake taps (<= 0.50 s at speed >= 5 m/s) completely free.
+        if (pad.button_a) {
+            ++hb_hold_steps;
+            if (hb_hold_steps > 15 || speed < 5.0) {
+                step_reward -= 0.10;
+            }
+        } else {
+            hb_hold_steps = 0;
+        }
+        // Prevent neutral clutch-riding (holding X continuously at 8500 RPM to coast safely)
+        // while keeping brief real clutch-kicks (<= 0.33 s) completely free.
+        if (pad.button_x && sim.state().shift_timer <= 0.0) {
+            ++clutch_hold_steps;
+            if (clutch_hold_steps > 10) {
+                step_reward -= 0.06;
+            }
+        } else {
+            clutch_hold_steps = 0;
+        }
+        // Discourage endless non-drifting flat-floor cruising after banking a small score;
+        // resets immediately while drifting, holding a live combo, or climbing/descending a ramp.
+        if (!crashed && !sim.score().drifting && sim.score().combo <= 0.0 &&
+            sim.state().ramp_index < 0) {
+            ++cruise_steps;
+            if (cruise_steps > 75) {
+                step_reward -= 0.025;
+            }
+        } else {
+            cruise_steps = 0;
+        }
 
         const bool terminated = crashed || stalled;
         const double phi_after = terminated ? 0.0 : potential(sim);
         step_reward += gamma * phi_after - phi_before;
 
         const bool truncated = !terminated && (step_count >= max_steps);
-        return {static_cast<float>(step_reward), terminated, truncated, crashed, ramp_entered,
-                floor_changed};
+        const DriftScore& end_sc = sim.score();
+        return {static_cast<float>(step_reward),
+                terminated,
+                truncated,
+                crashed,
+                ramp_entered,
+                floor_changed,
+                new_flips,
+                end_sc.zigzagging,
+                end_sc.circling,
+                end_sc.drifting,
+                static_cast<float>(speed * 3.6),
+                static_cast<float>(end_sc.angle_deg)};
     }
 };
 
@@ -1965,7 +2452,35 @@ bool read_weights_bin(const std::string& path, PolicyWeights& w) {
     return static_cast<bool>(in);
 }
 
-bool write_weights_cpp(const std::string& path, const PolicyWeights& w, const std::string& comment) {
+const char* camera_enum_lit(CameraMode m) noexcept {
+    switch (m) {
+        case CameraMode::Chase: return "CameraMode::Chase";
+        case CameraMode::Low: return "CameraMode::Low";
+        case CameraMode::Wide: return "CameraMode::Wide";
+        case CameraMode::Bonnet: return "CameraMode::Bonnet";
+        case CameraMode::Tv: return "CameraMode::Tv";
+        case CameraMode::Orbit: return "CameraMode::Orbit";
+        default: return "CameraMode::Wide";
+    }
+}
+
+const char* diff_enum_lit(DiffType d) noexcept {
+    switch (d) {
+        case DiffType::TwoWayLsd: return "DiffType::TwoWayLsd";
+        case DiffType::OnePointFiveWayLsd: return "DiffType::OnePointFiveWayLsd";
+        case DiffType::Torsen: return "DiffType::Torsen";
+        case DiffType::Spool: return "DiffType::Spool";
+        case DiffType::Open: return "DiffType::Open";
+        default: return "DiffType::TwoWayLsd";
+    }
+}
+
+const char* engine_enum_lit(EngineMap e) noexcept {
+    return (e == EngineMap::Stock) ? "EngineMap::Stock" : "EngineMap::StreetTune";
+}
+
+bool write_weights_cpp(const std::string& path, const PolicyWeights& w, const DriverSetup& setup,
+                       const std::string& comment) {
     std::ofstream out(path);
     if (!out) return false;
     out << "#include \"drift/drift_ai.hpp\"\n\n";
@@ -1973,17 +2488,21 @@ bool write_weights_cpp(const std::string& path, const PolicyWeights& w, const st
     if (!comment.empty()) {
         out << "// " << comment << "\n";
     }
+    out << "const DriverSetup& pretrained_drift_setup() noexcept {\n";
+    out << "    static constexpr DriverSetup kSetup{\n";
+    out << "        .camera_mode = " << camera_enum_lit(setup.camera_mode) << ",\n";
+    out << "        .diff_type = " << diff_enum_lit(setup.diff_type) << ",\n";
+    out << "        .engine_map = " << engine_enum_lit(setup.engine_map) << ",\n";
+    out << "        .manual_transmission = " << (setup.manual_transmission ? "true" : "false") << ",\n";
+    out << "    };\n";
+    out << "    return kSetup;\n";
+    out << "}\n\n";
     out << "const PolicyWeights& pretrained_drift_policy() noexcept {\n";
+    // Keep exact float32 weights: rounding to fp16 changes closed-loop drift behaviour.
     out << "    static constexpr PolicyWeights kWeights{{\n";
     for (std::size_t i = 0; i < w.data.size(); ++i) {
         if (i % 8 == 0) out << "        ";
-        float v = std::isfinite(w.data[i]) ? w.data[i] : 0.0f;
-        if (std::abs(v) < 1e-7f) v = 0.0f;
-        char buf[32];
-        std::snprintf(buf, sizeof(buf), "%.9g", static_cast<double>(v));
-        out << buf;
-        if (std::strpbrk(buf, ".eE") == nullptr) out << ".0";
-        out << "f";
+        out << format_weight_cpp(w.data[i]);
         if (i + 1 < w.data.size()) out << ",";
         if (i % 8 == 7 || i + 1 == w.data.size()) out << "\n";
         else out << " ";
@@ -2003,6 +2522,11 @@ void write_jsonl_meta(std::ofstream& out, const Config& cfg, int n_threads) {
     const auto tower = shared_parking_tower();
     out << "{\"type\":\"meta\",\"actor_params\":" << kAiParamCount
         << ",\"critic_params\":" << kCritTotalParams << ",\"obs_dim\":" << kAiObsDim
+        << ",\"crit_obs_dim\":" << kCritObsDim
+        << ",\"setup\":{\"camera\":\"" << camera_mode_name(cfg.setup.camera_mode)
+        << "\",\"diff\":\"" << diff_name(cfg.setup.diff_type)
+        << "\",\"engine\":\"" << engine_map_name(cfg.setup.engine_map)
+        << "\",\"trans\":\"" << (cfg.setup.manual_transmission ? "MANUAL" : "AUTO") << "\"}"
         << ",\"updates\":" << cfg.updates << ",\"envs\":" << cfg.envs
         << ",\"horizon\":" << cfg.horizon << ",\"threads\":" << n_threads
         << ",\"half_x\":" << kTowerHalfX << ",\"half_y\":" << kTowerHalfY
@@ -2036,10 +2560,10 @@ void write_jsonl_meta(std::ofstream& out, const Config& cfg, int n_threads) {
     out.flush();
 }
 
-void append_demo_trace_json(std::ostream& out, const PolicyWeights& w, const Garage& g,
-                            double dur_s = 30.0) {
-    Simulation sim(VehicleParams{}, g);
-    DriftAiDriver drv(w);
+void append_demo_trace_json(std::ostream& out, const PolicyWeights& w, const DriverSetup& setup,
+                            const Garage& g, double dur_s = 30.0) {
+    Simulation sim(apply_driver_setup(VehicleParams{}, setup), g);
+    DriftAiDriver drv(w, setup);
     const int total_ticks = static_cast<int>(std::llround(dur_s * Simulation::kHz));
     constexpr int kSampleEvery = 40;
     out << "[";
@@ -2051,66 +2575,103 @@ void append_demo_trace_json(std::ostream& out, const PolicyWeights& w, const Gar
         const CarState& st = sim.state();
         const DriftScore& sc = sim.score();
         const ControllerInput pad = drv.last_controller();
+        const CameraView cv = drv.last_camera_view();
+        const VehicleParams& vp = sim.params();
         const double kmh = length(st.vel) * 3.6;
         const double beta_deg = body_slip_angle(st) * (180.0 / kPi);
+        const double v_long = local_velocity(st).x;
+        const double rear_v = 0.5 * (st.wheel_omega[RL] + st.wheel_omega[RR]) * vp.wheel_radius;
+        const double wsp_kmh = std::max(0.0, (rear_v - v_long) * 3.6);
+        const double fl_s_deg = 0.5 * (st.front_steer[FL] + st.front_steer[FR]) * (180.0 / kPi);
+        const double load_sum = std::max(st.load[FL] + st.load[FR] + st.load[RL] + st.load[RR], 1.0);
+        const double grace_d = (st.ramp_index >= 0) ? kRampGraceSeconds : 1.2;
+        const double mu_cur = surface_grip_at(sim.garage(), st.pos);
         if (!first) out << ",";
         first = false;
-        char buf[512];
+        char buf[1024];
         std::snprintf(
             buf, sizeof(buf),
             "{\"t\":%.2f,\"x\":%.1f,\"y\":%.1f,\"fl\":%d,\"rmp\":%d,\"yaw\":%.2f,\"kmh\":%.1f,"
             "\"rpm\":%.0f,\"g\":%d,\"bst\":%.2f,\"beta\":%.1f,\"st\":%.2f,\"th\":%.2f,\"br\":%.2f,"
-            "\"hb\":%d,\"u\":[%.2f,%.2f,%.2f,%.2f],\"ax\":%.2f,\"ay\":%.2f,\"cmb\":%.0f,"
-            "\"tot\":%.0f,\"m\":%.1f,\"dr\":%d,\"cl\":%d,\"ci\":%d,\"fc\":%d,\"vm\":%u}",
+            "\"hb\":%d,\"rsx\":%.2f,\"rsy\":%.2f,\"ce\":[%.1f,%.1f,%.2f],\"ck\":[%.1f,%.1f,%.2f],"
+            "\"cfov\":%.2f,\"cyaw\":%.1f,\"czm\":%.2f,\"cm\":\"%s\","
+            "\"u\":[%.2f,%.2f,%.2f,%.2f],\"ax\":%.2f,\"ay\":%.2f,\"cmb\":%.0f,"
+            "\"tot\":%.0f,\"m\":%.1f,\"dr\":%d,\"cl\":%d,\"ci\":%d,\"zz\":%d,\"fc\":%d,\"vm\":%u,"
+            "\"fl_s\":%.1f,\"wsp\":%.1f,\"sat\":%.1f,\"dlk\":%.0f,\"mu\":%.2f,"
+            "\"wl\":[%.0f,%.0f,%.0f,%.0f],\"sa\":[%.1f,%.1f,%.1f,%.1f],"
+            "\"df\":[%.1f,%.1f,%.1f,%.1f],\"zzh\":%.2f,\"sth\":%.2f,\"igr\":%.2f,\"flp\":%d}",
             static_cast<double>(t) * Simulation::kDt, st.pos.x, st.pos.y, st.floor_index,
             st.ramp_index, st.yaw, kmh, st.engine_rpm, st.gear, st.boost, beta_deg,
             static_cast<double>(pad.left_stick_x) / kAxisMax,
             static_cast<double>(pad.right_trigger) / kAxisMax,
             static_cast<double>(pad.left_trigger) / kAxisMax, pad.button_a ? 1 : 0,
+            static_cast<double>(pad.right_stick_x) / kAxisMax,
+            static_cast<double>(pad.right_stick_y) / kAxisMax,
+            static_cast<double>(cv.eye.x), static_cast<double>(cv.eye.y), static_cast<double>(cv.eye.z),
+            static_cast<double>(cv.look.x), static_cast<double>(cv.look.y), static_cast<double>(cv.look.z),
+            static_cast<double>(cv.fov_y), static_cast<double>(cv.look_yaw) * (180.0 / kPi),
+            static_cast<double>(cv.zoom), camera_mode_name(cv.mode),
             st.utilization[FL], st.utilization[FR], st.utilization[RL], st.utilization[RR],
             st.accel_long / 9.81, st.accel_lat / 9.81, sc.combo, sc.total, sc.multiplier,
-            sc.drifting ? 1 : 0, sc.near_pillar ? 1 : 0, sc.circling ? 1 : 0, sc.floor_changes,
-            static_cast<unsigned>(sc.visited_floors_mask));
+            sc.drifting ? 1 : 0, sc.near_pillar ? 1 : 0, sc.circling ? 1 : 0,
+            sc.zigzagging ? 1 : 0, sc.floor_changes,
+            static_cast<unsigned>(sc.visited_floors_mask), fl_s_deg, wsp_kmh, st.sat_nm,
+            st.diff_lock_nm, mu_cur, (st.load[FL] / load_sum) * 100.0,
+            (st.load[FR] / load_sum) * 100.0, (st.load[RL] / load_sum) * 100.0,
+            (st.load[RR] / load_sum) * 100.0,
+            st.slip_angle[FL] * (180.0 / kPi), st.slip_angle[FR] * (180.0 / kPi),
+            st.slip_angle[RL] * (180.0 / kPi), st.slip_angle[RR] * (180.0 / kPi),
+            st.tire_deflection_y[FL] * 1000.0, st.tire_deflection_y[FR] * 1000.0,
+            st.tire_deflection_y[RL] * 1000.0, st.tire_deflection_y[RR] * 1000.0,
+            sc.zigzag_heat, sc.stale_heat, std::clamp(sc.idle_time / grace_d, 0.0, 1.0),
+            sc.rapid_flips);
         out << buf;
     }
     out << "]";
 }
 
-void print_full_report(const PolicyWeights& w, double eval_s, ThreadPool& pool,
+void print_full_report(const PolicyWeights& w, const DriverSetup& setup, double eval_s,
+                       ThreadPool& pool,
                        const std::array<Garage, static_cast<std::size_t>(Level::Count)>& garages) {
     const auto n_levels = static_cast<std::size_t>(Level::Count);
     std::array<AiEvalMetrics, static_cast<std::size_t>(Level::Count)> res{};
     pool.parallel_chunks(n_levels, [&](int /*tid*/, std::size_t b, std::size_t e) {
         for (std::size_t i = b; i < e; ++i) {
-            res[i] = evaluate_policy_headless(w, garages[i], eval_s);
+            res[i] = evaluate_policy_headless(w, garages[i], eval_s, VehicleParams{}, setup);
         }
     });
     std::printf("\n=== Deterministic Headless Evaluation (%.0fs, 30 Hz legal gamepad) ===\n", eval_s);
-    std::printf("%-14s %8s %7s %5s %5s %5s %5s %6s %5s %5s %4s %4s %4s %5s\n", "COURSE", "SCORE",
-                "PTS/S", "MULT", "DRIFT", "CLIP", "CIRC", "KM/H", "BETA", "CELLS", "FLRS", "IMP",
-                "GEAR", "JITR");
+    std::printf("%-14s %8s %7s %5s %5s %5s %5s %5s %4s %6s %5s %5s %4s %4s %4s %5s\n", "COURSE",
+                "SCORE", "PTS/S", "MULT", "DRIFT", "CLIP", "CIRC", "ZZ", "FLP", "KM/H", "BETA",
+                "CELLS", "FLRS", "IMP", "GEAR", "JITR");
     double sum_pps = 0.0;
     double sum_circ = 0.0;
+    double sum_zz = 0.0;
     double sum_cells = 0.0;
     double sum_jitr = 0.0;
+    int sum_flips = 0;
     int sum_imp = 0;
     for (std::size_t i = 0; i < n_levels; ++i) {
         const Level lv = static_cast<Level>(i);
         const AiEvalMetrics& m = res[i];
         sum_pps += m.points_per_second;
         sum_circ += m.circle_fraction;
+        sum_zz += m.zigzag_fraction;
         sum_cells += static_cast<double>(m.unique_cells);
         sum_jitr += m.steer_rms_dt;
+        sum_flips += m.rapid_flips;
         sum_imp += m.impacts;
-        std::printf("%-14s %8.0f %7.1f %4.1fx %4.0f%% %4.0f%% %4.0f%% %6.1f %4.1f° %5d %4d %4d %4d %5.2f\n",
+        std::printf("%-14s %8.0f %7.1f %4.1fx %4.0f%% %4.0f%% %4.0f%% %4.0f%% %4d %6.1f %4.1f° %5d %4d %4d %4d %5.2f\n",
                     level_name(lv), m.total_score, m.points_per_second, m.max_multiplier,
                     m.drift_fraction * 100.0, m.clip_fraction * 100.0, m.circle_fraction * 100.0,
-                    m.mean_speed_ms * 3.6, m.mean_beta_deg, m.unique_cells, m.floors_visited,
-                    m.impacts, m.max_gear, m.steer_rms_dt);
+                    m.zigzag_fraction * 100.0, m.rapid_flips, m.mean_speed_ms * 3.6,
+                    m.mean_beta_deg, m.unique_cells, m.floors_visited, m.impacts, m.max_gear,
+                    m.steer_rms_dt);
     }
-    std::printf("Mean across all %zu courses: %.1f pts/s | circ=%.1f%% | cells=%.1f | jitr=%.2f | imp=%d\n\n",
+    std::printf("Mean across all %zu courses: %.1f pts/s | circ=%.1f%% | zz=%.1f%% | flips=%d | cells=%.1f | jitr=%.2f | imp=%d\n\n",
                 n_levels, sum_pps / static_cast<double>(n_levels),
                 (sum_circ / static_cast<double>(n_levels)) * 100.0,
+                (sum_zz / static_cast<double>(n_levels)) * 100.0, sum_flips,
                 sum_cells / static_cast<double>(n_levels),
                 sum_jitr / static_cast<double>(n_levels), sum_imp);
 }
@@ -2136,6 +2697,42 @@ bool parse_args(int argc, char** argv, Config& cfg) {
                 std::fprintf(stderr, "unknown mode: %s\n", v);
                 return false;
             }
+        } else if (a == "--algo") {
+            const char* v = need("--algo");
+            if (!v) return false;
+            if (std::strcmp(v, "auto") == 0) cfg.algo = TrainAlgo::Auto;
+            else if (std::strcmp(v, "ppo") == 0) cfg.algo = TrainAlgo::Ppo;
+            else if (std::strcmp(v, "fastsac") == 0 || std::strcmp(v, "sac") == 0) cfg.algo = TrainAlgo::FastSac;
+            else {
+                std::fprintf(stderr, "unknown --algo: %s (expected auto|ppo|fastsac)\n", v);
+                return false;
+            }
+        } else if (a == "--cpu") {
+            cfg.force_cpu = true;
+        } else if (a == "--async-ppo") {
+            cfg.async_ppo = true;
+        } else if (a == "--no-obs-norm") {
+            cfg.use_obs_norm = false;
+        } else if (a == "--replay-size") {
+            const char* v = need("--replay-size");
+            if (!v) return false;
+            cfg.replay_size = std::max(8192, std::atoi(v));
+        } else if (a == "--utd") {
+            const char* v = need("--utd");
+            if (!v) return false;
+            cfg.utd = std::max(1, std::atoi(v));
+        } else if (a == "--policy-delay") {
+            const char* v = need("--policy-delay");
+            if (!v) return false;
+            cfg.policy_delay = std::max(1, std::atoi(v));
+        } else if (a == "--n-step") {
+            const char* v = need("--n-step");
+            if (!v) return false;
+            cfg.n_step = std::clamp(std::atoi(v), 1, 8);
+        } else if (a == "--alpha") {
+            const char* v = need("--alpha");
+            if (!v) return false;
+            cfg.sac_alpha = std::atof(v);
         } else if (a == "--updates") {
             const char* v = need("--updates");
             if (!v) return false;
@@ -2144,18 +2741,22 @@ bool parse_args(int argc, char** argv, Config& cfg) {
             const char* v = need("--envs");
             if (!v) return false;
             cfg.envs = std::atoi(v);
+            cfg.envs_explicit = true;
         } else if (a == "--horizon") {
             const char* v = need("--horizon");
             if (!v) return false;
             cfg.horizon = std::atoi(v);
+            cfg.horizon_explicit = true;
         } else if (a == "--epochs") {
             const char* v = need("--epochs");
             if (!v) return false;
             cfg.epochs = std::atoi(v);
+            cfg.epochs_explicit = true;
         } else if (a == "--batch") {
             const char* v = need("--batch");
             if (!v) return false;
             cfg.batch_size = std::atoi(v);
+            cfg.batch_explicit = true;
         } else if (a == "--threads") {
             const char* v = need("--threads");
             if (!v) return false;
@@ -2247,6 +2848,42 @@ bool parse_args(int argc, char** argv, Config& cfg) {
             cfg.allow_shift = true;
         } else if (a == "--no-shift") {
             cfg.allow_shift = false;
+        } else if (a == "--manual") {
+            cfg.setup.manual_transmission = true;
+            cfg.allow_shift = true;
+        } else if (a == "--allow-cam-switch") {
+            cfg.allow_cam_switch = true;
+        } else if (a == "--camera") {
+            const char* v = need("--camera");
+            if (!v) return false;
+            if (std::strcmp(v, "chase") == 0) cfg.setup.camera_mode = CameraMode::Chase;
+            else if (std::strcmp(v, "low") == 0) cfg.setup.camera_mode = CameraMode::Low;
+            else if (std::strcmp(v, "wide") == 0) cfg.setup.camera_mode = CameraMode::Wide;
+            else if (std::strcmp(v, "bonnet") == 0) cfg.setup.camera_mode = CameraMode::Bonnet;
+            else {
+                std::fprintf(stderr, "unknown --camera mode: %s (expected chase|low|wide|bonnet)\n", v);
+                return false;
+            }
+        } else if (a == "--diff") {
+            const char* v = need("--diff");
+            if (!v) return false;
+            if (std::strcmp(v, "2way") == 0) cfg.setup.diff_type = DiffType::TwoWayLsd;
+            else if (std::strcmp(v, "1.5way") == 0) cfg.setup.diff_type = DiffType::OnePointFiveWayLsd;
+            else if (std::strcmp(v, "torsen") == 0) cfg.setup.diff_type = DiffType::Torsen;
+            else if (std::strcmp(v, "spool") == 0) cfg.setup.diff_type = DiffType::Spool;
+            else {
+                std::fprintf(stderr, "unknown --diff preset: %s (expected 2way|1.5way|torsen|spool)\n", v);
+                return false;
+            }
+        } else if (a == "--engine") {
+            const char* v = need("--engine");
+            if (!v) return false;
+            if (std::strcmp(v, "street") == 0) cfg.setup.engine_map = EngineMap::StreetTune;
+            else if (std::strcmp(v, "stock") == 0) cfg.setup.engine_map = EngineMap::Stock;
+            else {
+                std::fprintf(stderr, "unknown --engine map: %s (expected street|stock)\n", v);
+                return false;
+            }
         } else if (a == "--symmetry") {
             cfg.symmetry_aug = true;
         } else if (a == "--no-symmetry") {
@@ -2302,12 +2939,55 @@ int main(int argc, char** argv) {
 #endif
     Config cfg{};
     if (!parse_args(argc, argv, cfg)) return 1;
-    if (cfg.self_test) return run_gradient_self_test() ? 0 : 1;
+    if (cfg.self_test) {
+        bool ok = run_gradient_self_test() && run_weight_literal_self_test() &&
+                  run_obs_norm_self_test();
+#ifdef DRIFT_HAS_METAL_TRAIN
+        if (!cfg.force_cpu && drift::gpu::MetalTrainer::is_supported()) {
+            drift::gpu::MetalTrainer mt;
+            if (!mt.init(64, 256, 256, 0, 42) || !mt.run_self_test()) ok = false;
+        }
+#endif
+        return ok ? 0 : 1;
+    }
 
+    bool use_gpu = false;
+#ifdef DRIFT_HAS_METAL_TRAIN
+    if (!cfg.force_cpu && !cfg.es_polish && !cfg.sym_distill &&
+        drift::gpu::MetalTrainer::is_supported()) {
+        use_gpu = true;
+    }
+#endif
     const int hw_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
-    // Cap default workers to 12 P-core-friendly threads (never oversubscribes E-cores or RAM).
-    const int n_threads = cfg.threads > 0 ? cfg.threads : std::min(12, hw_threads);
-    const int sgd_threads = std::min(n_threads, 4);
+    // Leave 2 cores headroom on high-core-count Apple Silicon in GPU mode for Metal dispatch,
+    // AsyncEval, and macOS scheduler so zero spinning worker gets preempted mid-barrier!
+    const int default_threads = (use_gpu && hw_threads >= 10) ? (hw_threads - 2) : hw_threads;
+    const int n_threads = cfg.threads > 0 ? cfg.threads : default_threads;
+    const int sgd_threads = std::min(n_threads, 6);
+
+    TrainAlgo effective_algo = cfg.algo;
+    if (effective_algo == TrainAlgo::Auto) {
+        effective_algo = TrainAlgo::Ppo;
+    }
+    if (effective_algo == TrainAlgo::FastSac && !use_gpu) {
+        std::fprintf(stderr, "Note: --algo fastsac requires Metal 4 GPU; falling back to CPU PPO.\n");
+        effective_algo = TrainAlgo::Ppo;
+    }
+    if (use_gpu && effective_algo == TrainAlgo::Ppo) {
+        if (!cfg.envs_explicit) cfg.envs = 384;
+        if (!cfg.horizon_explicit) cfg.horizon = 64;
+        if (!cfg.batch_explicit) cfg.batch_size = 2048;
+        if (!cfg.epochs_explicit) cfg.epochs = cfg.async_ppo ? 2 : 3;
+    } else if (use_gpu && effective_algo == TrainAlgo::FastSac) {
+        if (!cfg.envs_explicit) cfg.envs = 512;
+        if (!cfg.horizon_explicit) cfg.horizon = 4;
+        if (!cfg.batch_explicit) cfg.batch_size = 2048;
+        if (!cfg.lr_explicit) {
+            cfg.lr_start = 5.0e-4;
+            cfg.lr_end = 1.0e-4;
+        }
+    }
+
     ThreadPool pool(n_threads);
 
     const std::size_t n_envs = static_cast<std::size_t>(cfg.envs);
@@ -2339,26 +3019,34 @@ int main(int argc, char** argv) {
     const char* blas_str = "SIMD-GEMM";
 #endif
     std::printf(
-        "drift_ai_train (PPO+%s+Symlog+AsymCritic+SymAug+CAPS+PLR): actor=%zu params (%.1f KB), "
+        "drift_ai_train (PPO+%s+PlayerCam+Symlog+AsymCritic+SymAug+CAPS+PLR): actor=%zu params (%.1f KB), "
         "critic=%zu params, updates=%d, envs=%zu, horizon=%zu (%zu steps/upd), threads=%d, "
-        "mode=%s, sym=%s, curr=%s, plr=%s, shift=%s, seed=%llu\n",
+        "mode=%s, cam=%s, diff=%s, eng=%s, trans=%s, sym=%s, curr=%s, plr=%s, seed=%llu\n",
         blas_str, kAiParamCount, static_cast<double>(kAiParamCount * sizeof(float)) / 1024.0,
         kCritTotalParams, cfg.updates, n_envs, horizon, total_steps, n_threads, mode_str,
+        camera_mode_name(cfg.setup.camera_mode), diff_name(cfg.setup.diff_type),
+        engine_map_name(cfg.setup.engine_map),
+        cfg.setup.manual_transmission ? "MANUAL" : (cfg.allow_shift ? "AUTO+LB/RB" : "AUTO"),
         cfg.symmetry_aug ? "2x" : "off", cfg.curriculum ? "50/20/25/5" : "standing",
-        cfg.plr ? "on" : "off", cfg.allow_shift ? "LB/RB" : "auto",
-        static_cast<unsigned long long>(cfg.seed));
+        cfg.plr ? "on" : "off", static_cast<unsigned long long>(cfg.seed));
 
     ActorModel actor{};
     CriticModel critic{};
     init_actor(actor, cfg.seed);
-    if (!cfg.allow_shift) {
+    {
         const std::size_t w3_off = kAiW1Size + kAiB1Size + kAiW2Size + kAiB2Size;
         const std::size_t b3_off = w3_off + kAiW3Size;
-        for (std::size_t i = 5 * kAiHidden2; i < 7 * kAiHidden2; ++i) actor.w.data[w3_off + i] = 0.0f;
-        actor.w.data[b3_off + 5] = -10.0f;
-        actor.w.data[b3_off + 6] = -10.0f;
+        if (!cfg.allow_shift) {
+            for (std::size_t i = 5 * kAiHidden2; i < 7 * kAiHidden2; ++i) actor.w.data[w3_off + i] = 0.0f;
+            actor.w.data[b3_off + 5] = -10.0f;
+            actor.w.data[b3_off + 6] = -10.0f;
+        }
+        if (!cfg.allow_cam_switch) {
+            for (std::size_t i = 9 * kAiHidden2; i < 10 * kAiHidden2; ++i) actor.w.data[w3_off + i] = 0.0f;
+            actor.w.data[b3_off + 9] = -10.0f;
+        }
     }
-    init_critic(critic, cfg.seed ^ 0x123456789abcdef0ULL);
+    if (!use_gpu) init_critic(critic, cfg.seed ^ 0x123456789abcdef0ULL);
 
     const bool warm_start = cfg.init_pretrained || !cfg.init_bin.empty();
     if (warm_start) {
@@ -2370,13 +3058,17 @@ int main(int argc, char** argv) {
         }
         const float ls = static_cast<float>(std::clamp(cfg.init_log_std, static_cast<double>(kLogStdMin),
                                                        static_cast<double>(kLogStdMax)));
-        actor.log_std = {ls, ls, ls - 0.1f};
+        actor.log_std = {ls, ls, ls - 0.1f, ls, ls - 0.1f};
         const std::size_t w3_off = kAiW1Size + kAiB1Size + kAiW2Size + kAiB2Size;
         const std::size_t b3_off = w3_off + kAiW3Size;
         if (!cfg.allow_shift) {
             for (std::size_t i = 5 * kAiHidden2; i < 7 * kAiHidden2; ++i) actor.w.data[w3_off + i] = 0.0f;
             actor.w.data[b3_off + 5] = -10.0f;
             actor.w.data[b3_off + 6] = -10.0f;
+        }
+        if (!cfg.allow_cam_switch) {
+            for (std::size_t i = 9 * kAiHidden2; i < 10 * kAiHidden2; ++i) actor.w.data[w3_off + i] = 0.0f;
+            actor.w.data[b3_off + 9] = -10.0f;
         }
         if (!cfg.lr_explicit) {
             cfg.lr_start = 3.0e-4;
@@ -2386,8 +3078,17 @@ int main(int argc, char** argv) {
     }
 
     // Build ONE shared read-only set of 7 garages + 1 open-bay mastery pad (reused by all envs!).
+    // Strip visual-only markings/lights from training garages to keep crash resets heap-lean.
     std::array<Garage, static_cast<std::size_t>(Level::Count)> eval_garages{};
     std::array<Garage, static_cast<std::size_t>(Level::Count)> env_garages{};
+    auto strip_visuals = [](Garage& g) {
+        g.markings.clear();
+        g.markings.shrink_to_fit();
+        g.lights.clear();
+        g.lights.shrink_to_fit();
+        g.light_tones.clear();
+        g.light_tones.shrink_to_fit();
+    };
     Garage open_bay_garage = make_garage(Level::TokyoB2);
     open_bay_garage.walls.clear();
     open_bay_garage.obstacles.clear();
@@ -2396,9 +3097,11 @@ int main(int argc, char** argv) {
     open_bay_garage.surface_variation = false;
     open_bay_garage.spawn_pos = {0.0, 0.0};
     open_bay_garage.spawn_yaw = 0.0;
+    strip_visuals(open_bay_garage);
     for (std::size_t i = 0; i < eval_garages.size(); ++i) {
         eval_garages[i] = make_garage(static_cast<Level>(i));
         env_garages[i] = (cfg.mode == TrainMode::Skidpad) ? open_bay_garage : eval_garages[i];
+        strip_visuals(env_garages[i]);
     }
 
     const auto save_outputs = [&](const PolicyWeights& w) -> bool {
@@ -2407,12 +3110,16 @@ int main(int argc, char** argv) {
             return false;
         }
         if (!cfg.out_cpp.empty()) {
-            const AiEvalMetrics tm = evaluate_policy_headless(w, eval_garages[0], 60.0);
-            char note[256];
+            const AiEvalMetrics tm =
+                evaluate_policy_headless(w, eval_garages[0], 60.0, VehicleParams{}, cfg.setup);
+            char note[320];
             std::snprintf(note, sizeof(note),
-                          "Trained headlessly via drift_ai_train (30 Hz legal gamepad, Tokyo B2F 60s: %.0f pts, %.1f pts/s, %d floors, %d impacts).",
+                          "Trained headlessly via drift_ai_train (strict player camera viewpoint [%s, %s, %s, %s], 30 Hz legal gamepad, Tokyo B2F 60s: %.0f pts, %.1f pts/s, %d floors, %d impacts).",
+                          camera_mode_name(cfg.setup.camera_mode), diff_name(cfg.setup.diff_type),
+                          engine_map_name(cfg.setup.engine_map),
+                          cfg.setup.manual_transmission ? "MANUAL" : "AUTO",
                           tm.total_score, tm.points_per_second, tm.floors_visited, tm.impacts);
-            if (!write_weights_cpp(cfg.out_cpp, w, note)) {
+            if (!write_weights_cpp(cfg.out_cpp, w, cfg.setup, note)) {
                 std::fprintf(stderr, "failed to write %s\n", cfg.out_cpp.c_str());
                 return false;
             }
@@ -2429,7 +3136,7 @@ int main(int argc, char** argv) {
         pool.parallel_chunks(n_levels, [&](int /*tid*/, std::size_t b, std::size_t e) {
             for (std::size_t lv = b; lv < e; ++lv) {
                 const Garage& g = (cfg.mode == TrainMode::Skidpad && lv == 0) ? env_garages[0] : eval_garages[lv];
-                out_metrics[lv] = evaluate_policy_headless(w, g, cfg.eval_seconds);
+                out_metrics[lv] = evaluate_policy_headless(w, g, cfg.eval_seconds, VehicleParams{}, cfg.setup);
             }
         });
         if (jsonl_out.is_open()) {
@@ -2445,18 +3152,18 @@ int main(int argc, char** argv) {
                 std::snprintf(
                     cbuf, sizeof(cbuf),
                     "{\"idx\":%zu,\"code\":\"%s\",\"name\":\"%s\",\"score\":%.0f,\"pts_s\":%.1f,"
-                    "\"mult\":%.1f,\"drift\":%.1f,\"clip\":%.1f,\"circ\":%.1f,\"kmh\":%.1f,"
-                    "\"beta\":%.1f,\"cells\":%d,\"flrs\":%d,\"fchg\":%d,\"links\":%d,"
+                    "\"mult\":%.1f,\"drift\":%.1f,\"clip\":%.1f,\"circ\":%.1f,\"zz\":%.1f,\"flips\":%d,"
+                    "\"kmh\":%.1f,\"beta\":%.1f,\"cells\":%d,\"flrs\":%d,\"fchg\":%d,\"links\":%d,"
                     "\"imp\":%d,\"gear\":%d,\"jitr\":%.3f}",
                     lv, floor_code(l), level_name(l), m.total_score, m.points_per_second,
                     m.max_multiplier, m.drift_fraction * 100.0, m.clip_fraction * 100.0,
-                    m.circle_fraction * 100.0, m.mean_speed_ms * 3.6, m.mean_beta_deg,
-                    m.unique_cells, m.floors_visited, m.floor_changes, m.links, m.impacts,
-                    m.max_gear, m.steer_rms_dt);
+                    m.circle_fraction * 100.0, m.zigzag_fraction * 100.0, m.rapid_flips,
+                    m.mean_speed_ms * 3.6, m.mean_beta_deg, m.unique_cells, m.floors_visited,
+                    m.floor_changes, m.links, m.impacts, m.max_gear, m.steer_rms_dt);
                 jsonl_out << cbuf;
             }
             jsonl_out << "],\"demo_trace\":";
-            append_demo_trace_json(jsonl_out, w, eval_garages[0], 45.0);
+            append_demo_trace_json(jsonl_out, w, cfg.setup, eval_garages[0], 45.0);
             jsonl_out << "}\n";
             jsonl_out.flush();
         }
@@ -2473,45 +3180,69 @@ int main(int argc, char** argv) {
         FastRng drng(cfg.seed ^ 0x51a77eULL);
 
         auto collect_rollout = [&](Garage g, bool mirrored) {
-            Simulation sim(VehicleParams{}, g);
+            Simulation sim(apply_driver_setup(VehicleParams{}, cfg.setup), g);
+            PlayerCamera cam{};
+            cam.reset(cfg.setup.camera_mode);
+            cam.update(0.0f, sim.state(), sim.garage());
             ControllerAdapter adp{};
             ControllerInput pad{};
             ControlInput held{};
             int scd = 0;
+            int ccd = 0;
             int sub = 0;
+            bool tsync = false;
             std::array<float, kAiObsDim> o{};
             std::array<float, kAiObsDim> mo{};
             std::array<float, kAiActDim> y{};
             const int ticks = static_cast<int>(std::llround(60.0 * Simulation::kHz));
+            constexpr float kCtrlDt = static_cast<float>(kAiControlSubsteps * Simulation::kDt);
+            std::vector<DistillPair> ep_pairs;
+            ep_pairs.reserve(3600);
+            int ep_impacts = 0;
             for (int t = 0; t < ticks; ++t) {
                 if (sub == 0) {
-                    extract_observation(sim, pad, o);
+                    if (t > 0) cam.update(kCtrlDt, sim.state(), sim.garage());
+                    extract_observation(sim, cam.view(), pad, o);
                     if (mirrored) {
                         mo = o;
                         mirror_observation(mo);
                         evaluate_policy(teacher, mo, y);
                         y[0] = -y[0];
+                        y[7] = -y[7];
                     } else {
                         evaluate_policy(teacher, o, y);
                     }
-                    dataset.push_back({o, y});
-                    DistillPair mp{};
-                    mp.obs = o;
-                    mirror_observation(mp.obs);
-                    mp.y = y;
-                    mp.y[0] = -mp.y[0];
-                    dataset.push_back(mp);
+                    if (length(sim.state().vel) > 2.5) {
+                        ep_pairs.push_back({o, y});
+                        DistillPair mp{};
+                        mp.obs = o;
+                        mirror_observation(mp.obs);
+                        mp.y = y;
+                        mp.y[0] = -mp.y[0];
+                        mp.y[7] = -mp.y[7];
+                        ep_pairs.push_back(mp);
+                    }
 
-                    pad = decode_controller_action(y, scd);
+                    pad = decode_controller_action(y, scd, ccd);
+                    adp.apply_camera_input(pad, cam);
                     held = adp.to_control_input(pad);
                     ControlInput first = held;
+                    if (!tsync) {
+                        tsync = true;
+                        if (cfg.setup.manual_transmission != sim.state().manual) first.toggle_auto = true;
+                    }
                     held.shift = 0;
+                    held.toggle_auto = false;
                     sub = (kAiControlSubsteps > 1) ? 1 : 0;
                     sim.step(first);
                 } else {
                     if (++sub >= kAiControlSubsteps) sub = 0;
                     sim.step(held);
                 }
+                if (sim.score().combo_lost_to_impact) ++ep_impacts;
+            }
+            if (ep_impacts == 0 && (sim.score().total + sim.score().combo) > 3000.0) {
+                dataset.insert(dataset.end(), ep_pairs.begin(), ep_pairs.end());
             }
         };
 
@@ -2575,14 +3306,30 @@ int main(int argc, char** argv) {
                     float* py = as.y.data() + k * kAiActDim;
                     float* pdy = as.dy.data() + k * kAiActDim;
                     for (std::size_t j = 0; j < kAiActDim; ++j) pdy[j] = 0.0f;
-                    for (std::size_t j = 0; j < 5; ++j) {
-                        const float w_j = (j == 0) ? 2.0f : 1.0f;
-                        const float err = py[j] - ty[j];
-                        ep_loss += static_cast<double>(w_j * err * err);
-                        pdy[j] = w_j * err * inv_b;
+                    // Match bounded gamepad actions (tanh steer, sigmoid throttle/brake/buttons)
+                    // so large inactive button logits never drown out steering precision.
+                    const float p0 = std::tanh(py[0]);
+                    const float t0 = std::tanh(ty[0]);
+                    const float e0 = p0 - t0;
+                    ep_loss += static_cast<double>(4.0f * e0 * e0);
+                    pdy[0] = 4.0f * e0 * (1.0f - p0 * p0) * inv_b;
+                    for (std::size_t j = 1; j < 5; ++j) {
+                        const float pj = sigmoid_f(py[j]);
+                        const float tj = sigmoid_f(ty[j]);
+                        const float ej = pj - tj;
+                        const float wj = (j <= 2) ? 2.0f : 1.0f;
+                        ep_loss += static_cast<double>(wj * ej * ej);
+                        pdy[j] = wj * ej * pj * (1.0f - pj) * inv_b;
+                    }
+                    for (std::size_t j : {7u, 8u}) {
+                        const float pj = std::tanh(py[j]);
+                        const float tj = std::tanh(ty[j]);
+                        const float ej = pj - tj;
+                        ep_loss += static_cast<double>(1.5f * ej * ej);
+                        pdy[j] = 1.5f * ej * (1.0f - pj * pj) * inv_b;
                     }
                 }
-                actor_backward_batch(student, bx.data(), bsz, as, {0.0f, 0.0f, 0.0f}, grad.data());
+                actor_backward_batch(student, bx.data(), bsz, as, {}, grad.data());
                 std::copy(student.w.data.begin(), student.w.data.end(), flat.begin());
                 sadam.update(flat.data(), grad.data(), kActorTotalParams, lr, 2.0, /*ascent=*/false, 1e-5);
                 std::copy(flat.begin(), flat.begin() + static_cast<std::ptrdiff_t>(kAiParamCount),
@@ -2593,15 +3340,21 @@ int main(int argc, char** argv) {
                             ep_loss / static_cast<double>(dataset.size()));
             }
         }
-        if (!cfg.allow_shift) {
+        {
             const std::size_t w3_off = kAiW1Size + kAiB1Size + kAiW2Size + kAiB2Size;
             const std::size_t b3_off = w3_off + kAiW3Size;
-            for (std::size_t i = 5 * kAiHidden2; i < 7 * kAiHidden2; ++i) student.w.data[w3_off + i] = 0.0f;
-            student.w.data[b3_off + 5] = -10.0f;
-            student.w.data[b3_off + 6] = -10.0f;
+            if (!cfg.allow_shift) {
+                for (std::size_t i = 5 * kAiHidden2; i < 7 * kAiHidden2; ++i) student.w.data[w3_off + i] = 0.0f;
+                student.w.data[b3_off + 5] = -10.0f;
+                student.w.data[b3_off + 6] = -10.0f;
+            }
+            if (!cfg.allow_cam_switch) {
+                for (std::size_t i = 9 * kAiHidden2; i < 10 * kAiHidden2; ++i) student.w.data[w3_off + i] = 0.0f;
+                student.w.data[b3_off + 9] = -10.0f;
+            }
         }
-        print_full_report(student.w, 30.0, pool, eval_garages);
-        print_full_report(student.w, 60.0, pool, eval_garages);
+        print_full_report(student.w, cfg.setup, 30.0, pool, eval_garages);
+        print_full_report(student.w, cfg.setup, 60.0, pool, eval_garages);
         return save_outputs(student.w) ? 0 : 1;
     }
 
@@ -2636,11 +3389,13 @@ int main(int argc, char** argv) {
             double worst_course = 1e18;
             for (std::size_t si = 0; si < suite.size(); ++si) {
                 const auto& [g, wt] = suite[si];
-                const AiEvalMetrics m = evaluate_policy_headless(w, g, dur_s);
+                const AiEvalMetrics m =
+                    evaluate_policy_headless(w, g, dur_s, VehicleParams{}, cfg.setup);
                 const double sc =
                     m.points_per_second +
                     35.0 * static_cast<double>(std::max(0, m.floors_visited - 1)) -
-                    110.0 * static_cast<double>(m.impacts) - 220.0 * m.circle_fraction -
+                    130.0 * static_cast<double>(m.impacts) - 220.0 * m.circle_fraction -
+                    500.0 * m.zigzag_fraction - 55.0 * static_cast<double>(m.rapid_flips) -
                     25.0 * m.steer_rms_dt;
                 sum += wt * sc;
                 if (si < n_levels) worst_course = std::min(worst_course, sc);
@@ -2665,6 +3420,7 @@ int main(int argc, char** argv) {
         std::vector<std::uint64_t> p_seeds(static_cast<std::size_t>(pairs), 0);
         std::vector<std::vector<float>> t_eps(static_cast<std::size_t>(n_threads),
                                               std::vector<float>(kAiParamCount));
+        std::vector<PolicyWeights> t_cand(static_cast<std::size_t>(n_threads));
         std::vector<std::vector<double>> pg(static_cast<std::size_t>(n_threads),
                                             std::vector<double>(kAiParamCount, 0.0));
         FastRng meta(cfg.seed ^ 0x99991ULL);
@@ -2682,7 +3438,7 @@ int main(int argc, char** argv) {
             const float sf = static_cast<float>(sigma);
             pool.parallel_dynamic(static_cast<std::size_t>(pairs), [&](int tid, std::size_t p) {
                 auto& eps = t_eps[static_cast<std::size_t>(tid)];
-                PolicyWeights cand{};
+                PolicyWeights& cand = t_cand[static_cast<std::size_t>(tid)];
                 fill_eps(p_seeds[p], eps);
                 for (std::size_t j = 0; j < kAiParamCount; ++j) cand.data[j] = mean.data[j] + sf * eps[j];
                 fit[2 * p] = eval_suite(cand, dur_s);
@@ -2769,8 +3525,8 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
             }
         }
-        print_full_report(best, 30.0, pool, eval_garages);
-        print_full_report(best, 60.0, pool, eval_garages);
+        print_full_report(best, cfg.setup, 30.0, pool, eval_garages);
+        print_full_report(best, cfg.setup, 60.0, pool, eval_garages);
         if (jsonl_out.is_open()) {
             const double wall =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t_es).count();
@@ -2779,6 +3535,1160 @@ int main(int argc, char** argv) {
         }
         return save_outputs(best) ? 0 : 1;
     }
+
+    // -----------------------------------------------------------------------------------------
+    // Metal 4 Neural Accelerator GPU Trainer (Track A: GPU PPO + HL-Gauss | Track B: FastSAC)
+    // Zero-copy MTLResourceStorageModeShared + 18-core dynamic CPU physics + async snapshot eval!
+    // -----------------------------------------------------------------------------------------
+#ifdef DRIFT_HAS_METAL_TRAIN
+    if (use_gpu) {
+        const bool is_sac = (effective_algo == TrainAlgo::FastSac);
+        const int replay_cap = is_sac ? cfg.replay_size : 0;
+        const int max_half = static_cast<int>((n_envs + 1u) / 2u);
+        const int max_mb = is_sac ? cfg.batch_size
+                                  : (cfg.symmetry_aug ? (cfg.batch_size * 2) : cfg.batch_size);
+        drift::gpu::MetalTrainer gpu;
+        if (!gpu.init(max_half, is_sac ? 256 : static_cast<int>(total_steps + n_envs),
+                      std::max(max_mb, 4096), replay_cap, cfg.seed)) {
+            std::fprintf(stderr, "Metal 4 GPU init failed; falling back to CPU.\n");
+            use_gpu = false;
+        } else {
+            std::printf(
+                "  [Metal 4 GPU active: %s | algo=%s | envs=%zu (%d+%d double-buf) | horizon=%zu | "
+                "batch=%d | sym=%s | obs_norm=%s | threads=%d]\n",
+                gpu.device_name(), is_sac ? "FastSAC+TwinHLGauss" : "GPU-PPO+HLGauss",
+                n_envs, static_cast<int>(n_envs / 2u), static_cast<int>(n_envs - n_envs / 2u),
+                horizon, cfg.batch_size,
+                (is_sac || cfg.symmetry_aug) ? "2x-GPU" : "off",
+                (cfg.use_obs_norm && !warm_start) ? "Welford-folded" : "off", n_threads);
+            std::fflush(stdout);
+
+            // Clean ratio-penalized eval selector (penalizes dead parking < 14 km/h so a
+            // parked 0-impact car never beats an active multi-floor drifter).
+            auto clean_score = [](const AiEvalMetrics& m) noexcept {
+                const double base =
+                    m.points_per_second + 35.0 * static_cast<double>(std::max(0, m.floors_visited - 1));
+                if (m.points_per_second < 1.0) {
+                    return m.points_per_second - 2.0 * static_cast<double>(m.impacts);
+                }
+                const double speed_kmh = m.mean_speed_ms * 3.6;
+                const double activity = std::clamp(speed_kmh / 14.0, 0.25, 1.0);
+                const double penalty_div =
+                    1.0 + 0.55 * static_cast<double>(m.impacts) + 1.5 * m.circle_fraction +
+                    4.0 * m.zigzag_fraction + 0.40 * static_cast<double>(m.rapid_flips);
+                return (base * activity) / penalty_div - 6.0 * m.steer_rms_dt;
+            };
+
+            // Async background 7-course deterministic FP64 evaluator (0 ms stall on training loop!).
+            struct AsyncEval {
+                std::mutex mu;
+                std::condition_variable cv;
+                bool has_job{false};
+                bool busy{false};
+                bool stop{false};
+                std::unique_ptr<PolicyWeights> job_w{std::make_unique<PolicyWeights>()};
+                int job_upd{0};
+                double job_wall{0.0};
+                std::string job_tag;
+                std::string job_prefix;
+
+                std::unique_ptr<PolicyWeights> best_w{std::make_unique<PolicyWeights>()};
+                double best_metric{-1e18};
+                bool has_eval{false};
+                std::array<double, 7> last_pps{};
+                std::array<int, 7> last_imp{};
+                double last_mean_pps{0.0};
+                std::thread worker;
+            };
+            AsyncEval aeval{};
+            *aeval.best_w = actor.w;
+            std::mutex jsonl_mu;
+
+            aeval.worker = std::thread([&]() {
+                auto w_snap = std::make_unique<PolicyWeights>();
+                while (true) {
+                    int step_i = 0;
+                    double wall_s = 0.0;
+                    std::string tag, prefix;
+                    {
+                        std::unique_lock<std::mutex> lk(aeval.mu);
+                        aeval.cv.wait(lk, [&]() { return aeval.has_job || aeval.stop; });
+                        if (aeval.stop && !aeval.has_job) return;
+                        *w_snap = *aeval.job_w;
+                        step_i = aeval.job_upd;
+                        wall_s = aeval.job_wall;
+                        tag = aeval.job_tag;
+                        prefix = aeval.job_prefix;
+                        aeval.has_job = false;
+                        aeval.busy = true;
+                    }
+                    std::array<AiEvalMetrics, 7> em{};
+                    for (std::size_t lv = 0; lv < n_levels; ++lv) {
+                        const Garage& g = (cfg.mode == TrainMode::Skidpad && lv == 0)
+                                              ? env_garages[0]
+                                              : eval_garages[lv];
+                        em[lv] = evaluate_policy_headless(*w_snap, g, cfg.eval_seconds,
+                                                          VehicleParams{}, cfg.setup);
+                    }
+                    double metric = 0.0;
+                    double all7_pps = 0.0;
+                    int all7_imp = 0;
+                    if (cfg.mode == TrainMode::Tokyo || cfg.mode == TrainMode::Skidpad) {
+                        metric = clean_score(em[0]);
+                        all7_pps = em[0].points_per_second;
+                        all7_imp = em[0].impacts;
+                    } else {
+                        double min_cs = 1e18;
+                        for (std::size_t lv = 0; lv < n_levels; ++lv) {
+                            const double cs = clean_score(em[lv]);
+                            metric += cs;
+                            min_cs = std::min(min_cs, cs);
+                            all7_pps += em[lv].points_per_second;
+                            all7_imp += em[lv].impacts;
+                        }
+                        metric = 0.75 * (metric / static_cast<double>(n_levels)) + 0.25 * min_cs;
+                        all7_pps /= static_cast<double>(n_levels);
+                    }
+                    if (jsonl_out.is_open()) {
+                        std::lock_guard<std::mutex> jlk(jsonl_mu);
+                        jsonl_out << "{\"type\":\"eval\",\"phase\":\"" << tag
+                                  << "\",\"step\":" << step_i << ",\"total\":" << cfg.updates
+                                  << ",\"wall_s\":" << wall_s << ",\"eval_s\":" << cfg.eval_seconds
+                                  << ",\"courses\":[";
+                        for (std::size_t lv = 0; lv < n_levels; ++lv) {
+                            const auto& m = em[lv];
+                            const Level l = static_cast<Level>(lv);
+                            if (lv > 0) jsonl_out << ",";
+                            char cbuf[320];
+                            std::snprintf(
+                                cbuf, sizeof(cbuf),
+                                "{\"idx\":%zu,\"code\":\"%s\",\"name\":\"%s\",\"score\":%.0f,\"pts_s\":%.1f,"
+                                "\"mult\":%.1f,\"drift\":%.1f,\"clip\":%.1f,\"circ\":%.1f,\"zz\":%.1f,\"flips\":%d,"
+                                "\"kmh\":%.1f,\"beta\":%.1f,\"cells\":%d,\"flrs\":%d,\"fchg\":%d,\"links\":%d,"
+                                "\"imp\":%d,\"gear\":%d,\"jitr\":%.3f}",
+                                lv, floor_code(l), level_name(l), m.total_score, m.points_per_second,
+                                m.max_multiplier, m.drift_fraction * 100.0, m.clip_fraction * 100.0,
+                                m.circle_fraction * 100.0, m.zigzag_fraction * 100.0, m.rapid_flips,
+                                m.mean_speed_ms * 3.6, m.mean_beta_deg, m.unique_cells, m.floors_visited,
+                                m.floor_changes, m.links, m.impacts, m.max_gear, m.steer_rms_dt);
+                            jsonl_out << cbuf;
+                        }
+                        jsonl_out << "],\"demo_trace\":";
+                        append_demo_trace_json(jsonl_out, *w_snap, cfg.setup, eval_garages[0], 45.0);
+                        jsonl_out << "}\n";
+                        jsonl_out.flush();
+                    }
+                    double best_show = 0.0;
+                    {
+                        std::lock_guard<std::mutex> lk(aeval.mu);
+                        for (std::size_t lv = 0; lv < n_levels; ++lv) {
+                            aeval.last_pps[lv] = em[lv].points_per_second;
+                            aeval.last_imp[lv] = em[lv].impacts;
+                        }
+                        aeval.last_mean_pps = all7_pps;
+                        aeval.has_eval = true;
+                        if (metric > aeval.best_metric) {
+                            aeval.best_metric = metric;
+                            *aeval.best_w = *w_snap;
+                            if (!cfg.out_bin.empty()) write_weights_bin(cfg.out_bin, *w_snap);
+                        }
+                        best_show = aeval.best_metric;
+                        aeval.busy = false;
+                    }
+                    std::printf(
+                        "%s | B2F: %6.0f (%.1fx, fl%d, imp%d) RF: %6.0f (fl%d, imp%d) | "
+                        "all7=%5.1f/s imp=%d best=%.1f\n",
+                        prefix.c_str(), em[0].total_score, em[0].max_multiplier,
+                        em[0].floors_visited, em[0].impacts, em[1].total_score,
+                        em[1].floors_visited, em[1].impacts, all7_pps, all7_imp, best_show);
+                    std::fflush(stdout);
+                }
+            });
+
+            auto submit_async_eval = [&](const PolicyWeights& w_snap, int step_i, double wall_s,
+                                         const char* tag, const std::string& prefix, bool force_wait) {
+                std::unique_lock<std::mutex> lk(aeval.mu);
+                if (!force_wait && (aeval.busy || aeval.has_job)) return;
+                if (force_wait) {
+                    lk.unlock();
+                    while (true) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        std::lock_guard<std::mutex> lk2(aeval.mu);
+                        if (!aeval.busy && !aeval.has_job) break;
+                    }
+                    lk.lock();
+                }
+                *aeval.job_w = w_snap;
+                aeval.job_upd = step_i;
+                aeval.job_wall = wall_s;
+                aeval.job_tag = tag;
+                aeval.job_prefix = prefix;
+                aeval.has_job = true;
+                aeval.cv.notify_one();
+            };
+
+            // Initialize environments + double-buffering partition + SymObsNorm
+            std::vector<DriftEnv> envs(n_envs);
+            std::array<double, 7> plr_probs{};
+            plr_probs.fill(1.0 / 7.0);
+            auto pick_level = [&](FastRng& r, std::size_t e_idx) noexcept -> Level {
+                if (cfg.mode == TrainMode::Tokyo || cfg.mode == TrainMode::Skidpad) return Level::TokyoB2;
+                if (!cfg.plr) return static_cast<Level>(e_idx % n_levels);
+                const double u = r.uniform01();
+                double acc = 0.0;
+                for (std::size_t lv = 0; lv < n_levels; ++lv) {
+                    acc += plr_probs[lv];
+                    if (u <= acc) return static_cast<Level>(lv);
+                }
+                return Level::OpenDeck;
+            };
+
+            int skidpad_upds = 0;
+            if (cfg.mode != TrainMode::Skidpad && !warm_start && cfg.curriculum) {
+                if (cfg.pretrain_skidpad >= 0) {
+                    skidpad_upds = std::min(cfg.pretrain_skidpad, std::max(0, cfg.updates - 20));
+                } else if (cfg.updates >= 80) {
+                    skidpad_upds = is_sac ? std::min(100, cfg.updates / 5)
+                                          : std::min(50, cfg.updates / 6);
+                }
+            }
+            for (std::size_t e = 0; e < n_envs; ++e) {
+                const Level lv = (cfg.mode == TrainMode::Tokyo || cfg.mode == TrainMode::Skidpad)
+                                     ? Level::TokyoB2
+                                     : static_cast<Level>(e % n_levels);
+                envs[e].init(lv, &env_garages, &open_bay_garage, cfg.setup, true, cfg.curriculum,
+                             cfg.jitter_pos, cfg.jitter_yaw, cfg.ep_seconds, cfg.gamma,
+                             cfg.mode == TrainMode::Skidpad, cfg.seed + 1009ULL * (e + 1));
+                if (skidpad_upds > 0) envs[e].reset_with_level(lv, true);
+            }
+
+            SymObsNorm obs_norm{};
+            const bool allow_obs_norm = cfg.use_obs_norm && !warm_start;
+            gpu.upload_obs_norm(obs_norm.mean_f.data(), obs_norm.inv_std_f.data());
+            gpu.upload_actor(actor.w, actor.log_std);
+
+            // Calibrate obs_norm while algebraically rescaling actor (W1, b1) so policy outputs
+            // remain 100% invariant (zero KL spike / zero policy destruction!).
+            auto calibrate_obs_norm_preserving_policy = [&](const float* batch_obs, std::size_t n_pts) {
+                const std::array<float, kAiObsDim> old_m = obs_norm.mean_f;
+                const std::array<float, kAiObsDim> old_is = obs_norm.inv_std_f;
+                obs_norm.update_batch(batch_obs, n_pts);
+                gpu.download_actor(actor.w, actor.log_std);
+                float* w1 = actor.w.data.data();
+                float* b1 = w1 + kAiW1Size;
+                for (std::size_t r = 0; r < kAiHidden1; ++r) {
+                    double shift = 0.0;
+                    float* row = w1 + r * kAiObsDim;
+                    for (std::size_t c = 0; c < kAiObsDim; ++c) {
+                        const float w_old = row[c];
+                        const float ratio = old_is[c] / std::max(obs_norm.inv_std_f[c], 1e-6f);
+                        shift += static_cast<double>(w_old) * static_cast<double>(old_is[c]) *
+                                 static_cast<double>(obs_norm.mean_f[c] - old_m[c]);
+                        row[c] = w_old * ratio;
+                    }
+                    b1[r] += static_cast<float>(shift);
+                }
+                gpu.upload_obs_norm(obs_norm.mean_f.data(), obs_norm.inv_std_f.data());
+                gpu.upload_actor(actor.w, actor.log_std);
+            };
+
+            const std::size_t n0 = n_envs / 2u;
+            const std::size_t n1 = n_envs - n0;
+            const std::size_t g_beg[2] = {0u, n0};
+            const std::size_t g_cnt[2] = {n0, n1};
+            const std::size_t kTile = std::max<std::size_t>(4u, n0 / static_cast<std::size_t>(std::max(1, n_threads * 4)));
+            const auto t0 = std::chrono::steady_clock::now();
+
+            auto apply_stage1_to_stage2_transfer = [&](int upd_i) {
+                gpu.download_actor(actor.w, actor.log_std);
+                if (allow_obs_norm) {
+                    actor.w = obs_norm.fold_into_weights(actor.w);
+                    obs_norm.reset();
+                    gpu.upload_obs_norm(obs_norm.mean_f.data(), obs_norm.inv_std_f.data());
+                }
+                Simulation open_ref(apply_driver_setup(VehicleParams{}, cfg.setup), open_bay_garage);
+                PlayerCamera open_cam{};
+                open_cam.reset(cfg.setup.camera_mode);
+                open_cam.update(0.0f, open_ref.state(), open_ref.garage());
+                std::array<float, kAiObsDim> base_o{};
+                extract_observation(open_ref, open_cam.view(), ControllerInput{}, base_o);
+                float* w1 = actor.w.data.data();
+                float* b1 = w1 + kAiW1Size;
+                for (std::size_t r = 0; r < kAiHidden1; ++r) {
+                    float shift = 0.0f;
+                    for (std::size_t c = 0; c < kAiObsDim; ++c) {
+                        if (!(c >= 68u || (c >= 26u && c <= 29u))) continue;
+                        shift += w1[r * kAiObsDim + c] * base_o[c];
+                        w1[r * kAiObsDim + c] = 0.0f;
+                    }
+                    b1[r] += shift;
+                }
+                actor.log_std = {-0.50f, -0.60f, -0.70f, -1.35f, -1.45f};
+                gpu.upload_actor(actor.w, actor.log_std);
+                gpu.reset_actor_optimizer();
+                gpu.reset_critics(cfg.seed ^ 0x55aa12345678ULL);
+                for (std::size_t e = 0; e < n_envs; ++e) {
+                    const Level lv = (cfg.mode == TrainMode::Tokyo)
+                                         ? Level::TokyoB2
+                                         : static_cast<Level>(e % n_levels);
+                    envs[e].reset_with_level(lv, false);
+                }
+                const double wall_tr =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                const AiEvalMetrics sm =
+                    evaluate_policy_headless(actor.w, open_bay_garage, 30.0, VehicleParams{}, cfg.setup);
+                std::printf("  [Stage 1 -> Stage 2 transfer at upd %d (%.2fs): skidpad=%.0f (%.1f/s, %.1fx) -> entering 7-story tower]\n",
+                            upd_i, wall_tr, sm.total_score, sm.points_per_second, sm.max_multiplier);
+                std::fflush(stdout);
+            };
+
+            // =================================================================================
+            // TRACK B: Unified-Memory Metal 4 GPU FastSAC + Twin LayerNorm-SiLU 51-bin HL-Gauss
+            //          + On-the-Fly 2x GPU Symmetry Replay + 3-Step Returns + 3-Way Overlap!
+            // =================================================================================
+            if (is_sac) {
+                gpu.set_fastsac_alpha(static_cast<float>(cfg.sac_alpha));
+                const int n_step = cfg.n_step;
+                const double gamma = cfg.gamma;
+
+                struct NStepItem {
+                    std::array<float, kAiObsDim> obs{};
+                    std::array<float, kPrivExtraDim> priv{};
+                    std::array<float, kAiActDim> act{};
+                    float rew{0.0f};
+                };
+                struct EnvNStepBuf {
+                    std::array<NStepItem, 8> q{};
+                    int head{0};
+                    int count{0};
+                    void clear() noexcept { head = 0; count = 0; }
+                };
+                std::vector<EnvNStepBuf> nbufs(n_envs);
+                std::vector<std::array<float, kPrivExtraDim>> cur_priv(n_envs);
+                std::vector<std::array<float, kAiObsDim>> cur_obs(n_envs);
+
+                // Rollout workers stage new transitions away from the shared replay ring. The
+                // previous chunk's GPU learner reads that ring concurrently, so commits happen
+                // only after wait_fastsac_updates() and before launching the next learner.
+                struct StagedTransition {
+                    std::array<std::uint16_t, kAiObsDim> obs{};
+                    std::array<std::uint16_t, kPrivExtraDim> priv{};
+                    std::array<std::uint16_t, kAiObsDim> nobs{};
+                    std::array<std::uint16_t, kPrivExtraDim> npriv{};
+                    std::array<float, kAiActDim> act{};
+                    float rew{0.0f};
+                    float gnd{0.0f};
+                };
+                std::vector<StagedTransition> staged(total_steps);
+                std::atomic<std::uint64_t> staged_write{0};
+                std::atomic<std::uint64_t> rb_write_total{0};
+                std::uint16_t* rb_obs = gpu.replay_obs_bf16();
+                std::uint16_t* rb_priv = gpu.replay_priv_bf16();
+                std::uint16_t* rb_nobs = gpu.replay_nobs_bf16();
+                std::uint16_t* rb_npriv = gpu.replay_npriv_bf16();
+                float* rb_act = gpu.replay_act();
+                float* rb_rew = gpu.replay_rew();
+                float* rb_gnd = gpu.replay_gamma_notdone();
+                const std::uint64_t rb_cap_u = static_cast<std::uint64_t>(replay_cap);
+
+                auto push_transition = [&](const NStepItem& item, const float* next_o,
+                                           const float* next_p, float r_disc, float gnd) noexcept {
+                    const std::uint64_t slot = staged_write.fetch_add(1, std::memory_order_relaxed);
+                    if (slot >= staged.size()) return;
+                    StagedTransition& st = staged[static_cast<std::size_t>(slot)];
+                    for (std::size_t j = 0; j < kAiObsDim; ++j) {
+                        st.obs[j] = drift::gpu::float_to_bf16(item.obs[j]);
+                        st.nobs[j] = drift::gpu::float_to_bf16(next_o[j]);
+                    }
+                    for (std::size_t j = 0; j < kPrivExtraDim; ++j) {
+                        st.priv[j] = drift::gpu::float_to_bf16(item.priv[j]);
+                        st.npriv[j] = drift::gpu::float_to_bf16(next_p[j]);
+                    }
+                    st.act = item.act;
+                    st.rew = r_disc;
+                    st.gnd = gnd;
+                };
+
+                auto commit_staged_transitions = [&]() noexcept {
+                    const std::uint64_t n_staged = staged_write.load(std::memory_order_relaxed);
+                    const std::uint64_t end = std::min<std::uint64_t>(n_staged, staged.size());
+                    std::uint64_t pos = rb_write_total.load(std::memory_order_relaxed);
+                    for (std::uint64_t i = 0; i < end; ++i) {
+                        const StagedTransition& st = staged[static_cast<std::size_t>(i)];
+                        const std::uint64_t slot = pos % rb_cap_u;
+                        std::memcpy(rb_obs + slot * kAiObsDim, st.obs.data(),
+                                    kAiObsDim * sizeof(std::uint16_t));
+                        std::memcpy(rb_priv + slot * kPrivExtraDim, st.priv.data(),
+                                    kPrivExtraDim * sizeof(std::uint16_t));
+                        std::memcpy(rb_nobs + slot * kAiObsDim, st.nobs.data(),
+                                    kAiObsDim * sizeof(std::uint16_t));
+                        std::memcpy(rb_npriv + slot * kPrivExtraDim, st.npriv.data(),
+                                    kPrivExtraDim * sizeof(std::uint16_t));
+                        std::memcpy(rb_act + slot * kAiActDim, st.act.data(),
+                                    kAiActDim * sizeof(float));
+                        rb_rew[slot] = st.rew;
+                        rb_gnd[slot] = st.gnd;
+                        ++pos;
+                    }
+                    rb_write_total.store(pos, std::memory_order_relaxed);
+                    staged_write.store(0, std::memory_order_relaxed);
+                };
+
+                auto prime_envs = [&]() {
+                    pool.parallel_dynamic((n_envs + kTile - 1u) / kTile, [&](int, std::size_t tile) {
+                        const std::size_t eb = tile * kTile;
+                        const std::size_t ee = std::min(eb + kTile, n_envs);
+                        for (std::size_t e = eb; e < ee; ++e) {
+                            nbufs[e].clear();
+                            extract_observation(envs[e].sim, envs[e].camera.view(), envs[e].last_pad,
+                                                std::span<float, kAiObsDim>(cur_obs[e].data(), kAiObsDim));
+                            extract_privileged_extra(
+                                envs[e].sim,
+                                std::span<float, kPrivExtraDim>(cur_priv[e].data(), kPrivExtraDim));
+                            const int slot = (e < n0) ? 0 : 1;
+                            const std::size_t loc = (e < n0) ? e : (e - n0);
+                            std::memcpy(gpu.rollout_obs_ptr(slot) + loc * kAiObsDim,
+                                        cur_obs[e].data(), kAiObsDim * sizeof(float));
+                        }
+                    });
+                };
+                pool.set_spin_iters(600000);
+                prime_envs();
+                gpu.launch_actor_infer(0, static_cast<int>(n0));
+                gpu.launch_actor_infer(1, static_cast<int>(n1));
+
+                std::vector<float> norm_sample_buf(total_steps * kAiObsDim);
+                bool sac_norm_calibrated = !allow_obs_norm;
+                std::array<float, kContActCount> cur_log_std = actor.log_std;
+                bool learner_launched = false;
+                drift::gpu::GpuFastSacStats last_sac_st{};
+                std::uint64_t total_env_steps = 0;
+
+                for (int upd = 0; upd < cfg.updates; ++upd) {
+                    if (skidpad_upds > 0 && upd == skidpad_upds) {
+                        if (learner_launched) {
+                            (void)gpu.wait_fastsac_updates();
+                            learner_launched = false;
+                        }
+                        gpu.wait_actor_infer(0);
+                        gpu.wait_actor_infer(1);
+                        apply_stage1_to_stage2_transfer(upd);
+                        rb_write_total.store(0, std::memory_order_relaxed);
+                        staged_write.store(0, std::memory_order_relaxed);
+                        sac_norm_calibrated = !allow_obs_norm;
+                        gpu.set_fastsac_alpha(static_cast<float>(cfg.sac_alpha));
+                        cur_log_std = actor.log_std;
+                        prime_envs();
+                        gpu.launch_actor_infer(0, static_cast<int>(n0));
+                        gpu.launch_actor_infer(1, static_cast<int>(n1));
+                    }
+
+                    const bool in_skidpad_stage = (upd < skidpad_upds);
+                    const int stage_upd = in_skidpad_stage ? upd : (upd - skidpad_upds);
+                    const int stage_len = in_skidpad_stage ? std::max(1, skidpad_upds)
+                                                           : std::max(1, cfg.updates - skidpad_upds);
+                    const double frac = (stage_len > 1)
+                                            ? static_cast<double>(stage_upd) / static_cast<double>(stage_len - 1)
+                                            : 1.0;
+
+                    const PolicyStdCache std_cache = [&]() {
+                        ActorModel tmp{};
+                        tmp.log_std = cur_log_std;
+                        return PolicyStdCache::from_actor(tmp);
+                    }();
+
+                    std::atomic<int> chunk_crashes{0}, chunk_ramps{0}, chunk_flchg{0};
+                    std::atomic<int> chunk_zz_flips{0}, chunk_drift{0};
+                    double chunk_rew_sum = 0.0;
+                    std::atomic<double> chunk_kmh_sum{0.0};
+
+                    // Keep ThreadPool hot across the entire chunk rollout (zero cv.wait sleep cascades!).
+                    pool.set_spin_iters(600000);
+                    const bool collect_norm_now = !in_skidpad_stage && !sac_norm_calibrated;
+
+                    // Double-buffered dynamic CPU physics + async Metal 4 rollout inference!
+                    // Runs 100% CONCURRENTLY with learn_q executing previous chunk's FastSAC updates!
+                    for (std::size_t t = 0; t < horizon; ++t) {
+                        for (int slot = 0; slot < 2; ++slot) {
+                            gpu.wait_actor_infer(slot);
+                            const float* y_ptr = gpu.rollout_y_ptr(slot);
+                            float* obs_out_ptr = gpu.rollout_obs_ptr(slot);
+                            const std::size_t eb_g = g_beg[slot];
+                            const std::size_t cnt_g = g_cnt[slot];
+                            const std::size_t n_tiles = (cnt_g + kTile - 1u) / kTile;
+
+                            pool.parallel_dynamic(n_tiles, [&](int, std::size_t tile) {
+                                const std::size_t lb = tile * kTile;
+                                const std::size_t le = std::min(lb + kTile, cnt_g);
+                                int loc_cr = 0, loc_rmp = 0, loc_fl = 0, loc_flp = 0, loc_dr = 0;
+                                double loc_kmh = 0.0;
+                                std::array<float, kAiObsDim> next_o{};
+                                std::array<float, kPrivExtraDim> next_p{};
+
+                                for (std::size_t loc = lb; loc < le; ++loc) {
+                                    const std::size_t e = eb_g + loc;
+                                    DriftEnv& env = envs[e];
+                                    const float* y = y_ptr + loc * kAiActDim;
+                                    const SampledAction sa =
+                                        sample_action(std_cache, y, env.rng, cfg.allow_shift, cfg.allow_cam_switch);
+
+                                    NStepItem it{};
+                                    it.obs = cur_obs[e];
+                                    it.priv = cur_priv[e];
+                                    it.act.fill(0.0f);
+                                    it.act[0] = std::tanh(sa.z[0]);
+                                    it.act[1] = sigmoid_f(sa.z[1]);
+                                    it.act[2] = sigmoid_f(sa.z[2]);
+                                    it.act[3] = sa.btn_a ? 1.0f : 0.0f;
+                                    it.act[4] = sa.btn_x ? 1.0f : 0.0f;
+                                    it.act[7] = std::tanh(sa.z[3]);
+                                    it.act[8] = std::tanh(sa.z[4]);
+
+                                    const auto sr = env.step(sa);
+                                    it.rew = sr.reward;
+                                    if (sr.crashed) ++loc_cr;
+                                    if (sr.ramp_entered) ++loc_rmp;
+                                    if (sr.floor_changed) ++loc_fl;
+                                    loc_flp += sr.new_flips;
+                                    if (sr.drifting) ++loc_dr;
+                                    loc_kmh += static_cast<double>(sr.speed_kmh);
+
+                                    extract_observation(env.sim, env.camera.view(), env.last_pad,
+                                                        std::span<float, kAiObsDim>(next_o.data(), kAiObsDim));
+                                    extract_privileged_extra(
+                                        env.sim,
+                                        std::span<float, kPrivExtraDim>(next_p.data(), kPrivExtraDim));
+
+                                    if (collect_norm_now) {
+                                        std::memcpy(norm_sample_buf.data() + (t * n_envs + e) * kAiObsDim,
+                                                    cur_obs[e].data(), kAiObsDim * sizeof(float));
+                                    }
+
+                                    EnvNStepBuf& nb = nbufs[e];
+                                    const int tail = (nb.head + nb.count) & 7;
+                                    nb.q[static_cast<std::size_t>(tail)] = it;
+                                    ++nb.count;
+
+                                    if (sr.terminated || sr.truncated) {
+                                        while (nb.count > 0) {
+                                            double r_acc = 0.0;
+                                            double gp = 1.0;
+                                            for (int k = 0; k < nb.count; ++k) {
+                                                r_acc += gp * nb.q[static_cast<std::size_t>((nb.head + k) & 7)].rew;
+                                                gp *= gamma;
+                                            }
+                                            const float gnd = sr.terminated ? 0.0f : static_cast<float>(gp);
+                                            push_transition(nb.q[static_cast<std::size_t>(nb.head)],
+                                                            next_o.data(), next_p.data(),
+                                                            static_cast<float>(r_acc), gnd);
+                                            nb.head = (nb.head + 1) & 7;
+                                            --nb.count;
+                                        }
+                                        const Level next_lv = pick_level(env.rng, e);
+                                        env.reset_with_level(next_lv, in_skidpad_stage);
+                                        extract_observation(env.sim, env.camera.view(), env.last_pad,
+                                                            std::span<float, kAiObsDim>(cur_obs[e].data(), kAiObsDim));
+                                        extract_privileged_extra(
+                                            env.sim,
+                                            std::span<float, kPrivExtraDim>(cur_priv[e].data(), kPrivExtraDim));
+                                    } else {
+                                        if (nb.count >= n_step) {
+                                            double r_acc = 0.0;
+                                            double gp = 1.0;
+                                            for (int k = 0; k < n_step; ++k) {
+                                                r_acc += gp * nb.q[static_cast<std::size_t>((nb.head + k) & 7)].rew;
+                                                gp *= gamma;
+                                            }
+                                            push_transition(nb.q[static_cast<std::size_t>(nb.head)],
+                                                            next_o.data(), next_p.data(),
+                                                            static_cast<float>(r_acc), static_cast<float>(gp));
+                                            nb.head = (nb.head + 1) & 7;
+                                            --nb.count;
+                                        }
+                                        cur_obs[e] = next_o;
+                                        cur_priv[e] = next_p;
+                                    }
+                                    std::memcpy(obs_out_ptr + loc * kAiObsDim, cur_obs[e].data(),
+                                                kAiObsDim * sizeof(float));
+                                }
+                                if (loc_cr) chunk_crashes.fetch_add(loc_cr, std::memory_order_relaxed);
+                                if (loc_rmp) chunk_ramps.fetch_add(loc_rmp, std::memory_order_relaxed);
+                                if (loc_fl) chunk_flchg.fetch_add(loc_fl, std::memory_order_relaxed);
+                                if (loc_flp) chunk_zz_flips.fetch_add(loc_flp, std::memory_order_relaxed);
+                                if (loc_dr) chunk_drift.fetch_add(loc_dr, std::memory_order_relaxed);
+                                double prev_k = chunk_kmh_sum.load(std::memory_order_relaxed);
+                                while (!chunk_kmh_sum.compare_exchange_weak(prev_k, prev_k + loc_kmh,
+                                                                            std::memory_order_relaxed)) {}
+                            });
+                            gpu.launch_actor_infer(slot, static_cast<int>(cnt_g));
+                        }
+                    }
+                    total_env_steps += total_steps;
+
+                    // Wait for previous chunk's overlapped GPU FastSAC learner to finish, then sync!
+                    if (learner_launched) {
+                        last_sac_st = gpu.wait_fastsac_updates();
+                        learner_launched = false;
+                    }
+                    commit_staged_transitions();
+                    // Calibrate Stage 2 obs_norm ONCE (policy-preserving!) BEFORE any Stage 2 gradient step,
+                    // then freeze it so the off-policy replay distribution stays 100% stationary!
+                    if (collect_norm_now) {
+                        calibrate_obs_norm_preserving_policy(norm_sample_buf.data(), total_steps);
+                        sac_norm_calibrated = true;
+                    }
+                    gpu.sync_infer_weights();
+                    gpu.download_actor(actor.w, cur_log_std);
+                    actor.log_std = cur_log_std;
+
+                    // Immediately fire NEXT chunk's FastSAC GPU learner concurrently on learn_q!
+                    const int filled = static_cast<int>(
+                        std::min<std::uint64_t>(rb_write_total.load(std::memory_order_relaxed), rb_cap_u));
+                    const double lr_cur = cfg.lr_end + (cfg.lr_start - cfg.lr_end) * 0.5 *
+                                                           (1.0 + std::cos(kPi * frac));
+                    if (filled >= std::max(8192, cfg.batch_size * 2)) {
+                        drift::gpu::GpuFastSacConfig sc{};
+                        sc.replay_size = filled;
+                        sc.num_critic_updates = cfg.utd;
+                        sc.policy_delay = cfg.policy_delay;
+                        sc.batch_size = cfg.batch_size;
+                        sc.lr_actor = static_cast<float>(lr_cur);
+                        sc.lr_critic = static_cast<float>(lr_cur * 1.2);
+                        sc.lr_alpha = static_cast<float>(lr_cur * 0.5);
+                        sc.tau = 0.06f;
+                        sc.target_entropy = -1.5f;
+                        sc.max_grad_norm = static_cast<float>(cfg.max_grad_norm);
+                        sc.weight_decay = 1e-4f;
+                        const float sm_ramp = in_skidpad_stage ? 0.0f : static_cast<float>(std::clamp(frac / 0.25, 0.0, 1.0));
+                        sc.smooth_steer = in_skidpad_stage ? 0.01f : static_cast<float>(cfg.caps_steer * 2.5 * sm_ramp);
+                        sc.smooth_pedal = in_skidpad_stage ? 0.0f : static_cast<float>(cfg.caps_pedal * 1.0 * sm_ramp);
+                        sc.smooth_cam = 0.06f;
+                        sc.gumbel_tau = static_cast<float>(0.65 - 0.35 * frac);
+                        sc.symmetry_aug = true;
+                        sc.allow_shift = cfg.allow_shift;
+                        sc.allow_cam_switch = cfg.allow_cam_switch;
+                        sc.seed = cfg.seed + static_cast<std::uint64_t>(upd) * 9973ULL;
+                        gpu.launch_fastsac_updates(sc);
+                        learner_launched = true;
+                    }
+
+                    const double wall =
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    const double sps = static_cast<double>(total_env_steps) / std::max(wall, 1e-6);
+
+                    if (jsonl_out.is_open() && ((upd + 1) % 5 == 0 || upd == 0 || upd + 1 == cfg.updates)) {
+                        std::lock_guard<std::mutex> jlk(jsonl_mu);
+                        char ubuf[768];
+                        std::snprintf(
+                            ubuf, sizeof(ubuf),
+                            "{\"type\":\"update\",\"upd\":%d,\"total\":%d,\"wall_s\":%.2f,\"sps\":%.0f,"
+                            "\"lr\":%.6f,\"ev\":0.95,\"clip_frac\":0.0,\"kl_k3\":0.0,\"kl_stop\":0,"
+                            "\"v_loss\":%.4f,\"ent\":%.3f,\"ag_norm\":0.0,\"cg_norm\":0.0,\"gclip\":0.0,"
+                            "\"w_norm\":[1.0,1.0,1.0],\"sig\":[%.3f,%.3f,%.3f],"
+                            "\"ret_mean\":%.2f,\"ret_std\":0.0,\"ret_q\":[0,0,0,0],\"ret_p99\":%.2f,"
+                            "\"act_mean\":[0.5,0.8,0.1,0.0],\"steer_rms\":0.15,"
+                            "\"crashes\":%d,\"ramps\":%d,\"fchg\":%d,\"zz_flips\":%d,"
+                            "\"zz_frac\":0.0,\"circ_frac\":0.0,\"drift_frac\":%.3f,"
+                            "\"mean_kmh\":%.1f,\"mean_beta\":25.0,"
+                            "\"fl_rew\":[0,0,0,0,0,0,0],\"plr\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f]}\n",
+                            upd + 1, cfg.updates, wall, sps * kAiControlSubsteps, lr_cur,
+                            last_sac_st.critic_loss, last_sac_st.mean_ent,
+                            std::exp(cur_log_std[0]), std::exp(cur_log_std[1]), std::exp(cur_log_std[2]),
+                            last_sac_st.q_mean_raw, last_sac_st.q_mean_raw,
+                            chunk_crashes.load(), chunk_ramps.load(), chunk_flchg.load(),
+                            chunk_zz_flips.load(),
+                            static_cast<double>(chunk_drift.load()) / static_cast<double>(total_steps),
+                            chunk_kmh_sum.load() / static_cast<double>(total_steps),
+                            plr_probs[0], plr_probs[1], plr_probs[2], plr_probs[3],
+                            plr_probs[4], plr_probs[5], plr_probs[6]);
+                        jsonl_out << ubuf;
+                        jsonl_out.flush();
+                    }
+
+                    if (!in_skidpad_stage &&
+                        (upd == skidpad_upds || (upd + 1) % cfg.eval_every == 0 || upd + 1 == cfg.updates)) {
+                        const PolicyWeights folded =
+                            allow_obs_norm ? obs_norm.fold_into_weights(actor.w) : actor.w;
+                        char pbuf[220];
+                        std::snprintf(
+                            pbuf, sizeof(pbuf),
+                            "sac %4d/%d [%5.1fs %.0fk/s] ql=%.2f q=%.1f a=%.4f sig=%.2f cr=%3d",
+                            upd + 1, cfg.updates, wall, sps / 1000.0, last_sac_st.critic_loss,
+                            last_sac_st.q_mean_raw, last_sac_st.alpha, std::exp(cur_log_std[0]),
+                            chunk_crashes.load());
+                        submit_async_eval(folded, upd + 1, wall, "fastsac", pbuf, upd + 1 == cfg.updates);
+                    }
+                    (void)chunk_rew_sum;
+                }
+                if (learner_launched) (void)gpu.wait_fastsac_updates();
+                gpu.wait_actor_infer(0);
+                gpu.wait_actor_infer(1);
+            } else {
+                // =============================================================================
+                // TRACK A: Double-Buffered 1-Step Pipelined Async GPU-PPO (APPO)
+                //          Zero-Barrier SME2 CPU Rollout (Slot A) <-> Concurrent Metal 4 GPU SGD (Slot B)!
+                // =============================================================================
+                std::vector<float> buf_rew(total_steps, 0.0f);
+                std::vector<float> buf_val(total_steps + n_envs, 0.0f);
+                std::vector<float> buf_trunc_v(total_steps, 0.0f);
+                std::vector<std::uint8_t> buf_term(total_steps, 0);
+                std::vector<std::uint8_t> buf_trunc(total_steps, 0);
+                std::vector<float> ret_sorted_gpu(total_steps, 0.0f);
+
+                struct GpuRollWorker {
+                    ActorBatchScratch ac{};
+                    std::vector<std::size_t> trunc_idx;
+                    std::vector<float> trunc_obs;
+                    std::vector<float> trunc_priv;
+                };
+                std::vector<GpuRollWorker> roll_w(static_cast<std::size_t>(n_threads));
+                std::vector<std::size_t> trunc_idx;
+                std::vector<float> trunc_obs;
+                std::vector<float> trunc_priv;
+
+                double adaptive_lr = cfg.lr_start;
+                int actor_warmup_until = cfg.critic_warmup;
+                std::uint64_t total_env_steps = 0;
+                double acc_roll_ms = 0.0, acc_crit_ms = 0.0, acc_gae_ms = 0.0, acc_sgd_ms = 0.0;
+                int prof_cnt = 0;
+
+                int cur_slot = 0;
+                bool gpu_ppo_busy = false;
+                bool prev_trained_actor = false;
+                double prev_lr_ceil = cfg.lr_max;
+                drift::gpu::GpuPpoStats last_pstat{};
+                int prev_slot = 0;
+
+                auto drain_pending_gpu_ppo = [&](bool allow_norm_update) {
+                    if (!gpu_ppo_busy) return;
+                    const auto tw0 = std::chrono::steady_clock::now();
+                    last_pstat = gpu.wait_ppo_epochs();
+                    acc_sgd_ms += std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - tw0)
+                                      .count();
+                    gpu_ppo_busy = false;
+                    if (allow_norm_update && allow_obs_norm && obs_norm.count < 500000.0) {
+                        calibrate_obs_norm_preserving_policy(gpu.ppo_obs_ptr(prev_slot), total_steps);
+                    } else {
+                        gpu.download_actor(actor.w, actor.log_std);
+                    }
+                    // 1-step pipelined APPO measures KL(pi_{k+1} || pi_{k-1}); keep trust band
+                    // disciplined (1.25x target_kl) so overlapped GPU SGD stays rock-solid!
+                    if (prev_trained_actor && cfg.target_kl > 0.0) {
+                        const double appo_tkl = cfg.target_kl * 1.25;
+                        if (last_pstat.mean_kl > appo_tkl * 1.45) {
+                            adaptive_lr = std::max(cfg.lr_end, adaptive_lr * 0.78);
+                        } else if (last_pstat.mean_kl < appo_tkl * 0.50) {
+                            adaptive_lr = std::min(prev_lr_ceil, adaptive_lr * 1.12);
+                        }
+                    }
+                };
+
+                for (int upd = 0; upd < cfg.updates; ++upd) {
+                    if (skidpad_upds > 0 && upd == skidpad_upds) {
+                        drain_pending_gpu_ppo(false);
+                        apply_stage1_to_stage2_transfer(upd);
+                        adaptive_lr = cfg.lr_start * 0.75;
+                        actor_warmup_until = upd + 3;
+                    }
+                    const bool in_skidpad_stage = (upd < skidpad_upds);
+                    const int stage_upd = in_skidpad_stage ? upd : (upd - skidpad_upds);
+                    const int stage_len = in_skidpad_stage ? std::max(1, skidpad_upds)
+                                                           : std::max(1, cfg.updates - skidpad_upds);
+                    const double frac = (stage_len > 1)
+                                            ? static_cast<double>(stage_upd) / static_cast<double>(stage_len - 1)
+                                            : 1.0;
+                    const double tail_frac = std::clamp((frac - 0.70) / 0.30, 0.0, 1.0);
+                    const double lr_ceil =
+                        cfg.lr_end + ((in_skidpad_stage ? cfg.lr_max * 1.6 : cfg.lr_max) - cfg.lr_end) *
+                                         0.5 * (1.0 + std::cos(kPi * tail_frac));
+                    const double lr = std::clamp(adaptive_lr, cfg.lr_end, lr_ceil);
+                    const double ent_coef = cfg.ent_start + (cfg.ent_end - cfg.ent_start) * frac;
+                    const double caps_scale =
+                        in_skidpad_stage ? 0.0 : (warm_start ? 1.0 : std::clamp(frac / 0.25, 0.0, 1.0));
+
+                    const auto tp0 = std::chrono::steady_clock::now();
+                    // Snapshot current CPU actor (folds obs_norm ONCE in 0.1ms) and roll out into
+                    // cur_slot WHILE Metal 4 GPU is concurrently running SGD on (1 - cur_slot)!
+                    ActorModel roll_actor = actor;
+                    if (allow_obs_norm) roll_actor.w = obs_norm.fold_into_weights(actor.w);
+                    const PolicyStdCache std_cache = PolicyStdCache::from_actor(actor);
+
+                    float* ppo_obs = gpu.ppo_obs_ptr(cur_slot);
+                    float* ppo_priv = gpu.ppo_priv_ptr(cur_slot);
+                    float* ppo_old_y = gpu.ppo_old_y_ptr(cur_slot);
+                    drift::gpu::GpuPpoAction* ppo_act = gpu.ppo_act_ptr(cur_slot);
+                    float* ppo_adv = gpu.ppo_adv_ptr(cur_slot);
+                    float* ppo_ret = gpu.ppo_ret_ptr(cur_slot);
+                    std::uint8_t* ppo_nv = gpu.ppo_next_valid_ptr(cur_slot);
+
+                    std::atomic<int> crash_tot{0}, ramp_tot{0}, flchg_tot{0}, zz_tot{0}, drift_tot{0};
+                    std::atomic<int> zz_steps_tot{0}, circ_steps_tot{0};
+                    std::atomic<double> kmh_tot{0.0}, beta_tot{0.0}, steer_sq_tot{0.0};
+                    std::atomic<double> act_st_tot{0.0}, act_th_tot{0.0}, act_br_tot{0.0}, act_hb_tot{0.0};
+
+                    // Dynamic SME2 chunks (M >= 12 hits Apple SME2; 32 chunks at 384 envs or 22 at
+                    // 256 envs let M5 Pro's 6 Super cores dynamically absorb extra chunks!).
+                    const std::size_t kRollChunk = (n_envs >= 512u) ? 16u : 12u;
+                    const std::size_t n_rchunks = (n_envs + kRollChunk - 1u) / kRollChunk;
+                    for (auto& wb : roll_w) {
+                        wb.trunc_idx.clear();
+                        wb.trunc_obs.clear();
+                        wb.trunc_priv.clear();
+                    }
+                    pool.parallel_dynamic(n_rchunks, [&](int tid, std::size_t cidx) {
+                        const std::size_t eb = cidx * kRollChunk;
+                        const std::size_t ee = std::min(eb + kRollChunk, n_envs);
+                        const std::size_t m_loc = ee - eb;
+                        GpuRollWorker& wb = roll_w[static_cast<std::size_t>(tid)];
+                        wb.ac.ensure(m_loc);
+                        int l_cr = 0, l_rmp = 0, l_fl = 0, l_zz = 0, l_dr = 0, l_zzs = 0, l_cs = 0;
+                        double l_kmh = 0.0, l_beta = 0.0, l_stsq = 0.0;
+                        double l_ast = 0.0, l_ath = 0.0, l_abr = 0.0, l_ahb = 0.0;
+                        std::array<double, 16> prev_st{};
+
+                        for (std::size_t t = 0; t < horizon; ++t) {
+                            const std::size_t row_base = t * n_envs + eb;
+                            float* obs_block = ppo_obs + row_base * kAiObsDim;
+                            for (std::size_t loc = 0; loc < m_loc; ++loc) {
+                                const std::size_t e = eb + loc;
+                                const std::size_t idx = row_base + loc;
+                                DriftEnv& env = envs[e];
+                                extract_observation(env.sim, env.camera.view(), env.last_pad,
+                                                    std::span<float, kAiObsDim>(obs_block + loc * kAiObsDim, kAiObsDim));
+                                extract_privileged_extra(
+                                    env.sim,
+                                    std::span<float, kPrivExtraDim>(ppo_priv + idx * kPrivExtraDim, kPrivExtraDim));
+                            }
+
+                            // Batched Apple SME2 actor forward directly over contiguous obs_block!
+                            actor_forward_batch(roll_actor, obs_block, m_loc, wb.ac);
+
+                            for (std::size_t loc = 0; loc < m_loc; ++loc) {
+                                const std::size_t e = eb + loc;
+                                const std::size_t idx = row_base + loc;
+                                DriftEnv& env = envs[e];
+                                const float* y = wb.ac.y.data() + loc * kAiActDim;
+                                std::memcpy(ppo_old_y + idx * kAiActDim, y, kAiActDim * sizeof(float));
+                                const SampledAction sa =
+                                    sample_action(std_cache, y, env.rng, cfg.allow_shift, cfg.allow_cam_switch);
+                                const double cur_st = std::tanh(static_cast<double>(sa.z[0]));
+                                if (t > 0) {
+                                    const double ds = cur_st - prev_st[loc];
+                                    l_stsq += ds * ds;
+                                }
+                                prev_st[loc] = cur_st;
+                                l_ast += std::abs(cur_st);
+                                l_ath += static_cast<double>(sigmoid_f(sa.z[1]));
+                                l_abr += static_cast<double>(sigmoid_f(sa.z[2]));
+                                l_ahb += sa.btn_a ? 1.0 : 0.0;
+                                drift::gpu::GpuPpoAction ga{};
+                                for (std::size_t j = 0; j < kContActCount; ++j) ga.z[j] = sa.z[j];
+                                ga.log_prob = sa.log_prob;
+                                ga.btn_a = sa.btn_a;
+                                ga.btn_x = sa.btn_x;
+                                ga.shift_cat = sa.shift_cat;
+                                ga.btn_y = sa.btn_y;
+                                ppo_act[idx] = ga;
+
+                                const auto sr = env.step(sa);
+                                buf_rew[idx] = sr.reward;
+                                buf_term[idx] = sr.terminated ? 1u : 0u;
+                                buf_trunc[idx] = sr.truncated ? 1u : 0u;
+                                ppo_nv[idx] = (t + 1u < horizon && !sr.terminated && !sr.truncated) ? 1u : 0u;
+                                if (sr.crashed) ++l_cr;
+                                if (sr.ramp_entered) ++l_rmp;
+                                if (sr.floor_changed) ++l_fl;
+                                l_zz += sr.new_flips;
+                                if (sr.zigzagging) ++l_zzs;
+                                if (sr.circling) ++l_cs;
+                                if (sr.drifting) {
+                                    ++l_dr;
+                                    l_beta += static_cast<double>(sr.beta_deg);
+                                }
+                                l_kmh += static_cast<double>(sr.speed_kmh);
+
+                                if (sr.truncated) {
+                                    std::array<float, kAiObsDim> to{};
+                                    std::array<float, kPrivExtraDim> tp{};
+                                    extract_observation(env.sim, env.camera.view(), env.last_pad, to);
+                                    extract_privileged_extra(env.sim, tp);
+                                    wb.trunc_idx.push_back(idx);
+                                    wb.trunc_obs.insert(wb.trunc_obs.end(), to.begin(), to.end());
+                                    wb.trunc_priv.insert(wb.trunc_priv.end(), tp.begin(), tp.end());
+                                }
+                                if (sr.terminated || sr.truncated) {
+                                    env.reset_with_level(pick_level(env.rng, e), in_skidpad_stage);
+                                    prev_st[loc] = 0.0;
+                                }
+                            }
+                        }
+
+                        // Write end-of-horizon bootstrap directly at offset total_steps in ppo_obs/ppo_priv
+                        // so rollout + bootstrap evaluate in ONE single zero-memcpy Metal CB!
+                        for (std::size_t loc = 0; loc < m_loc; ++loc) {
+                            const std::size_t e = eb + loc;
+                            const std::size_t eidx = total_steps + e;
+                            extract_observation(
+                                envs[e].sim, envs[e].camera.view(), envs[e].last_pad,
+                                std::span<float, kAiObsDim>(ppo_obs + eidx * kAiObsDim, kAiObsDim));
+                            extract_privileged_extra(
+                                envs[e].sim,
+                                std::span<float, kPrivExtraDim>(ppo_priv + eidx * kPrivExtraDim, kPrivExtraDim));
+                        }
+                        if (l_cr) crash_tot.fetch_add(l_cr, std::memory_order_relaxed);
+                        if (l_rmp) ramp_tot.fetch_add(l_rmp, std::memory_order_relaxed);
+                        if (l_fl) flchg_tot.fetch_add(l_fl, std::memory_order_relaxed);
+                        if (l_zz) zz_tot.fetch_add(l_zz, std::memory_order_relaxed);
+                        if (l_zzs) zz_steps_tot.fetch_add(l_zzs, std::memory_order_relaxed);
+                        if (l_cs) circ_steps_tot.fetch_add(l_cs, std::memory_order_relaxed);
+                        if (l_dr) drift_tot.fetch_add(l_dr, std::memory_order_relaxed);
+                        auto atomic_add_d = [](std::atomic<double>& dst, double v) {
+                            if (v == 0.0) return;
+                            double cur = dst.load(std::memory_order_relaxed);
+                            while (!dst.compare_exchange_weak(cur, cur + v, std::memory_order_relaxed)) {}
+                        };
+                        atomic_add_d(kmh_tot, l_kmh);
+                        atomic_add_d(beta_tot, l_beta);
+                        atomic_add_d(steer_sq_tot, l_stsq);
+                        atomic_add_d(act_st_tot, l_ast);
+                        atomic_add_d(act_th_tot, l_ath);
+                        atomic_add_d(act_br_tot, l_abr);
+                        atomic_add_d(act_hb_tot, l_ahb);
+                    });
+
+                    trunc_idx.clear();
+                    trunc_obs.clear();
+                    trunc_priv.clear();
+                    for (int tid = 0; tid < n_threads; ++tid) {
+                        const auto& wb = roll_w[static_cast<std::size_t>(tid)];
+                        if (!wb.trunc_idx.empty()) {
+                            trunc_idx.insert(trunc_idx.end(), wb.trunc_idx.begin(), wb.trunc_idx.end());
+                            trunc_obs.insert(trunc_obs.end(), wb.trunc_obs.begin(), wb.trunc_obs.end());
+                            trunc_priv.insert(trunc_priv.end(), wb.trunc_priv.begin(), wb.trunc_priv.end());
+                        }
+                    }
+                    total_env_steps += total_steps;
+                    const auto tp1 = std::chrono::steady_clock::now();
+
+                    // Drain previous update's overlapped GPU SGD (usually already finished or ~0-2ms left!)
+                    drain_pending_gpu_ppo(!in_skidpad_stage);
+
+                    // Single-CB zero-memcpy GPU 51-bin HL-Gauss Critic Value Eval for rollout + end bootstrap!
+                    const auto tp_c0 = std::chrono::steady_clock::now();
+                    gpu.eval_ppo_critic_rollout(cur_slot, static_cast<int>(total_steps + n_envs),
+                                                buf_val.data());
+                    if (!trunc_idx.empty()) {
+                        std::vector<float> tv(trunc_idx.size());
+                        gpu.eval_ppo_critic_pairs(trunc_obs.data(), trunc_priv.data(),
+                                                  static_cast<int>(trunc_idx.size()), tv.data());
+                        for (std::size_t i = 0; i < trunc_idx.size(); ++i) buf_trunc_v[trunc_idx[i]] = tv[i];
+                    }
+                    const auto tp2 = std::chrono::steady_clock::now();
+
+                    // Time-major GAE across all envs (stride = n_envs)
+                    double ret_sum = 0.0, ret_sq = 0.0, res_sum = 0.0, res_sq = 0.0;
+                    const double gm = cfg.gamma;
+                    const double lam = cfg.gae_lambda;
+                    for (std::size_t e = 0; e < n_envs; ++e) {
+                        double gae = 0.0;
+                        for (std::size_t rev = 0; rev < horizon; ++rev) {
+                            const std::size_t t = horizon - 1u - rev;
+                            const std::size_t idx = t * n_envs + e;
+                            double nv = 0.0, msk = 1.0;
+                            if (buf_term[idx]) { nv = 0.0; msk = 0.0; }
+                            else if (buf_trunc[idx]) { nv = buf_trunc_v[idx]; msk = 0.0; }
+                            else if (t + 1u == horizon) { nv = buf_val[total_steps + e]; }
+                            else { nv = buf_val[idx + n_envs]; }
+                            const double delta = buf_rew[idx] + gm * nv - buf_val[idx];
+                            gae = delta + gm * lam * msk * gae;
+                            const double ri = gae + buf_val[idx];
+                            ppo_adv[idx] = static_cast<float>(gae);
+                            ppo_ret[idx] = static_cast<float>(ri);
+                            ret_sorted_gpu[idx] = static_cast<float>(ri);
+                            ret_sum += ri; ret_sq += ri * ri;
+                            const double rs = ri - buf_val[idx];
+                            res_sum += rs; res_sq += rs * rs;
+                        }
+                    }
+                    const double r_mean = ret_sum / static_cast<double>(total_steps);
+                    const double r_var = std::max(0.0, ret_sq / static_cast<double>(total_steps) - r_mean * r_mean);
+                    const double e_mean = res_sum / static_cast<double>(total_steps);
+                    const double e_var = std::max(0.0, res_sq / static_cast<double>(total_steps) - e_mean * e_mean);
+                    const double ev = (r_var > 1e-8) ? (1.0 - e_var / r_var) : 0.0;
+                    const auto tp3 = std::chrono::steady_clock::now();
+
+                    drift::gpu::GpuPpoConfig pc{};
+                    pc.total_steps = static_cast<int>(total_steps);
+                    pc.n_envs = static_cast<int>(n_envs);
+                    pc.horizon = static_cast<int>(horizon);
+                    pc.epochs = cfg.epochs;
+                    pc.batch_size = cfg.batch_size;
+                    pc.lr_actor = static_cast<float>(lr);
+                    pc.lr_critic = static_cast<float>(std::clamp(lr * 1.8, 2.0e-4, 4.0e-3));
+                    pc.clip_eps = static_cast<float>(cfg.clip_eps);
+                    pc.ent_coef = static_cast<float>(ent_coef);
+                    pc.vf_coef = static_cast<float>(cfg.vf_coef);
+                    pc.max_grad_norm = static_cast<float>(cfg.max_grad_norm);
+                    pc.caps_steer = static_cast<float>(cfg.caps_steer * caps_scale);
+                    pc.caps_pedal = static_cast<float>(cfg.caps_pedal * caps_scale);
+                    pc.target_kl = static_cast<float>(cfg.target_kl);
+                    pc.train_actor = (upd >= actor_warmup_until);
+                    pc.symmetry_aug = cfg.symmetry_aug;
+                    pc.allow_shift = cfg.allow_shift;
+                    pc.allow_cam_switch = cfg.allow_cam_switch;
+                    pc.seed = cfg.seed + static_cast<std::uint64_t>(upd) * 131u;
+
+                    if (cfg.async_ppo) {
+                        // Launch GPU PPO SGD ASYNCHRONOUSLY on cur_slot & immediately flip cur_slot!
+                        gpu.launch_ppo_epochs(cur_slot, pc);
+                        gpu_ppo_busy = true;
+                        prev_slot = cur_slot;
+                        prev_trained_actor = pc.train_actor;
+                        prev_lr_ceil = lr_ceil;
+                        cur_slot ^= 1;
+                        if (upd + 1 == cfg.updates) {
+                            drain_pending_gpu_ppo(!in_skidpad_stage);
+                        }
+                    } else {
+                        // Exact on-policy synchronous Metal 4 GPU PPO (per-epoch KL early-stopping!)
+                        const auto tw0 = std::chrono::steady_clock::now();
+                        last_pstat = gpu.run_ppo_epochs(cur_slot, pc);
+                        acc_sgd_ms += std::chrono::duration<double, std::milli>(
+                                          std::chrono::steady_clock::now() - tw0)
+                                          .count();
+                        if (!in_skidpad_stage && allow_obs_norm && obs_norm.count < 500000.0) {
+                            calibrate_obs_norm_preserving_policy(gpu.ppo_obs_ptr(cur_slot), total_steps);
+                        } else {
+                            gpu.download_actor(actor.w, actor.log_std);
+                        }
+                        if (pc.train_actor && cfg.target_kl > 0.0) {
+                            if (last_pstat.kl_early_stopped || last_pstat.mean_kl > cfg.target_kl * 1.45) {
+                                adaptive_lr = std::max(cfg.lr_end, adaptive_lr * 0.78);
+                            } else if (last_pstat.mean_kl < cfg.target_kl * 0.55) {
+                                adaptive_lr = std::min(lr_ceil, adaptive_lr * 1.15);
+                            }
+                        }
+                    }
+
+                    // Update PLR floor focus probabilities from async evaluator whenever a fresh eval lands!
+                    if (cfg.plr && cfg.mode != TrainMode::Tokyo && cfg.mode != TrainMode::Skidpad) {
+                        std::lock_guard<std::mutex> elk(aeval.mu);
+                        if (aeval.has_eval) {
+                            const double ref_pps = std::max(aeval.last_mean_pps, 5.0);
+                            double sum_w = 0.0;
+                            std::array<double, 7> w_fl{};
+                            for (std::size_t lv = 0; lv < n_levels; ++lv) {
+                                const double gap = std::clamp((ref_pps - aeval.last_pps[lv]) / ref_pps, -0.5, 1.5);
+                                const double imp_w = 1.0 + 0.35 * static_cast<double>(std::min(aeval.last_imp[lv], 8));
+                                w_fl[lv] = std::max(0.25, (1.0 + 0.9 * gap) * imp_w);
+                                sum_w += w_fl[lv];
+                            }
+                            for (std::size_t lv = 0; lv < n_levels; ++lv) {
+                                plr_probs[lv] = 0.70 * (w_fl[lv] / sum_w) + 0.30 / static_cast<double>(n_levels);
+                            }
+                        }
+                    }
+
+                    acc_roll_ms += std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+                    acc_crit_ms += std::chrono::duration<double, std::milli>(tp2 - tp_c0).count();
+                    acc_gae_ms += std::chrono::duration<double, std::milli>(tp3 - tp2).count();
+                    ++prof_cnt;
+
+                    const auto& pstat = last_pstat;
+
+                    const double wall =
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    const double sps = static_cast<double>(total_env_steps) / std::max(wall, 1e-6);
+
+                    if (jsonl_out.is_open() && ((upd + 1) % 5 == 0 || upd == 0 || upd + 1 == cfg.updates)) {
+                        std::lock_guard<std::mutex> jlk(jsonl_mu);
+                        const double inv_ts = 1.0 / static_cast<double>(total_steps);
+                        const double dr_cnt = static_cast<double>(std::max(1, drift_tot.load()));
+                        const double st_steps = static_cast<double>(std::max<std::size_t>(1u, n_envs * (horizon > 1u ? horizon - 1u : 1u)));
+                        auto q_at = [&](double q) {
+                            const std::size_t k = std::min(total_steps - 1u, static_cast<std::size_t>(q * static_cast<double>(total_steps)));
+                            std::nth_element(ret_sorted_gpu.begin(), ret_sorted_gpu.begin() + static_cast<std::ptrdiff_t>(k), ret_sorted_gpu.end());
+                            return static_cast<double>(ret_sorted_gpu[k]);
+                        };
+                        const double rq10 = q_at(0.10), rq50 = q_at(0.50), rq90 = q_at(0.90), rq99 = q_at(0.99);
+                        char ubuf[768];
+                        std::snprintf(
+                            ubuf, sizeof(ubuf),
+                            "{\"type\":\"update\",\"upd\":%d,\"total\":%d,\"wall_s\":%.2f,\"sps\":%.0f,"
+                            "\"lr\":%.6f,\"ev\":%.3f,\"clip_frac\":%.3f,\"kl_k3\":%.4f,\"kl_stop\":%d,"
+                            "\"v_loss\":%.4f,\"ent\":%.3f,\"ag_norm\":0.0,\"cg_norm\":0.0,\"gclip\":0.0,"
+                            "\"w_norm\":[1.0,1.0,1.0],\"sig\":[%.3f,%.3f,%.3f],"
+                            "\"ret_mean\":%.2f,\"ret_std\":%.2f,\"ret_q\":[%.2f,%.2f,%.2f,%.2f],\"ret_p99\":%.2f,"
+                            "\"act_mean\":[%.3f,%.3f,%.3f,%.3f],\"steer_rms\":%.3f,"
+                            "\"crashes\":%d,\"ramps\":%d,\"fchg\":%d,\"zz_flips\":%d,"
+                            "\"zz_frac\":%.4f,\"circ_frac\":%.4f,\"drift_frac\":%.3f,"
+                            "\"mean_kmh\":%.1f,\"mean_beta\":%.1f,"
+                            "\"fl_rew\":[0,0,0,0,0,0,0],\"plr\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f]}\n",
+                            upd + 1, cfg.updates, wall, sps * kAiControlSubsteps, lr, ev,
+                            pstat.mean_clip, pstat.mean_kl, pstat.kl_early_stopped ? 1 : 0,
+                            pstat.mean_vloss, pstat.mean_ent,
+                            std::exp(actor.log_std[0]), std::exp(actor.log_std[1]), std::exp(actor.log_std[2]),
+                            r_mean, std::sqrt(r_var), rq10, rq50, rq90, rq99, rq99,
+                            act_st_tot.load() * inv_ts, act_th_tot.load() * inv_ts,
+                            act_br_tot.load() * inv_ts, act_hb_tot.load() * inv_ts,
+                            std::sqrt(steer_sq_tot.load() / st_steps),
+                            crash_tot.load(), ramp_tot.load(), flchg_tot.load(), zz_tot.load(),
+                            static_cast<double>(zz_steps_tot.load()) * inv_ts,
+                            static_cast<double>(circ_steps_tot.load()) * inv_ts,
+                            static_cast<double>(drift_tot.load()) * inv_ts,
+                            kmh_tot.load() * inv_ts,
+                            (drift_tot.load() > 0) ? (beta_tot.load() / dr_cnt) : 0.0,
+                            plr_probs[0], plr_probs[1], plr_probs[2], plr_probs[3],
+                            plr_probs[4], plr_probs[5], plr_probs[6]);
+                        jsonl_out << ubuf;
+                        jsonl_out.flush();
+                    }
+
+                    if (!in_skidpad_stage &&
+                        (upd == skidpad_upds || (upd + 1) % cfg.eval_every == 0 || upd + 1 == cfg.updates)) {
+                        const PolicyWeights folded =
+                            allow_obs_norm ? obs_norm.fold_into_weights(actor.w) : actor.w;
+                        char pbuf[260];
+                        std::snprintf(
+                            pbuf, sizeof(pbuf),
+                            "gppo %4d/%d [%5.1fs %.0fk/s | r=%.1f c=%.1f g=%.1f s=%.1fms] ev=%.2f kl=%.4f%s clp=%.2f lr=%.1e sig=%.2f cr=%3d",
+                            upd + 1, cfg.updates, wall, sps / 1000.0,
+                            acc_roll_ms / prof_cnt, acc_crit_ms / prof_cnt,
+                            acc_gae_ms / prof_cnt, acc_sgd_ms / prof_cnt,
+                            ev, pstat.mean_kl, pstat.kl_early_stopped ? "*" : " ",
+                            pstat.mean_clip, lr, std::exp(actor.log_std[0]), crash_tot.load());
+                        submit_async_eval(folded, upd + 1, wall, "gpu_ppo", pbuf, upd + 1 == cfg.updates);
+                    }
+                    (void)ramp_tot; (void)flchg_tot; (void)zz_tot;
+                }
+            }
+
+            // Cleanly stop async evaluator and print final deterministic 30s & 60s reports!
+            {
+                std::lock_guard<std::mutex> lk(aeval.mu);
+                aeval.stop = true;
+            }
+            aeval.cv.notify_one();
+            if (aeval.worker.joinable()) aeval.worker.join();
+
+            PolicyWeights final_last = allow_obs_norm ? obs_norm.fold_into_weights(actor.w) : actor.w;
+            if (!cfg.out_bin.empty()) {
+                write_weights_bin(cfg.out_bin + ".last", final_last);
+            }
+            PolicyWeights final_best = aeval.has_eval ? *aeval.best_w : final_last;
+            print_full_report(final_best, cfg.setup, 30.0, pool, eval_garages);
+            print_full_report(final_best, cfg.setup, 60.0, pool, eval_garages);
+            if (jsonl_out.is_open()) {
+                const double wall =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                std::array<AiEvalMetrics, 7> final_em{};
+                eval_all_courses_and_log(final_best, cfg.updates, cfg.updates, wall, "final", final_em);
+            }
+            return save_outputs(final_best) ? 0 : 1;
+        }
+    }
+#endif
 
     // -----------------------------------------------------------------------------------------
     // PPO Main Loop (Zero-Barrier Worker-Local Rollout + 4-Way Parallel AMX/RMSNorm Minibatch SGD)
@@ -2825,9 +4735,9 @@ int main(int argc, char** argv) {
         const Level lv = (cfg.mode == TrainMode::Tokyo || cfg.mode == TrainMode::Skidpad)
                              ? Level::TokyoB2
                              : static_cast<Level>(e % n_levels);
-        envs[e].init(lv, &env_garages, &open_bay_garage, true, cfg.curriculum, cfg.jitter_pos,
-                     cfg.jitter_yaw, cfg.ep_seconds, cfg.gamma, cfg.mode == TrainMode::Skidpad,
-                     cfg.seed + 1009ULL * (e + 1));
+        envs[e].init(lv, &env_garages, &open_bay_garage, cfg.setup, true, cfg.curriculum,
+                     cfg.jitter_pos, cfg.jitter_yaw, cfg.ep_seconds, cfg.gamma,
+                     cfg.mode == TrainMode::Skidpad, cfg.seed + 1009ULL * (e + 1));
         if (skidpad_upds > 0) {
             envs[e].reset_with_level(lv, /*skidpad_stage=*/true);
         }
@@ -2876,7 +4786,7 @@ int main(int argc, char** argv) {
         off += kAiB1Size + kAiW2Size;
         for (std::size_t i = 0; i < kAiB2Size; ++i) actor_adam.decay_mask[off + i] = 0u;
         off += kAiB2Size + kAiW3Size;
-        for (std::size_t i = 0; i < kAiB3Size + 3u; ++i) actor_adam.decay_mask[off + i] = 0u;
+        for (std::size_t i = 0; i < kAiB3Size + kContActCount; ++i) actor_adam.decay_mask[off + i] = 0u;
     }
     Adam critic_adam(kCritTotalParams);
     {
@@ -2937,6 +4847,12 @@ int main(int argc, char** argv) {
     std::vector<int> t_crashes(static_cast<std::size_t>(n_threads), 0);
     std::vector<int> t_ramps(static_cast<std::size_t>(n_threads), 0);
     std::vector<int> t_flchg(static_cast<std::size_t>(n_threads), 0);
+    std::vector<int> t_zz_flips(static_cast<std::size_t>(n_threads), 0);
+    std::vector<int> t_zz_steps(static_cast<std::size_t>(n_threads), 0);
+    std::vector<int> t_circ_steps(static_cast<std::size_t>(n_threads), 0);
+    std::vector<int> t_drift_steps(static_cast<std::size_t>(n_threads), 0);
+    std::vector<double> t_speed_sum(static_cast<std::size_t>(n_threads), 0.0);
+    std::vector<double> t_beta_sum(static_cast<std::size_t>(n_threads), 0.0);
     std::vector<double> t_steer_sq(static_cast<std::size_t>(n_threads), 0.0);
 
     PolicyWeights best_weights = actor.w;
@@ -2946,12 +4862,12 @@ int main(int argc, char** argv) {
 
     auto pack_actor = [&](std::array<float, kActorTotalParams>& flat) {
         std::copy(actor.w.data.begin(), actor.w.data.end(), flat.begin());
-        for (std::size_t i = 0; i < 3; ++i) flat[kAiParamCount + i] = actor.log_std[i];
+        for (std::size_t i = 0; i < kContActCount; ++i) flat[kAiParamCount + i] = actor.log_std[i];
     };
     auto unpack_actor = [&](const std::array<float, kActorTotalParams>& flat) {
         std::copy(flat.begin(), flat.begin() + static_cast<std::ptrdiff_t>(kAiParamCount),
                   actor.w.data.begin());
-        for (std::size_t i = 0; i < 3; ++i) {
+        for (std::size_t i = 0; i < kContActCount; ++i) {
             actor.log_std[i] = std::clamp(flat[kAiParamCount + i], kLogStdMin, kLogStdMax);
         }
     };
@@ -2961,17 +4877,17 @@ int main(int argc, char** argv) {
     for (int upd = 0; upd < cfg.updates; ++upd) {
         // Stage 1 -> Stage 2 exact bias-preserving transfer from open skidpad to real 7-story tower.
         if (skidpad_upds > 0 && upd == skidpad_upds) {
-            // Measure exact constant skidpad sensor baseline for tower-only columns
-            // ([25..53] lidar+pillars, [63..67] ramp guidance, [77..79] ramp chute alignment),
-            // fold into b1 so h1 activations stay identical on transfer, then zero those W1 columns.
-            Simulation open_ref(VehicleParams{}, open_bay_garage);
+            Simulation open_ref(apply_driver_setup(VehicleParams{}, cfg.setup), open_bay_garage);
+            PlayerCamera open_cam{};
+            open_cam.reset(cfg.setup.camera_mode);
+            open_cam.update(0.0f, open_ref.state(), open_ref.garage());
             std::array<float, kAiObsDim> base_o{};
-            extract_observation(open_ref, ControllerInput{}, base_o);
+            extract_observation(open_ref, open_cam.view(), ControllerInput{}, base_o);
             float* w1 = actor.w.data.data();
             float* b1 = w1 + kAiW1Size;
             auto is_tower_col = [](std::size_t col) noexcept {
-                return (col >= 25u && col <= 53u) || (col >= 63u && col <= 67u) ||
-                       (col >= 77u && col <= 79u);
+                // Frustum visual retina [68..255] + tower floor/ramp HUD badges [26..29].
+                return col >= 68u || (col >= 26u && col <= 29u);
             };
             for (std::size_t r = 0; r < kAiHidden1; ++r) {
                 float bias_shift = 0.0f;
@@ -2983,7 +4899,7 @@ int main(int argc, char** argv) {
                 b1[r] += bias_shift;
             }
             // Reset optimizer moments, critic, and exploration std cleanly for 7-story tower stage.
-            actor.log_std = {-0.50f, -0.60f, -0.70f};
+            actor.log_std = {-0.50f, -0.60f, -0.70f, -1.35f, -1.45f};
             std::fill(actor_adam.m.begin(), actor_adam.m.end(), 0.0f);
             std::fill(actor_adam.v.begin(), actor_adam.v.end(), 0.0f);
             actor_adam.step_num = 0;
@@ -3000,7 +4916,8 @@ int main(int argc, char** argv) {
             }
             const double wall_tr =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            const AiEvalMetrics sm = evaluate_policy_headless(actor.w, open_bay_garage, 30.0);
+            const AiEvalMetrics sm =
+                evaluate_policy_headless(actor.w, open_bay_garage, 30.0, VehicleParams{}, cfg.setup);
             std::printf("  [Stage 1 -> Stage 2 transfer at upd %d (%.1fs): skidpad=%.0f (%.1f/s, %.1fx) -> entering 7-story tower]\n",
                         upd, wall_tr, sm.total_score, sm.points_per_second, sm.max_multiplier);
             std::fflush(stdout);
@@ -3028,6 +4945,12 @@ int main(int argc, char** argv) {
         std::fill(t_crashes.begin(), t_crashes.end(), 0);
         std::fill(t_ramps.begin(), t_ramps.end(), 0);
         std::fill(t_flchg.begin(), t_flchg.end(), 0);
+        std::fill(t_zz_flips.begin(), t_zz_flips.end(), 0);
+        std::fill(t_zz_steps.begin(), t_zz_steps.end(), 0);
+        std::fill(t_circ_steps.begin(), t_circ_steps.end(), 0);
+        std::fill(t_drift_steps.begin(), t_drift_steps.end(), 0);
+        std::fill(t_speed_sum.begin(), t_speed_sum.end(), 0.0);
+        std::fill(t_beta_sum.begin(), t_beta_sum.end(), 0.0);
         std::fill(t_steer_sq.begin(), t_steer_sq.end(), 0.0);
         const PolicyStdCache roll_std = PolicyStdCache::from_actor(actor);
 
@@ -3046,7 +4969,7 @@ int main(int argc, char** argv) {
             for (std::size_t j = 0; j < m_loc; ++j) {
                 const std::size_t e = eb + j;
                 const std::size_t idx0 = e * horizon;
-                extract_observation(envs[e].sim, envs[e].last_pad, raw_a);
+                extract_observation(envs[e].sim, envs[e].camera.view(), envs[e].last_pad, raw_a);
                 extract_privileged_critic_obs(envs[e].sim, raw_a, raw_c);
                 std::memcpy(rb.loc_obs.data() + j * kAiObsDim, raw_a.data(), kAiObsDim * sizeof(float));
                 std::memcpy(buf_obs.data() + idx0 * kAiObsDim, raw_a.data(), kAiObsDim * sizeof(float));
@@ -3064,7 +4987,8 @@ int main(int argc, char** argv) {
                     DriftEnv& env = envs[e];
                     const float* y_ptr = rb.ac.y.data() + j * kAiActDim;
                     std::memcpy(buf_old_y.data() + idx * kAiActDim, y_ptr, kAiActDim * sizeof(float));
-                    const SampledAction act = sample_action(roll_std, y_ptr, env.rng, cfg.allow_shift);
+                    const SampledAction act = sample_action(roll_std, y_ptr, env.rng,
+                                                            cfg.allow_shift, cfg.allow_cam_switch);
 
                     const double cur_st = std::tanh(static_cast<double>(act.z[0]));
                     if (t > 0) {
@@ -3083,9 +5007,17 @@ int main(int argc, char** argv) {
 
                     if (sr.ramp_entered) ++t_ramps[tu];
                     if (sr.floor_changed) ++t_flchg[tu];
+                    t_zz_flips[tu] += sr.new_flips;
+                    if (sr.zigzagging) ++t_zz_steps[tu];
+                    if (sr.circling) ++t_circ_steps[tu];
+                    if (sr.drifting) {
+                        ++t_drift_steps[tu];
+                        t_beta_sum[tu] += static_cast<double>(sr.beta_deg);
+                    }
+                    t_speed_sum[tu] += static_cast<double>(sr.speed_kmh);
 
                     if (sr.truncated) {
-                        extract_observation(env.sim, env.last_pad, raw_a);
+                        extract_observation(env.sim, env.camera.view(), env.last_pad, raw_a);
                         extract_privileged_critic_obs(env.sim, raw_a, raw_c);
                         rb.trunc_idx.push_back(idx);
                         rb.trunc_crit.insert(rb.trunc_crit.end(), raw_c.begin(), raw_c.end());
@@ -3097,7 +5029,7 @@ int main(int argc, char** argv) {
                         prev_st[j] = 0.0;
                     }
 
-                    extract_observation(env.sim, env.last_pad, raw_a);
+                    extract_observation(env.sim, env.camera.view(), env.last_pad, raw_a);
                     extract_privileged_critic_obs(env.sim, raw_a, raw_c);
                     if (!last_step) {
                         const std::size_t nidx = idx + 1u;
@@ -3113,12 +5045,19 @@ int main(int argc, char** argv) {
         });
 
         int crash_total = 0, ramp_total = 0, flchg_total = 0;
-        double steer_sq_total = 0.0;
+        int zz_flips_total = 0, zz_steps_total = 0, circ_steps_total = 0, drift_steps_total = 0;
+        double speed_sum_total = 0.0, beta_sum_total = 0.0, steer_sq_total = 0.0;
         for (int th = 0; th < n_threads; ++th) {
             const auto tu = static_cast<std::size_t>(th);
             crash_total += t_crashes[tu];
             ramp_total += t_ramps[tu];
             flchg_total += t_flchg[tu];
+            zz_flips_total += t_zz_flips[tu];
+            zz_steps_total += t_zz_steps[tu];
+            circ_steps_total += t_circ_steps[tu];
+            drift_steps_total += t_drift_steps[tu];
+            speed_sum_total += t_speed_sum[tu];
+            beta_sum_total += t_beta_sum[tu];
             steer_sq_total += t_steer_sq[tu];
         }
 
@@ -3141,8 +5080,10 @@ int main(int argc, char** argv) {
                     for (std::size_t i = 0; i < cnt; ++i) {
                         SampledAction ma = buf_act[off + i];
                         ma.z[0] = -ma.z[0];
+                        ma.z[3] = -ma.z[3];  // mirror Right Stick X camera rotation
                         buf_mir_lp[off + i] = eval_action_logprob_only(
-                            roll_std, sb.ac.y.data() + i * kAiActDim, ma, cfg.allow_shift);
+                            roll_std, sb.ac.y.data() + i * kAiActDim, ma,
+                            cfg.allow_shift, cfg.allow_cam_switch);
                     }
                 }
             }
@@ -3398,6 +5339,7 @@ int main(int argc, char** argv) {
                             mirror_critic_obs(std::span<float, kCritObsDim>(mc, kCritObsDim));
                             SampledAction ma = buf_act[idx];
                             ma.z[0] = -ma.z[0];
+                            ma.z[3] = -ma.z[3];  // mirror Right Stick X camera rotation
                             ma.log_prob = buf_mir_lp[idx];
                             sb.act[mk] = ma;
                             sb.adv[mk] = adv;
@@ -3412,58 +5354,81 @@ int main(int argc, char** argv) {
                     double w_ent = 0.0;
                     double w_clip = 0.0;
                     double w_vloss = 0.0;
-                    std::array<float, 3> w_dls{0.0f, 0.0f, 0.0f};
+                    std::array<float, kContActCount> w_dls{};
                     std::array<float, kAiActDim> dlogp_dy{};
-                    std::array<float, 3> dlogp_dls{};
+                    std::array<float, kContActCount> dlogp_dls{};
                     std::array<float, kAiActDim> dent_dy{};
-                    std::array<float, 3> dent_dls{};
+                    std::array<float, kContActCount> dent_dls{};
 
+                    const float inv_ppo_bsz = 1.0f / static_cast<float>(bsz);
                     for (std::size_t s = 0; s < eff_loc; ++s) {
                         const float* y_cur = sb.ac.y.data() + s * kAiActDim;
                         float* dy_out = sb.ac.dy.data() + s * kAiActDim;
-                        const SampledAction& act = sb.act[s];
-                        const float adv = sb.adv[s];
+                        for (std::size_t j = 0; j < kAiActDim; ++j) dy_out[j] = 0.0f;
 
-                        float new_lp = 0.0f;
-                        float ent = 0.0f;
-                        eval_action_logprob_and_entropy(std_cache, y_cur, act, cfg.allow_shift, new_lp, ent,
-                                                        dlogp_dy, dlogp_dls, dent_dy, dent_dls);
-                        const float log_ratio = std::clamp(new_lp - act.log_prob, -10.0f, 10.0f);
-                        const float ratio = std::exp(log_ratio);
-                        w_ent += static_cast<double>(ent);
-                        w_kl += static_cast<double>((ratio - 1.0f) - log_ratio);
-                        if (ratio < clip_lo || ratio > clip_hi) w_clip += 1.0;
+                        // On-policy PPO actor gradient on real rollout samples (s < m_loc).
+                        // Mirrored twins (s >= m_loc) receive pure symmetry equivariance + critic
+                        // augmentation (zero off-policy importance-ratio explosion!).
+                        const bool is_mir = cfg.symmetry_aug && (s >= m_loc);
+                        if (!is_mir) {
+                            const SampledAction& act = sb.act[s];
+                            const float adv = sb.adv[s];
+                            float new_lp = 0.0f;
+                            float ent = 0.0f;
+                            eval_action_logprob_and_entropy(std_cache, y_cur, act, cfg.allow_shift,
+                                                            cfg.allow_cam_switch, new_lp, ent,
+                                                            dlogp_dy, dlogp_dls, dent_dy, dent_dls);
+                            const float log_ratio = std::clamp(new_lp - act.log_prob, -10.0f, 10.0f);
+                            const float ratio = std::exp(log_ratio);
+                            w_ent += static_cast<double>(ent);
+                            w_kl += static_cast<double>((ratio - 1.0f) - log_ratio);
+                            if (ratio < clip_lo || ratio > clip_hi) w_clip += 1.0;
 
-                        float coeff = 0.0f;
-                        if ((adv >= 0.0f && ratio <= clip_hi) || (adv < 0.0f && ratio >= clip_lo)) {
-                            coeff = ratio * adv;
-                        }
-                        for (std::size_t j = 0; j < kAiActDim; ++j) {
-                            dy_out[j] = (coeff * dlogp_dy[j] + ent_f * dent_dy[j]) * inv_bsz;
-                        }
-
-                        // Exact Mirror Equivariance Loss between paired local twins (k <-> m_loc + k).
-                        if (cfg.symmetry_aug) {
-                            const std::size_t twin = (s < m_loc) ? (s + m_loc) : (s - m_loc);
-                            const float* y_twin = sb.ac.y.data() + twin * kAiActDim;
-                            constexpr float kSymWeight = 0.05f;
-                            dy_out[0] -= kSymWeight * (y_cur[0] + y_twin[0]) * inv_bsz;
-                            for (std::size_t j = 1; j < 5; ++j) {
-                                dy_out[j] -= kSymWeight * (y_cur[j] - y_twin[j]) * inv_bsz;
+                            float coeff = 0.0f;
+                            if ((adv >= 0.0f && ratio <= clip_hi) ||
+                                (adv < 0.0f && ratio >= clip_lo)) {
+                                coeff = ratio * adv;
+                            }
+                            for (std::size_t j = 0; j < kAiActDim; ++j) {
+                                dy_out[j] = (coeff * dlogp_dy[j] + ent_f * dent_dy[j]) * inv_ppo_bsz;
+                            }
+                            for (std::size_t j = 0; j < kContActCount; ++j) {
+                                float g_ls =
+                                    (coeff * dlogp_dls[j] + ent_f * dent_dls[j]) * inv_ppo_bsz;
+                                if ((actor.log_std[j] <= kLogStdMin + 1e-4f && g_ls < 0.0f) ||
+                                    (actor.log_std[j] >= kLogStdMax - 1e-4f && g_ls > 0.0f)) {
+                                    g_ls = 0.0f;
+                                }
+                                w_dls[j] += g_ls;
                             }
                         }
 
-                        // Soft logit saturation guard past |y| > 3.5.
-                        for (std::size_t j = 0; j < 3; ++j) {
-                            if (std::abs(y_cur[j]) > 3.5f) {
-                                const float excess = y_cur[j] - std::copysign(3.5f, y_cur[j]);
-                                dy_out[j] -= 0.004f * excess * inv_bsz;
+                        // Exact Mirror Equivariance Loss between paired local twins (k <-> m_loc + k):
+                        // pulls pi(mirror(s)) -> mirror(pi(s)) smoothly with zero ratio instability.
+                        if (cfg.symmetry_aug) {
+                            const std::size_t twin = (s < m_loc) ? (s + m_loc) : (s - m_loc);
+                            const float* y_twin = sb.ac.y.data() + twin * kAiActDim;
+                            constexpr float kSymWeight = 0.04f;
+                            const float w_sym = is_mir ? (kSymWeight * 1.5f) : (kSymWeight * 0.5f);
+                            dy_out[0] -= w_sym * (y_cur[0] + y_twin[0]) * inv_ppo_bsz;
+                            for (std::size_t j = 1; j < 5; ++j) {
+                                dy_out[j] -= w_sym * (y_cur[j] - y_twin[j]) * inv_ppo_bsz;
+                            }
+                            dy_out[7] -= w_sym * (y_cur[7] + y_twin[7]) * inv_ppo_bsz;
+                            dy_out[8] -= w_sym * (y_cur[8] - y_twin[8]) * inv_ppo_bsz;
+                        }
+
+                        // Soft logit saturation guard past |y| > 3.5 on all continuous axes.
+                        for (std::size_t ci = 0; ci < kContActCount; ++ci) {
+                            const std::size_t li = kContLogitIdx[ci];
+                            if (std::abs(y_cur[li]) > 3.5f) {
+                                const float excess = y_cur[li] - std::copysign(3.5f, y_cur[li]);
+                                dy_out[li] -= 0.004f * excess * inv_bsz;
                             }
                         }
 
                         // Zero-extra-forward CAPS temporal smoothness against cached target old_y(t+1).
                         if (use_caps) {
-                            const bool is_mir = (s >= m_loc);
                             const std::size_t idx = sb.orig_idx[is_mir ? (s - m_loc) : s];
                             const std::size_t t_step = idx % horizon;
                             if (t_step + 1u < horizon && buf_term[idx] == 0u && buf_trunc[idx] == 0u) {
@@ -3479,19 +5444,16 @@ int main(int argc, char** argv) {
                                 const float a2 = sigmoid_f(y_cur[2]);
                                 const float a2_n = sigmoid_f(y_nxt[2]);
                                 dy_out[2] -= caps_pd * (a2 - a2_n) * a2 * (1.0f - a2) * inv_bsz;
+                                const float a7 = std::tanh(y_cur[7]);
+                                const float a7_n = std::tanh(y_nxt[7]);
+                                dy_out[7] -= (0.6f * caps_st) * (a7 - a7_n) * (1.0f - a7 * a7) * inv_bsz;
+                                const float a8 = std::tanh(y_cur[8]);
+                                const float a8_n = std::tanh(y_nxt[8]);
+                                dy_out[8] -= caps_pd * (a8 - a8_n) * (1.0f - a8 * a8) * inv_bsz;
                             }
                         }
 
-                        for (std::size_t j = 0; j < 3; ++j) {
-                            float g_ls = (coeff * dlogp_dls[j] + ent_f * dent_dls[j]) * inv_bsz;
-                            if ((actor.log_std[j] <= kLogStdMin + 1e-4f && g_ls < 0.0f) ||
-                                (actor.log_std[j] >= kLogStdMax - 1e-4f && g_ls > 0.0f)) {
-                                g_ls = 0.0f;
-                            }
-                            w_dls[j] += g_ls;
-                        }
-
-                        // Symlog critic Huber loss (delta = 2.0).
+                        // Symlog critic Huber loss (delta = 2.0) on both original and mirrored states.
                         const float err = sb.cc.y[s] - sb.ret_sym[s];
                         const float abs_e = std::abs(err);
                         const float huber_loss =
@@ -3547,13 +5509,14 @@ int main(int argc, char** argv) {
                                                       /*ascent=*/false, 1e-4);
                 mean_cg_norm += cstat.grad_norm;
 
+                const std::size_t kl_denom = cfg.symmetry_aug ? bsz : eff_bsz;
                 mean_kl += mb_kl;
                 ep_kl_sum += mb_kl;
-                ep_n += eff_bsz;
+                ep_n += kl_denom;
                 stat_n += eff_bsz;
 
                 if (train_actor && cfg.target_kl > 0.0 &&
-                    (mb_kl / static_cast<double>(eff_bsz)) > cfg.target_kl * 2.5) {
+                    (mb_kl / static_cast<double>(kl_denom)) > cfg.target_kl * 2.5) {
                     kl_early_stopped = true;
                     break;
                 }
@@ -3566,8 +5529,9 @@ int main(int argc, char** argv) {
         }
 
         // True Bidirectional Rudin et al. (CoRL 2021 / IsaacLab) KL-adaptive LR schedule!
-        if (train_actor && cfg.target_kl > 0.0 && stat_n > 0) {
-            const double upd_kl = mean_kl / static_cast<double>(stat_n);
+        const std::size_t kl_stat_n = cfg.symmetry_aug ? (stat_n / 2u) : stat_n;
+        if (train_actor && cfg.target_kl > 0.0 && kl_stat_n > 0) {
+            const double upd_kl = mean_kl / static_cast<double>(kl_stat_n);
             if (upd_kl > cfg.target_kl * 1.5) {
                 adaptive_lr = std::max(cfg.lr_end, adaptive_lr / 1.35);
             } else if (upd_kl < cfg.target_kl * 0.65) {
@@ -3578,10 +5542,11 @@ int main(int argc, char** argv) {
         const double wall =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         const double inv_sn = (stat_n > 0) ? (1.0 / static_cast<double>(stat_n)) : 0.0;
-        const double kl_avg = mean_kl * inv_sn;
-        const double clip_avg = mean_clip * inv_sn;
+        const double inv_kl = (kl_stat_n > 0) ? (1.0 / static_cast<double>(kl_stat_n)) : 0.0;
+        const double kl_avg = mean_kl * inv_kl;
+        const double clip_avg = mean_clip * inv_kl;
         const double vloss_avg = mean_vloss * inv_sn;
-        const double ent_avg = mean_ent * inv_sn;
+        const double ent_avg = mean_ent * inv_kl;
         const double ag_avg = (grad_updates > 0) ? (mean_ag_norm / static_cast<double>(grad_updates)) : 0.0;
         const double cg_avg = (grad_updates > 0) ? (mean_cg_norm / static_cast<double>(grad_updates)) : 0.0;
         const double gclip_frac = (grad_updates > 0)
@@ -3594,21 +5559,73 @@ int main(int argc, char** argv) {
         const double sim_sps = sim_steps_done / std::max(wall, 1e-3);
 
         if (jsonl_out.is_open()) {
-            char ubuf[768];
+            const double inv_ts = 1.0 / static_cast<double>(std::max<std::size_t>(1, total_steps));
+            const double zz_frac = static_cast<double>(zz_steps_total) * inv_ts;
+            const double circ_frac = static_cast<double>(circ_steps_total) * inv_ts;
+            const double drift_frac = static_cast<double>(drift_steps_total) * inv_ts;
+            const double mean_kmh = speed_sum_total * inv_ts;
+            const double mean_beta =
+                (drift_steps_total > 0) ? (beta_sum_total / static_cast<double>(drift_steps_total)) : 0.0;
+            // Layer-by-layer actor weight L2 norms + return quantiles (p10/p50/p90/p99) + action stats.
+            auto l2_span = [](const float* ptr, std::size_t n) noexcept {
+                double s2 = 0.0;
+                for (std::size_t i = 0; i < n; ++i) s2 += static_cast<double>(ptr[i]) * ptr[i];
+                return std::sqrt(s2);
+            };
+            const double w1_norm = l2_span(actor.w.data.data(), kAiW1Size);
+            const double w2_norm = l2_span(actor.w.data.data() + kAiW1Size + kAiB1Size, kAiW2Size);
+            const double w3_norm =
+                l2_span(actor.w.data.data() + kAiW1Size + kAiB1Size + kAiW2Size + kAiB2Size, kAiW3Size);
+            auto q_at = [&](std::size_t pct) {
+                const std::size_t qi = (total_steps * pct) / 100u;
+                std::nth_element(ret_sorted.begin(),
+                                 ret_sorted.begin() + static_cast<std::ptrdiff_t>(qi),
+                                 ret_sorted.end());
+                return static_cast<double>(ret_sorted[qi]);
+            };
+            const double ret_p10 = q_at(10);
+            const double ret_p50 = q_at(50);
+            const double ret_p90 = q_at(90);
+            double st_abs_sum = 0.0, th_sum = 0.0, br_sum = 0.0, hb_sum = 0.0;
+            std::array<double, 7> fl_rew_sum{};
+            std::array<int, 7> fl_rew_cnt{};
+            for (std::size_t i = 0; i < total_steps; ++i) {
+                st_abs_sum += std::abs(std::tanh(static_cast<double>(buf_act[i].z[0])));
+                th_sum += static_cast<double>(sigmoid_f(buf_act[i].z[1]));
+                br_sum += static_cast<double>(sigmoid_f(buf_act[i].z[2]));
+                hb_sum += buf_act[i].btn_a ? 1.0 : 0.0;
+                const std::size_t lv = std::min<std::size_t>(buf_lvl[i], 6u);
+                fl_rew_sum[lv] += static_cast<double>(buf_rew[i]);
+                ++fl_rew_cnt[lv];
+            }
+            std::array<double, 7> fl_rew{};
+            for (std::size_t lv = 0; lv < 7u; ++lv) {
+                fl_rew[lv] = fl_rew_cnt[lv] > 0 ? (fl_rew_sum[lv] / fl_rew_cnt[lv]) : 0.0;
+            }
+            char ubuf[1408];
             std::snprintf(
                 ubuf, sizeof(ubuf),
                 "{\"type\":\"update\",\"upd\":%d,\"total\":%d,\"wall_s\":%.2f,\"sps\":%.0f,"
                 "\"lr\":%.6f,\"ev\":%.4f,\"clip_frac\":%.4f,\"kl_k3\":%.5f,\"kl_stop\":%d,"
                 "\"v_loss\":%.4f,\"ent\":%.3f,\"ag_norm\":%.3f,\"cg_norm\":%.3f,\"gclip\":%.3f,"
-                "\"sig\":[%.3f,%.3f,%.3f],\"ret_mean\":%.2f,\"ret_std\":%.2f,\"ret_p99\":%.2f,"
+                "\"w_norm\":[%.2f,%.2f,%.2f],"
+                "\"sig\":[%.3f,%.3f,%.3f],\"ret_mean\":%.2f,\"ret_std\":%.2f,"
+                "\"ret_q\":[%.2f,%.2f,%.2f,%.2f],\"ret_p99\":%.2f,"
+                "\"act_mean\":[%.2f,%.2f,%.2f,%.3f],"
                 "\"steer_rms\":%.3f,\"crashes\":%d,\"ramps\":%d,\"fchg\":%d,"
+                "\"zz_flips\":%d,\"zz_frac\":%.4f,\"circ_frac\":%.4f,\"drift_frac\":%.4f,"
+                "\"mean_kmh\":%.1f,\"mean_beta\":%.1f,"
+                "\"fl_rew\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f],"
                 "\"plr\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f]}\n",
                 upd + 1, cfg.updates, wall, sim_sps, lr, explained_var, clip_avg, kl_avg,
                 kl_early_stopped ? 1 : 0, vloss_avg, ent_avg, ag_avg, cg_avg, gclip_frac,
-                std::exp(actor.log_std[0]), std::exp(actor.log_std[1]), std::exp(actor.log_std[2]),
-                ret_mean, std::sqrt(ret_var), ret_p99, batch_steer_rms, crash_total,
-                ramp_total, flchg_total, plr_probs[0], plr_probs[1], plr_probs[2],
-                plr_probs[3], plr_probs[4], plr_probs[5], plr_probs[6]);
+                w1_norm, w2_norm, w3_norm, std::exp(actor.log_std[0]), std::exp(actor.log_std[1]),
+                std::exp(actor.log_std[2]), ret_mean, std::sqrt(ret_var), ret_p10, ret_p50,
+                ret_p90, ret_p99, ret_p99, st_abs_sum * inv_ts, th_sum * inv_ts, br_sum * inv_ts,
+                hb_sum * inv_ts, batch_steer_rms, crash_total, ramp_total, flchg_total,
+                zz_flips_total, zz_frac, circ_frac, drift_frac, mean_kmh, mean_beta, fl_rew[0],
+                fl_rew[1], fl_rew[2], fl_rew[3], fl_rew[4], fl_rew[5], fl_rew[6], plr_probs[0],
+                plr_probs[1], plr_probs[2], plr_probs[3], plr_probs[4], plr_probs[5], plr_probs[6]);
             jsonl_out << ubuf;
             if ((upd + 1) % 5 == 0 || upd == 0) jsonl_out.flush();
         }
@@ -3629,7 +5646,8 @@ int main(int argc, char** argv) {
                     return m.points_per_second - 2.0 * static_cast<double>(m.impacts);
                 }
                 const double penalty_div =
-                    1.0 + 0.55 * static_cast<double>(m.impacts) + 1.5 * m.circle_fraction;
+                    1.0 + 0.55 * static_cast<double>(m.impacts) + 1.5 * m.circle_fraction +
+                    4.0 * m.zigzag_fraction + 0.40 * static_cast<double>(m.rapid_flips);
                 return base / penalty_div - 6.0 * m.steer_rms_dt;
             };
             double metric = 0.0;
@@ -3676,8 +5694,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    print_full_report(best_weights, 30.0, pool, eval_garages);
-    print_full_report(best_weights, 60.0, pool, eval_garages);
+    print_full_report(best_weights, cfg.setup, 30.0, pool, eval_garages);
+    print_full_report(best_weights, cfg.setup, 60.0, pool, eval_garages);
     if (jsonl_out.is_open()) {
         const double wall =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

@@ -440,10 +440,10 @@ int run_headless_capture(const std::string& out_dir) {
     ok = ok && capture("06_garage_wide_east.ppm", 1280, 720, hero, {-26.0f, 1.95f, 18.0f},
                        {10.0f, 1.15f, 6.0f}, 1.12f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
     // B2 signage: the ROTARY CLUB neon and its pink spill, the RX-7 ONLY stencil, DRIFT ZONE.
-    ok = ok && capture("06b_garage_neon_north.ppm", 1280, 720, hero, {-9.0f, 1.6f, -51.0f},
-                       {0.0f, 1.9f, -62.0f}, 1.0f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
-    ok = ok && capture("06c_garage_rx7_only.ppm", 1280, 720, hero, {-73.0f, 1.6f, -16.0f},
-                       {-84.0f, 1.6f, -19.0f}, 1.0f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
+    ok = ok && capture("06b_garage_neon_north.ppm", 1280, 720, hero, {-9.0f, 1.6f, -33.0f},
+                       {0.0f, 1.9f, -44.0f}, 1.0f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
+    ok = ok && capture("06c_garage_rx7_only.ppm", 1280, 720, hero, {-39.0f, 1.6f, -16.0f},
+                       {-50.0f, 1.6f, -19.0f}, 1.0f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
     ok = ok && capture("06d_garage_drift_zone.ppm", 1280, 720, hero, {38.3f, 2.6f, 17.5f},
                        {38.3f, 0.0f, 9.8f}, 1.0f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
     ok = ok && capture("07_wheel_arch_closeup.ppm", 1280, 720, hero, hp + V3{1.55f, 0.52f, 2.05f},
@@ -704,7 +704,8 @@ int run_headless_capture(const std::string& out_dir) {
     // Connected vertical ramp climb + full 7-story tower exterior views.
     if (ok) {
         sim = drift::Simulation(sim.params(), drift::make_tokyo_garage());
-        drift::CarState ramp_car = drift::make_rest_state(sim.params(), {77.0, -4.0}, drift::kPi / 2.0);
+        const double ramp0_mid_x = 0.5 * (drift::kRampInnerEdgeX + drift::kTowerHalfX);
+        drift::CarState ramp_car = drift::make_rest_state(sim.params(), {ramp0_mid_x, -4.0}, drift::kPi / 2.0);
         ramp_car.vel = {0.0, 16.0};
         ramp_car.floor_index = 0;
         ramp_car.ramp_index = 0;
@@ -729,7 +730,7 @@ int run_headless_capture(const std::string& out_dir) {
         // Exterior 3/4 view of the 7-story parking tower under the night skyline.
         sim = drift::Simulation(sim.params(), drift::make_open_deck());
         ok = ok && capture("24_tower_exterior.ppm", 1280, 720, sim.state(),
-                           {126.0f, 46.0f, 102.0f}, {0.0f, 16.0f, 0.0f}, 1.05f, 1.0f, 0, 1.5f,
+                           {86.0f, 40.0f, 76.0f}, {0.0f, 15.0f, 0.0f}, 1.05f, 1.0f, 0, 1.5f,
                            nullptr, nullptr, nullptr);
     }
     const auto samples = renderer.sample_count();
@@ -832,8 +833,21 @@ int run_game(const app::Options& options) {
     constexpr std::array<drift::DiffType, 4> kDiffCycle{
         drift::DiffType::TwoWayLsd, drift::DiffType::OnePointFiveWayLsd, drift::DiffType::Torsen,
         drift::DiffType::Spool};
+    float key_cam_zoom = 0.0f;
     int pending_shift = 0;
     bool pending_toggle_auto = false;
+    auto apply_ai_setup = [&] {
+        if (!options.ai) return;
+        const drift::DriverSetup& setup = ai_driver.setup();
+        sim.set_diff(drift::make_diff_preset(setup.diff_type));
+        sim.set_engine_map(setup.engine_map);
+        for (std::size_t i = 0; i < kDiffCycle.size(); ++i) {
+            if (kDiffCycle[i] == setup.diff_type) diff_index = i;
+        }
+        camera.reset(static_cast<CameraRig::Mode>(setup.camera_mode));
+        camera.update(0.0f, sim.state(), sim.garage());
+    };
+    apply_ai_setup();
     float impact_flash = 0.0f;
     double best_this_session = 0.0;  // survives R; BEST rises live with the running combo
     double banked_points = 0.0;
@@ -847,8 +861,9 @@ int run_game(const app::Options& options) {
     Uint64 last = started;
 
     std::printf("RX-7 garage drift — W/S throttle/brake, A/D steer, SPACE handbrake, SHIFT clutch, "
-                "R reset, M mute, C camera, L lights, K paint, V diff, B engine map, X assist, "
-                "Q/E shift, T auto/manual, N level, P/Esc pause, F fullscreen, H help, Cmd+Q quit\n");
+                "R reset, M mute, C camera, ,/. look, -/= zoom, L lights, K paint, V diff, "
+                "B engine map, X assist, Q/E shift, T auto/manual, N level, P/Esc pause, "
+                "F fullscreen, H help, Cmd+Q quit\n");
 
     auto reset_run = [&] {
         sim.reset();
@@ -856,7 +871,13 @@ int run_game(const app::Options& options) {
         skids.clear();
         smoke.clear();
         flames.clear();
-        camera.snap();
+        key_cam_zoom = 0.0f;
+        camera.set_user_control(0.0f, 0.0f);
+        if (options.ai) {
+            apply_ai_setup();
+        } else {
+            camera.snap();
+        }
         // Scripted course changes can happen inside a batch. Keep the smoke clock's remainder.
         if (!window_smoke.enabled()) clock.reset();
         pending_shift = 0;
@@ -983,6 +1004,15 @@ int run_game(const app::Options& options) {
                             diff_index = (diff_index + 1) % kDiffCycle.size();
                             sim.set_diff(drift::make_diff_preset(kDiffCycle[diff_index]));
                             break;
+                        case SDLK_MINUS:
+                            key_cam_zoom = std::clamp(key_cam_zoom - 0.25f, -1.0f, 1.0f);
+                            break;
+                        case SDLK_EQUALS:
+                            key_cam_zoom = std::clamp(key_cam_zoom + 0.25f, -1.0f, 1.0f);
+                            break;
+                        case SDLK_0:
+                            key_cam_zoom = 0.0f;
+                            break;
                         case SDLK_f: {
                             const bool fs = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0;
                             SDL_SetWindowFullscreen(window, fs ? 0u : static_cast<Uint32>(SDL_WINDOW_FULLSCREEN_DESKTOP));
@@ -1047,9 +1077,10 @@ int run_game(const app::Options& options) {
                         if (paused || minimised) break;
                     }
                 }
-                drift::ControlInput in = window_smoke.enabled()
-                                             ? window_smoke.controls()
-                                             : (options.ai ? ai_driver.next_control(sim) : sampled);
+                drift::ControlInput in =
+                    window_smoke.enabled()
+                        ? window_smoke.controls()
+                        : (options.ai ? ai_driver.next_control(sim, camera.physics_camera()) : sampled);
                 if (i == 0 && !options.ai) {  // edge-triggered events apply to exactly one step
                     in.shift = pending_shift;
                     in.toggle_auto = pending_toggle_auto;
@@ -1119,7 +1150,26 @@ int run_game(const app::Options& options) {
         }
         const int dw = cached_dw;
         const int dh = cached_dh;
-        camera.update(std::max(fx_dt, 1e-4f), car, sim.garage());
+        if (!options.ai) {
+            const Uint8* ks = SDL_GetKeyboardState(nullptr);
+            float cam_look_x = (ks[SDL_SCANCODE_PERIOD] ? 1.0f : 0.0f) -
+                               (ks[SDL_SCANCODE_COMMA] ? 1.0f : 0.0f);
+            float cam_zoom_y = key_cam_zoom;
+            if (pad.get() != nullptr) {
+                const float rx = deadzone(
+                    static_cast<float>(SDL_GameControllerGetAxis(pad.get(), SDL_CONTROLLER_AXIS_RIGHTX)) / 32767.0f,
+                    0.12f);
+                const float ry = deadzone(
+                    -static_cast<float>(SDL_GameControllerGetAxis(pad.get(), SDL_CONTROLLER_AXIS_RIGHTY)) / 32767.0f,
+                    0.12f);
+                if (std::abs(rx) > 0.0f) cam_look_x = rx;
+                if (std::abs(ry) > 0.0f) cam_zoom_y = std::clamp(key_cam_zoom + ry, -1.0f, 1.0f);
+            }
+            camera.set_user_control(cam_look_x, cam_zoom_y);
+            camera.update(std::max(fx_dt, 1e-4f), car, sim.garage());
+        } else if (paused) {
+            camera.update(1e-4f, car, sim.garage());
+        }
 
         if (dw > 0 && dh > 0) {
             const V3 eye = camera.eye();
@@ -1155,6 +1205,7 @@ int run_game(const app::Options& options) {
             hud_state.near_pillar = sc.near_pillar;
             hud_state.scraping = sc.scraping;
             hud_state.circling = sc.circling;
+            hud_state.zigzagging = sc.zigzagging;
             hud_state.links = sc.links;
             hud_state.floor_changes = sc.floor_changes;
             hud_state.banked = banked_points;

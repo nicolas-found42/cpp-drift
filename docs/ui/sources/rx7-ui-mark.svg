@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="200" viewBox="0 0 640 200">
+  <title>RX-7 Drift — Tokyo Night Shift HUD identity</title>
+  <rect width="640" height="200" fill="#0b0e0d"/>
+  <rect x="24" y="24" width="592" height="152" fill="none" stroke="#f3efe4" stroke-opacity="0.18"/>
+  <g transform="translate(52 58)" fill="none" stroke="#ff5b2e" stroke-width="3.2" stroke-linejoin="round">
+    <path d="M36 0c13 0 24 8 28.5 21 1.3 3.7 1.3 7.8 0 11.5-.4 1.5-.9 2.5-1.2 3.7C59 49.3 48.5 57.5 36 57.5S13 49.3 8.7 36.2c-.6-1-.9-2.2-1.2-3.7-1.3-3.7-1.3-7.8 0-11.5C12 8 23 0 36 0Z"/>
+    <circle cx="36" cy="29" r="8"/>
+    <path d="M36 21V7M29.5 33.5 18 45.5M42.5 33.5 54 45.5"/>
+  </g>
+  <text x="138" y="96" fill="#f3efe4" font-family="Noto Sans" font-size="58" font-weight="600" letter-spacing="1">RX-7 <tspan fill="#ff5b2e">DRIFT</tspan></text>
+  <text x="140" y="126" fill="#8d938c" font-family="Liberation Mono" font-size="12" letter-spacing="3">TOKYO / NIGHT SHIFT · FD3S · 13B-REW</text>
+  <text x="140" y="152" fill="#d6b56a" font-family="Shippori Mincho" font-size="16" letter-spacing="4">東京・湾岸ナイトシフト</text>
+</svg>

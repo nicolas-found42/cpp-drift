@@ -4,8 +4,7 @@
 #include <GLES3/gl3.h>
 #include <emscripten.h>
 #define DRIFT_CLEAR_DEPTH(X) X(ClearDepthf)
-#define DRIFT_WEB_FUNCTIONS(X) X(ActiveTexture) X(BindTexture) X(DeleteTextures) X(FramebufferTexture2D) \
-    X(GenTextures) X(TexImage2D) X(TexParameteri)
+#define DRIFT_WEB_FUNCTIONS(X) X(FramebufferTexture2D)
 #else
 #define GL_GLEXT_PROTOTYPES
 #include <SDL_opengl.h>
@@ -49,15 +48,16 @@ namespace {
 #define DRIFT_GL_FUNCTIONS(X) \
     X(AttachShader) X(BindBuffer) X(BindBufferBase) X(BindFramebuffer) X(BindRenderbuffer) \
     X(BindVertexArray) X(BlendFuncSeparate) X(BlitFramebuffer) X(BufferData) X(BufferSubData) \
-    X(CheckFramebufferStatus) X(Clear) X(ClearColor) DRIFT_CLEAR_DEPTH(X) X(CompileShader) \
-    X(CreateProgram) X(CreateShader) X(DeleteBuffers) X(DeleteProgram) X(DeleteShader) \
-    X(DeleteFramebuffers) X(DeleteRenderbuffers) X(DeleteVertexArrays) X(DepthFunc) X(DepthMask) \
-    X(Disable) X(DrawArrays) X(DrawElements) X(Enable) X(EnableVertexAttribArray) X(FramebufferRenderbuffer) \
-    X(GenBuffers) X(GenFramebuffers) X(GenRenderbuffers) X(GenVertexArrays) X(GetError) \
-    X(GetIntegerv) X(GetProgramInfoLog) X(GetProgramiv) X(GetShaderInfoLog) X(GetShaderiv) \
-    X(GetUniformBlockIndex) X(GetUniformLocation) X(LinkProgram) X(ReadPixels) \
-    X(RenderbufferStorage) X(RenderbufferStorageMultisample) X(ShaderSource) X(Uniform1f) \
-    X(Uniform2f) X(UniformBlockBinding) X(UniformMatrix4fv) X(UseProgram) X(VertexAttribPointer) X(Viewport) \
+    X(ActiveTexture) X(BindTexture) X(CheckFramebufferStatus) X(Clear) X(ClearColor) DRIFT_CLEAR_DEPTH(X) \
+    X(CompileShader) X(CreateProgram) X(CreateShader) X(DeleteBuffers) X(DeleteProgram) X(DeleteShader) \
+    X(DeleteFramebuffers) X(DeleteRenderbuffers) X(DeleteTextures) X(DeleteVertexArrays) X(DepthFunc) \
+    X(DepthMask) X(Disable) X(DrawArrays) X(DrawElements) X(Enable) X(EnableVertexAttribArray) \
+    X(FramebufferRenderbuffer) X(GenBuffers) X(GenFramebuffers) X(GenRenderbuffers) X(GenTextures) \
+    X(GenVertexArrays) X(GetError) X(GetIntegerv) X(GetProgramInfoLog) X(GetProgramiv) \
+    X(GetShaderInfoLog) X(GetShaderiv) X(GetUniformBlockIndex) X(GetUniformLocation) X(LinkProgram) \
+    X(ReadPixels) X(RenderbufferStorage) X(RenderbufferStorageMultisample) X(ShaderSource) \
+    X(TexImage2D) X(TexParameteri) X(Uniform1f) X(Uniform1i) X(Uniform2f) X(Uniform4f) \
+    X(UniformBlockBinding) X(UniformMatrix4fv) X(UseProgram) X(VertexAttribPointer) X(Viewport) \
     DRIFT_WEB_FUNCTIONS(X)
 
 struct Gl {
@@ -137,10 +137,11 @@ struct Renderer::Context {
     Gl gl{};
     bool loaded{};
     GLuint scene{}, hud{}, frame_buffer{}, fx_buf{}, fx_vao{}, hud_static_buf{}, hud_static_vao{},
-        hud_dyn_buf{}, hud_dyn_vao{}, skid_buf{}, skid_vao{};
+        hud_dyn_buf{}, hud_dyn_vao{}, skid_buf{}, skid_vao{}, hud_atlas_texture{};
     std::size_t fx_cap{}, hud_static_cap{}, hud_dyn_cap{}, skid_cap{};
     std::uint64_t hud_static_rev{}, skid_epoch{}, skid_writes{}, frame_count{};
-    GLint model{}, viewport_height{}, near_plane{}, hud_viewport{};
+    GLint model{}, viewport_height{}, near_plane{}, hud_viewport{}, hud_atlas_sampler{},
+        hud_material_rect{};
     GLuint scene_fbo{}, resolve_fbo{}, color{}, depth{}, resolved_color{};
 #if defined(__EMSCRIPTEN__)
     GLuint presentation{};
@@ -176,6 +177,7 @@ struct Renderer::Context {
             const GLuint attachments[]{color, depth};
             gl.DeleteFramebuffers(2, fbos);
             gl.DeleteRenderbuffers(2, attachments);
+            if (hud_atlas_texture != 0) gl.DeleteTextures(1, &hud_atlas_texture);
 #if defined(__EMSCRIPTEN__)
             gl.DeleteProgram(presentation);
             gl.DeleteVertexArrays(1, &present_vao);
@@ -232,6 +234,32 @@ struct Renderer::Context {
         near_plane = gl.GetUniformLocation(scene, "near_plane");
         viewport_height = gl.GetUniformLocation(scene, "viewport_height");
         hud_viewport = gl.GetUniformLocation(hud, "viewport");
+        hud_atlas_sampler = gl.GetUniformLocation(hud, "hud_atlas");
+        hud_material_rect = gl.GetUniformLocation(hud, "material_rect");
+        gl.UseProgram(hud);
+        gl.Uniform1i(hud_atlas_sampler, 0);
+        gl.Uniform4f(hud_material_rect, hud_atlas::kMaterialU0, hud_atlas::kMaterialV0,
+                     hud_atlas::kMaterialU1 - hud_atlas::kMaterialU0,
+                     hud_atlas::kMaterialV1 - hud_atlas::kMaterialV0);
+        {
+            std::vector<std::uint8_t> rgba;
+            if (!hud_atlas::decode_atlas(rgba) ||
+                rgba.size() != static_cast<std::size_t>(hud_atlas::kAtlasWidth) *
+                                   static_cast<std::size_t>(hud_atlas::kAtlasHeight) * 4u) {
+                error = "failed to decode HUD atlas";
+                return false;
+            }
+            gl.GenTextures(1, &hud_atlas_texture);
+            gl.ActiveTexture(GL_TEXTURE0);
+            gl.BindTexture(GL_TEXTURE_2D, hud_atlas_texture);
+            gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, hud_atlas::kAtlasWidth, hud_atlas::kAtlasHeight, 0,
+                          GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            gl.BindTexture(GL_TEXTURE_2D, 0);
+        }
         gl.UseProgram(scene);
         gl.Uniform1f(near_plane, kSceneNearPlane);
 
@@ -306,6 +334,8 @@ struct Renderer::Context {
     void bind_hud_attributes() {
         attribute(0, 2, sizeof(HudVertex), offsetof(HudVertex, x));
         attribute(1, 4, sizeof(HudVertex), offsetof(HudVertex, r));
+        attribute(2, 2, sizeof(HudVertex), offsetof(HudVertex, u));
+        attribute(3, 1, sizeof(HudVertex), offsetof(HudVertex, mode));
     }
 
     Mesh upload(const std::vector<Vertex>& vertices) {
@@ -592,6 +622,8 @@ struct Renderer::Context {
             const std::size_t dyn_n = frame.hud->dynamic_vertex_count();
             gl.Disable(GL_DEPTH_TEST);
             gl.UseProgram(hud);
+            gl.ActiveTexture(GL_TEXTURE0);
+            gl.BindTexture(GL_TEXTURE_2D, hud_atlas_texture);
             if (pre_n + dyn_n > 0) {
                 const std::size_t need = (pre_n + dyn_n) * sizeof(HudVertex);
                 gl.BindBuffer(GL_ARRAY_BUFFER, hud_dyn_buf);

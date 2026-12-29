@@ -244,3 +244,49 @@ TEST_CASE(camera, camera_stays_inside_ramp_chute_and_above_road_while_climbing) 
               "camera dropped below B1F->1F ramp roadway (eye.y=%.3f car.z=%.3f)",
               static_cast<double>(cam.eye().y), sim.state().pos_z);
 }
+
+TEST_CASE(camera, user_rotation_and_zoom_stay_within_realistic_bounds) {
+    drift::Garage g = scen::skidpad();
+    const drift::CarState car = drift::make_rest_state(drift::VehicleParams{}, {0.0, 0.0}, 0.0);
+    const V3 car_v3 = gfx::from_plan(car.pos.x, car.pos.y, 0.0f);
+
+    // Extreme zoom-out attempts must NEVER detach into an overhead/drone or fish-eye view.
+    for (const CameraRig::Mode m : {CameraRig::Chase, CameraRig::Low, CameraRig::Wide, CameraRig::Bonnet}) {
+        CameraRig cam;
+        cam.set_mode(m);
+        cam.set_user_control(0.0f, -99.0f);  // attempt unrealistic zoom out
+        for (int i = 0; i < 120; ++i) cam.update(kFrame, car, g);
+        const float dist = plan_distance(cam.eye(), car_v3);
+        CHECK_MSG(dist <= drift::PlayerCamera::kMaxChaseDistance + 0.05f,
+                  "%s: unrealistic zoom-out distance %.2f m", cam.name(), static_cast<double>(dist));
+        CHECK_MSG(cam.eye().y <= drift::PlayerCamera::kMaxCeilingClearance + 0.01f,
+                  "%s: camera height %.2f m exceeded ceiling clearance", cam.name(),
+                  static_cast<double>(cam.eye().y));
+        CHECK_MSG(cam.fov() <= drift::PlayerCamera::kMaxVerticalFov + 1e-4f,
+                  "%s: FOV %.3f exceeded realistic cap", cam.name(), static_cast<double>(cam.fov()));
+        if (m == CameraRig::Bonnet) {
+            CHECK_MSG(dist < 0.6f, "Bonnet camera detached from hood on zoom (dist=%.2f m)",
+                      static_cast<double>(dist));
+        }
+    }
+
+    // Left/right stick rotation orbits symmetrically around the car and respects pillar sightlines.
+    CameraRig left_cam, right_cam;
+    left_cam.set_mode(CameraRig::Chase);
+    right_cam.set_mode(CameraRig::Chase);
+    left_cam.set_user_control(-1.0f, 0.0f);   // look left (+CCW yaw)
+    right_cam.set_user_control(+1.0f, 0.0f);  // look right (-CW yaw)
+    for (int i = 0; i < 120; ++i) {
+        left_cam.update(kFrame, car, g);
+        right_cam.update(kFrame, car, g);
+    }
+    CHECK_NEAR(left_cam.look_yaw(), -right_cam.look_yaw(), 1e-4f);
+    CHECK(left_cam.look_yaw() > 1.5f);
+    CHECK_NEAR(left_cam.eye().x, right_cam.eye().x, 1e-3f);
+    CHECK_NEAR(left_cam.eye().z, -right_cam.eye().z, 1e-3f);
+
+    // Pillar blocking the rotated chase view still pulls the camera cleanly in front of it.
+    g.obstacles.push_back({drift::OBB{{0.0, -3.0}, {0.45, 0.45}, 0.0}, drift::ObstacleKind::Pillar});
+    for (int i = 0; i < 60; ++i) left_cam.update(kFrame, car, g);
+    CHECK(!CameraRig::view_blocked(g, left_cam.look(), left_cam.eye()));
+}
