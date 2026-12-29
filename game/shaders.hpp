@@ -1031,8 +1031,10 @@ fragment float4 hud_fs(HudOut in [[stage_in]],
     float4 col = in.col;
     if (in.mode < 0.5) {
         const float d = atlas.sample(hud_sampler, in.uv).a;
-        const float w = max(fwidth(d), 1e-4);
-        col.a *= smoothstep(0.5 - w * 0.75, 0.5 + w * 0.75, d);
+        // Match the nine-texel SDF range in the OpenGL path.
+        const float2 texels = fwidth(in.uv) * float2(atlas.get_width(), atlas.get_height());
+        const float fw = clamp(max(texels.x, texels.y) / 9.0, 0.001, 1.0);
+        col.a *= clamp((d - 0.5) / fw + 0.5, 0.0, 1.0);
     } else {
         const float2 muv = u.material.xy + fract(in.uv) * u.material.zw;
         col.rgb *= atlas.sample(hud_sampler, muv).rgb;

@@ -5,36 +5,37 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>Play RX-7 Drift</title>
-  <style>
-    :root{color-scheme:dark;background:#161b1a;color:#f4f0e6;font:100%/1.55 system-ui,sans-serif}
-    *{box-sizing:border-box}body{width:min(82rem,calc(100% - 2rem));margin:1rem auto}
-    header{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.5rem 1rem;margin-bottom:.75rem}
-    h1{font-size:clamp(1.3rem,4vw,2rem);margin:0}a{color:#e1ef9d;text-underline-offset:.22em}
-    .stage{position:relative;display:grid;place-items:center;background:#0d1110;border:1px solid #3c473d}
-    canvas{display:block;width:100%;height:auto;aspect-ratio:16/9;background:#0d1110}
-    canvas:fullscreen{width:100%;height:100%;object-fit:contain}
-    .entry{position:absolute;inset:0;display:grid;place-content:center;justify-items:center;padding:1rem;text-align:center}
-    .entry[hidden]{display:none}
-    button{padding:.65rem 1rem;min-height:44px;border:0;border-radius:.3rem;background:#e1ef9d;color:#171e11;font:inherit;font-weight:700;cursor:pointer}
-    button:disabled{opacity:.6;cursor:wait}
-    :focus-visible{outline:2px solid #e1ef9d;outline-offset:3px}
-    #message{max-width:45ch;margin:.5rem 0;color:#c3c8bb}
-    .controls{margin:.75rem 0;color:#c3c8bb}
-  </style>
+  <link rel="stylesheet" href="hub/hub.css">
 </head>
-<body>
-  <header><h1>Play RX-7 Drift</h1><a href="index.html">Home and docs</a></header>
+<body class="player">
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a class="brand" href="index.html"><span class="garage-mark" aria-hidden="true"></span> RX-7 Drift</a>
+      <a href="index.html">Home and docs</a>
+    </div>
+  </header>
   <main>
     <div class="stage">
-      <canvas id="canvas" width="1280" height="720" tabindex="0" aria-label="RX-7 Drift driving view"></canvas>
+      <canvas id="canvas" width="1280" height="720" tabindex="-1" aria-label="RX-7 Drift driving view"></canvas>
       <div class="entry" id="entry">
-        <button id="start" type="button" disabled>Start driving</button>
+        <h1><img src="hub/wordmark.svg" height="219" width="446" alt="RX-7 Drift"></h1>
+        <button id="start" class="launch" type="button" disabled><span aria-hidden="true"></span>Start driving</button>
         <p id="message" role="status">Loading the game…</p>
         <noscript>Enable JavaScript to play, or return to the docs for a native build.</noscript>
       </div>
     </div>
-    <p class="controls">W / S throttle and brake · A / D steer · Space handbrake · N next course · R reset · Esc pause</p>
-    <a href="index.html#reference">Driving controls</a>
+    <div class="player-keys">
+      <span class="before-drive"><kbd>W</kbd> <kbd>S</kbd> Drive / brake</span>
+      <span class="before-drive"><kbd>A</kbd> <kbd>D</kbd> Steer</span>
+      <span class="before-drive"><kbd>Space</kbd> Handbrake</span>
+      <span class="in-drive"><kbd>C</kbd> Camera</span>
+      <span class="in-drive"><kbd>G</kbd> Telemetry</span>
+      <span class="in-drive"><kbd>T</kbd> Auto / manual</span>
+      <span><kbd>N</kbd> Next floor</span>
+      <span><kbd>R</kbd> Reset</span>
+      <span><kbd>Esc</kbd> Pause</span>
+      <a href="index.html#reference">All controls</a>
+    </div>
   </main>
   <script>
   var Module = (() => {
@@ -52,7 +53,7 @@
       noInitialRun: true,
       onRuntimeInitialized() {
         start.disabled = false;
-        message.textContent = 'The game uses WebGL 2 and a keyboard or gamepad.';
+        message.textContent = 'Use a keyboard or gamepad.';
       },
       onAbort() { showError('Check that WebGL 2 is available.'); },
       onExit(code) {

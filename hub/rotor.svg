@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 56 52" width="56" height="52">
+ <title>Rotary engine</title>
+ <g fill="#ffc524" fill-rule="evenodd">
+  <path d="M26 1.8Q28 0.5 30 1.8Q51 15 54 42Q54 44.5 51.5 45.5Q28 55 4.5 45.5Q2 44.5 2 42Q5 15 26 1.8Z M28 12A17 17 0 1 0 28 46A17 17 0 1 0 28 12Z"/>
+  <path d="M28 16A13 13 0 1 0 28 42A13 13 0 1 0 28 16Z M28 21A8 8 0 1 0 28 37A8 8 0 1 0 28 21Z"/>
+ </g>
+</svg>

@@ -34,7 +34,10 @@ struct HudWheel {
     double slip_angle{0};    ///< rad
 };
 
+enum class HudButton { Mute = 0, Reset, Pause, Camera, NextFloor, Controls, Telemetry, None };
+
 struct HudState {
+    HudButton hovered{HudButton::None};
     double speed_kmh{0};
     double rpm{0};
     double boost{0};  ///< 0..1 sequential twin-turbo boost
@@ -64,7 +67,7 @@ struct HudState {
     bool assist{false};          ///< arcade stability assist on
     bool handbrake{false};
     bool paused{false};
-    bool show_help{true};
+    bool show_help{false};
     bool controller{false};
     double impact_flash{0};  ///< 0..1
     double time_s{0};        ///< wall-clock seconds, drives blinking indicators
@@ -98,22 +101,20 @@ struct HudRect {
     }
 };
 
-enum class HudButton { Mute = 0, Reset, Pause, Camera, Count, None = Count };
-
 /// Where every HUD element sits for a given state and drawable size. build_hud draws into
 /// exactly these rects; tests check them for bounds and overlaps, main hit-tests clicks.
 struct HudLayout {
     float u{1};  ///< HUD logical pixel size
     float m{8};  ///< outer margin
-    HudRect score, telemetry, status, chassis, tach, help, banner, pause;
+    HudRect score, telemetry, status, tach, help, banner, pause;
+    HudRect chassis;  ///< load and G indicators inside the instrument cluster
     HudRect slip;  ///< signed slip gauge inside the score plate
-    std::array<HudRect, static_cast<std::size_t>(HudButton::Count)> buttons{};
-    std::vector<std::string> help_lines;
+    std::array<HudRect, 4> buttons{};  ///< Mute through Camera, in display order
     std::string banner_title, banner_line;
     Rgba banner_colour{1, 1, 1, 1};
     float banner_scale{1};      ///< title em size in drawable pixels
     float banner_line_scale{1}; ///< detail em size in drawable pixels
-    bool status_compact{false}; ///< level name folded onto the camera line (short windows)
+    bool status_compact{false}; ///< combined course and camera on short windows
     /// Every element that must not overlap another (the pause panel is a modal overlay).
     std::vector<HudRect> panels() const;
 };
@@ -136,9 +137,6 @@ public:
                      float u0, float v0, float u1, float v1, float u2, float v2, Rgba c, float mode);
     void rect(float x, float y, float w, float h, Rgba c);
     void rect_material(float x, float y, float w, float h, Rgba c, float tile_px);
-    /// Axis-aligned rectangle with the top-right and bottom-left corners chamfered.
-    void cut_rect(float x, float y, float w, float h, float cut, Rgba c);
-    void cut_rect_material(float x, float y, float w, float h, float cut, Rgba c, float tile_px);
     void line(float x0, float y0, float x1, float y1, float thickness, Rgba c);
     /// Draws text with SDF glyphs; `px` is the em height in drawable pixels and `y` is the em-box
     /// top. Returns the drawn width in pixels.
@@ -191,7 +189,9 @@ private:
         bool controller{false};
         bool manual{false};
         bool handbrake{false};
-        int physics_hz{0};
+        double redline{0};
+        double rpm_max{0};
+        HudButton hovered{HudButton::None};
         std::string camera_name;
         std::string level_name;
         std::string floor_code;
@@ -216,13 +216,11 @@ private:
     std::size_t static_line_end_{0};
     std::size_t last_frame_verts_{0};
     std::uint64_t static_revision_{0};
-    float cached_fps_y_{0.0f};
-    float cached_score_x_{0.0f};
 };
 
 /// UI scale for a drawable of w x h pixels: logical pixel size that keeps the HUD legible
 /// on a 1x display, unchanged in physical size on Retina, and inside narrow windows.
-int hud_scale(std::uint32_t w, std::uint32_t h);
+float hud_scale(std::uint32_t w, std::uint32_t h);
 
 HudLayout hud_layout(const HudState& s, std::uint32_t w, std::uint32_t h);
 

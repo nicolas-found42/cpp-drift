@@ -201,6 +201,12 @@ if(DRIFT_BUILD_GAME)
     target_include_directories(rx7drift PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/game")
     target_link_libraries(rx7drift PRIVATE drift_physics)
     if(EMSCRIPTEN)
+        # Mirror the packaged start screen when opening the raw browser build.
+        foreach(asset hub/hub.css hub/rotor.svg hub/wordmark.svg hub/start.webp
+                      game/assets/fonts/noto-sans-condensed-NotoSans-CondensedSemiBold.ttf
+                      game/assets/fonts/noto-sans-condensed-OFL.txt)
+            configure_file("${asset}" "${CMAKE_CURRENT_BINARY_DIR}/bin/${asset}" COPYONLY)
+        endforeach()
         target_compile_options(rx7drift PRIVATE -sUSE_SDL=2 -fexceptions)
         target_link_options(rx7drift PRIVATE -sUSE_SDL=2 -fexceptions
             -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sASYNCIFY=1

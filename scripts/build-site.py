@@ -98,7 +98,7 @@ def render_document(parser, source, pages, files, revision):
         <a href="{home}#quick-start">Quick start</a>
         <a href="{home}#learn">Learn</a>
         <a href="{home}#guides">Guides</a>
-        <a href="{home}#reference">Reference</a>
+        <a href="{home}#reference">Controls</a>
         <a href="{play}">Play RX-7 Drift</a>
       </nav>
     </div>
@@ -127,6 +127,8 @@ class PageLinks(HTMLParser):
                 raise ValueError(f"{self.path.name} has duplicate anchor {identifier}")
             self.ids.add(identifier)
         self.links.extend(values[name] for name in ("href", "src") if values.get(name))
+        if tag == "input" and values.get("name") == "floor":
+            self.links.append(values["value"])
 
 
 def validate_site(directory, include_archive):
@@ -157,7 +159,11 @@ def build(game, out, revision):
     index = ROOT / "index.html"
     pages = {source: source.relative_to(ROOT).with_suffix(".html") for source in documents}
     pages[index] = Path("index.html")
-    files = {Path("hub/hub.css"), Path("hub/rx7-b2.webp")}
+    files = {Path("hub") / name for name in (
+        "hub.css", "rx7-b2.webp", "start.webp", "rotor.svg", "wordmark.svg",
+    )}
+    files.update(path.relative_to(ROOT) for path in (ROOT / "hub/floors").glob("*.webp"))
+    files.update(path.relative_to(ROOT) for path in (ROOT / "game/assets/fonts").glob("noto-sans-condensed-*"))
     parser = MarkdownIt("commonmark", {"html": False}).enable("table")
     out.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".docs-", dir=out.parent) as tmp:
@@ -170,7 +176,7 @@ def build(game, out, revision):
 
         homepage = re.sub(r'href="([^"]+)"', lambda match: f'href="{escape(rewrite_link(match[1], index, pages, files, revision), quote=True)}"',
                           index.read_text(encoding="utf8"))
-        offline_home = re.sub(r' <a [^>]*data-offline-download[^>]*>[^<]*</a>\.', "", homepage)
+        offline_home = re.sub(r' <a [^>]*data-offline-download[^>]*>.*?</a>', "", homepage)
         (stage / "index.html").write_text(offline_home, encoding="utf8")
         for file in files:
             (stage / file).parent.mkdir(parents=True, exist_ok=True)

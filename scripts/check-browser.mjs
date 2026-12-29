@@ -100,6 +100,18 @@ try {
         'The site has no bundled game link');
     await until(() => evaluate("getComputedStyle(document.querySelector('.hero')).display === 'grid'"),
         'The home page stylesheet did not load');
+    const previews = await evaluate("Array.from(document.querySelectorAll('.floor-picker input'), el => el.value)");
+    assert.equal(new Set(previews).size, 7, 'Expected a distinct picture for each garage floor');
+    await evaluate("document.querySelector('.floor-picker input:checked').focus()");
+    for (const source of previews) {
+        await until(() => evaluate(`(() => {
+            const photo = document.getElementById('course-photo');
+            return document.activeElement.value === ${JSON.stringify(source)} && photo.complete &&
+                photo.naturalWidth > 0 && photo.currentSrc.endsWith('/' + document.activeElement.value);
+        })()`), 'Keyboard preview failed for ' + source);
+        await key('keyDown', 'ArrowRight', 'ArrowRight', 39);
+        await key('keyUp', 'ArrowRight', 'ArrowRight', 39);
+    }
     const guide = await evaluate("document.querySelector('a[href=\"docs/BUILDING.html\"]').href");
     await call('Page.navigate', { url: guide });
     await until(() => evaluate("document.querySelector('main h1')?.textContent === 'Building RX-7 Drift'"),
@@ -129,7 +141,7 @@ try {
     }, 'The course switch did not draw a new scene');
     assert.equal(await evaluate("document.getElementById('entry').hidden"), true, 'The browser surfaced a game error');
     assert.deepEqual(errors, []);
-    console.log(`Verified rendered docs, embedded WebAssembly, throttle and course switching from ${url.href}`);
+    console.log(`Verified seven floor previews, rendered docs, embedded WebAssembly, throttle and course switching from ${url.href}`);
 } finally {
     ws?.close();
     child.kill();

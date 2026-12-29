@@ -108,7 +108,8 @@ out vec2 v_uv;
 out float v_mode;
 void main() {
     gl_Position = vec4(a_position / viewport * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0);
-    v_color = a_color;
+    // The UI palette uses display colours. Match Metal before linear blending.
+    v_color = vec4(pow(a_color.rgb, vec3(2.2)), a_color.a);
     v_uv = a_uv;
     v_mode = a_mode;
 }
@@ -125,8 +126,11 @@ void main() {
     vec4 col = v_color;
     if (v_mode < 0.5) {
         float d = texture(hud_atlas, v_uv).a;
-        float fw = max(fwidth(d), 1e-4);
-        col.a *= smoothstep(0.5 - fw * 0.75, 0.5 + fw * 0.75, d);
+        // SDF range is 9 atlas texels. Differentiating coverage itself loses
+        // thin strokes when both sample points land on the same side.
+        vec2 texels = fwidth(v_uv) * vec2(textureSize(hud_atlas, 0));
+        float fw = clamp(max(texels.x, texels.y) / 9.0, 0.001, 1.0);
+        col.a *= clamp((d - 0.5) / fw + 0.5, 0.0, 1.0);
     } else {
         vec2 uv = material_rect.xy + fract(v_uv) * material_rect.zw;
         col.rgb *= texture(hud_atlas, uv).rgb;
