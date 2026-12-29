@@ -329,6 +329,8 @@ def detect_terminal_graphics(fd: int, forced: str = "auto") -> tuple[str, str]:
         "sixel": "Sixel",
         "halfblock": "Half-block",
     }
+    if forced_norm == "sixel":
+        return ("halfblock", labels["halfblock"])
     if forced_norm in labels and forced_norm != "auto":
         return (forced_norm, labels[forced_norm])
 
@@ -389,10 +391,8 @@ def detect_terminal_graphics(fd: int, forced: str = "auto") -> tuple[str, str]:
     if "iterm" in tp or "iterm" in lct or "wezterm" in tp:
         return ("iterm2", labels["iterm2"])
 
-    # 3. Sixel fallback if DA1 advertised attribute 4
-    if da1_has_sixel:
-        return ("sixel", labels["sixel"])
-
+    # 3. Sixel is not yet encoded in DroneVideoEngine; fall back cleanly to half-block.
+    _ = da1_has_sixel
     return ("halfblock", labels["halfblock"])
 
 
@@ -1635,7 +1635,7 @@ class HudState:
             # Clean loop restart (never interpolate across restart)
             self.restart_replay()
             return
-        self.play_t = min(max_t, next_t)
+        self.play_t = next_t
 
         if not self.reduced_motion:
             self.chevron_t += dt
