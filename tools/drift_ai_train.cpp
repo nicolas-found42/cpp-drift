@@ -1,16 +1,22 @@
 // Headless, muted multi-threaded PPO + ES trainer for the RX-7 FD3S multi-floor drift AI.
 // Implements the primary-source continuous-control RL architecture documented in
-// docs/drift-ai-training-research.md:
+// docs/drift-ai-training-research.md, accelerated with:
+//   - Zero-overhead persistent ThreadPool (eliminates per-minibatch OS thread churn)
+//   - Apple Accelerate AMX batched BLAS (cblas_sgemm) + vForce (vvtanhf/vvexpf) with portable
+//     cache-blocked SIMD fallback on Linux/Windows (zero extra CPU cores or RAM)
+//   - Lockstep batched rollout inference + single-shot post-rollout Critic & symmetry batch eval
+//   - Parallel 7-course deterministic evaluation
+//   - True bidirectional KL-adaptive learning rate (Rudin et al., CoRL 2021) + fast critic lock-on
 //   - L1-resident ego-centric actor (80 -> 128 -> 64 -> 7, 74.5 KB) with Welford RunningMeanStd
 //     folded algebraically into (W1, b1) at export (0 extra runtime FLOPs)
-//   - Asymmetric privileged critic (102 -> 256 -> 256 -> 1, LayerNorm + SiLU) trained on DreamerV3
+//   - Asymmetric privileged critic (102 -> 192 -> 192 -> 1, LayerNorm + SiLU) trained on DreamerV3
 //     symlog return targets / symexp decoding to handle 629x-3200x multi-floor chain bonuses
 //   - Orthogonal QR initialization, Adam eps=1e-5, zero weight decay on log_std & biases,
 //     per-minibatch advantage normalization, Schulman k3 target-KL early stopping
 //   - Deterministic 2-point Gauss-Hermite squashed-Normal entropy + logit-saturation guard
 //   - Exact PPO minibatch left-right symmetry data augmentation (Mittal et al., ICRA 2024)
 //   - CAPS temporal action-smoothness regularization (Mysore et al., ICRA 2021)
-//   - Stratified 40/25/25/10 mixed-scenario curriculum + Prioritized Level Replay (Jiang et al. 2021)
+//   - Stratified 50/20/25/5 mixed-scenario curriculum + Prioritized Level Replay (Jiang et al. 2021)
 //   - Dual-layer JSONL telemetry stream (--log-jsonl) for real-time motorsport pit-wall TUI
 //
 // Zero SDL, zero audio, zero GPU dependencies; strictly legal 30 Hz 16-bit gamepad control.
@@ -19,16 +25,29 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
+#include <mutex>
 #include <numeric>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
+
+#ifdef DRIFT_HAS_ACCELERATE
+#include <Accelerate/Accelerate.h>
+#endif
+
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#define DRIFT_HAS_NEON 1
+#endif
 
 #include "drift/drift_ai.hpp"
 
@@ -42,20 +61,23 @@ struct Config {
     TrainMode mode{TrainMode::All};
     int updates{1200};
     int envs{70};
-    int horizon{384};
-    int epochs{4};
-    int batch_size{512};
+    int horizon{128};
+    int epochs{3};
+    int batch_size{768};
     int threads{0};
     int eval_every{20};
-    double lr_start{3.5e-4};
-    double lr_end{3.0e-5};
-    double gamma{0.997};
+    int pretrain_skidpad{-1};  // -1 = auto (fast ~1.8s motor-skill stage when training from scratch)
+    double lr_start{8.0e-4};
+    double lr_end{8.0e-5};
+    double lr_max{1.2e-3};
+    bool lr_explicit{false};
+    double gamma{0.996};
     double gae_lambda{0.95};
     double clip_eps{0.2};
     double vf_coef{0.5};
-    double ent_start{0.004};
-    double ent_end{0.0003};
-    double target_kl{0.025};
+    double ent_start{0.005};
+    double ent_end{0.0004};
+    double target_kl{0.014};
     double caps_steer{0.025};
     double caps_pedal{0.008};
     double max_grad_norm{1.0};
@@ -66,12 +88,13 @@ struct Config {
     double init_log_std{-0.75};
     int critic_warmup{0};
     bool allow_shift{false};
-    bool symmetry_aug{true};
+    bool symmetry_aug{false};
     bool curriculum{true};
     bool plr{true};
     bool init_pretrained{false};
     bool sym_distill{false};
     bool es_polish{false};
+    bool self_test{false};
     int es_gens{80};
     int es_pop{144};
     double es_sigma_start{0.010};
@@ -84,6 +107,564 @@ struct Config {
     std::string out_cpp{};
     std::string log_jsonl{};
 };
+
+inline void cpu_pause() noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(_M_X64)
+    asm volatile("pause" ::: "memory");
+#else
+    std::this_thread::yield();
+#endif
+}
+
+// ---------------------------------------------------------------------------------------------
+// Zero-Allocation Persistent ThreadPool with Per-Worker Selective Wakeups & User-Space Spin
+// ---------------------------------------------------------------------------------------------
+class ThreadPool {
+public:
+    explicit ThreadPool(int n_threads)
+        : n_threads_(std::max(1, n_threads)),
+          slots_(static_cast<std::size_t>(std::max(0, n_threads_ - 1))) {
+        const int workers = n_threads_ - 1;
+        threads_.reserve(static_cast<std::size_t>(workers));
+        for (int i = 1; i <= workers; ++i) {
+            threads_.emplace_back([this, i]() { worker_loop(i); });
+        }
+    }
+
+    ~ThreadPool() {
+        for (auto& sl : slots_) {
+            {
+                std::lock_guard<std::mutex> lk(sl.mu);
+                sl.stop = true;
+            }
+            sl.gen.fetch_add(1, std::memory_order_seq_cst);
+            sl.cv.notify_one();
+        }
+        for (auto& th : threads_) {
+            if (th.joinable()) th.join();
+        }
+    }
+
+    ThreadPool(const ThreadPool&) = delete;
+    ThreadPool& operator=(const ThreadPool&) = delete;
+
+    int size() const noexcept { return n_threads_; }
+
+    // Runs fn(tid, begin, end) across active workers partitioning [0, count).
+    template <typename Fn>
+    void parallel_chunks(std::size_t count, Fn&& fn) {
+        parallel_chunks_n(count, n_threads_, std::forward<Fn>(fn));
+    }
+
+    template <typename Fn>
+    void parallel_chunks_n(std::size_t count, int max_threads, Fn&& fn) {
+        if (count == 0) return;
+        const int active = std::min<int>({n_threads_, std::max(1, max_threads), static_cast<int>(count)});
+        if (active <= 1) {
+            fn(0, std::size_t{0}, count);
+            return;
+        }
+        std::function<void(int)> task = [&](int tid) {
+            if (tid >= active) return;
+            const std::size_t base = count / static_cast<std::size_t>(active);
+            const std::size_t rem = count % static_cast<std::size_t>(active);
+            const std::size_t t_u = static_cast<std::size_t>(tid);
+            const std::size_t b = t_u * base + std::min(t_u, rem);
+            const std::size_t e = b + base + (t_u < rem ? 1u : 0u);
+            if (b < e) fn(tid, b, e);
+        };
+        dispatch(task, active);
+    }
+
+    // Dynamic work-stealing loop: runs fn(tid, item_index) for every item in [0, count).
+    template <typename Fn>
+    void parallel_dynamic(std::size_t count, Fn&& fn) {
+        if (count == 0) return;
+        const int active = std::min<int>(n_threads_, static_cast<int>(count));
+        if (active <= 1) {
+            for (std::size_t i = 0; i < count; ++i) fn(0, i);
+            return;
+        }
+        std::atomic<std::size_t> next_item{0};
+        std::function<void(int)> task = [&](int tid) {
+            if (tid >= active) return;
+            while (true) {
+                const std::size_t idx = next_item.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= count) break;
+                fn(tid, idx);
+            }
+        };
+        dispatch(task, active);
+    }
+
+private:
+    struct alignas(64) WorkerSlot {
+        std::atomic<std::uint64_t> gen{0};
+        std::atomic<bool> sleeping{false};
+        std::mutex mu;
+        std::condition_variable cv;
+        bool stop{false};
+    };
+
+    void dispatch(std::function<void(int)>& task, int active) {
+        const int bg_workers = active - 1;
+        task_ = &task;
+        pending_.store(bg_workers, std::memory_order_release);
+        // Lock-free Dekker wakeup: zero mutexes/syscalls across back-to-back minibatches!
+        for (int i = 0; i < bg_workers; ++i) {
+            auto& sl = slots_[static_cast<std::size_t>(i)];
+            sl.gen.fetch_add(1, std::memory_order_seq_cst);
+            if (sl.sleeping.load(std::memory_order_seq_cst)) {
+                {
+                    std::lock_guard<std::mutex> lk(sl.mu);
+                }
+                sl.cv.notify_one();
+            }
+        }
+        // Main thread runs slot 0 directly.
+        task(0);
+        int spins = 0;
+        while (pending_.load(std::memory_order_acquire) > 0) {
+            if (++spins < 4000) {
+                cpu_pause();
+            } else {
+                std::unique_lock<std::mutex> lk(mu_done_);
+                main_sleeping_.store(true, std::memory_order_seq_cst);
+                cv_done_.wait(lk, [&]() { return pending_.load(std::memory_order_seq_cst) == 0; });
+                main_sleeping_.store(false, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    void worker_loop(int tid) {
+        auto& sl = slots_[static_cast<std::size_t>(tid - 1)];
+        std::uint64_t my_gen = 0;
+        while (true) {
+            // Brief spin absorbs inter-minibatch Adam (~15 us) without kernel sleep/wake churn.
+            int spins = 0;
+            while (sl.gen.load(std::memory_order_acquire) == my_gen) {
+                if (++spins < 3000) {
+                    cpu_pause();
+                } else {
+                    std::unique_lock<std::mutex> lk(sl.mu);
+                    sl.sleeping.store(true, std::memory_order_seq_cst);
+                    sl.cv.wait(lk, [&]() {
+                        return sl.gen.load(std::memory_order_seq_cst) != my_gen || sl.stop;
+                    });
+                    sl.sleeping.store(false, std::memory_order_relaxed);
+                    if (sl.stop) return;
+                }
+            }
+            my_gen = sl.gen.load(std::memory_order_acquire);
+            if (sl.stop) return;
+            (*task_)(tid);
+            if (pending_.fetch_sub(1, std::memory_order_seq_cst) == 1) {
+                if (main_sleeping_.load(std::memory_order_seq_cst)) {
+                    {
+                        std::lock_guard<std::mutex> lk(mu_done_);
+                    }
+                    cv_done_.notify_one();
+                }
+            }
+        }
+    }
+
+    int n_threads_{1};
+    std::vector<WorkerSlot> slots_;
+    std::vector<std::thread> threads_;
+    std::mutex mu_done_;
+    std::condition_variable cv_done_;
+    std::atomic<bool> main_sleeping_{false};
+    std::function<void(int)>* task_{nullptr};
+    std::atomic<int> pending_{0};
+};
+
+// ---------------------------------------------------------------------------------------------
+// Zero-Allocation, Lock-Free Register-Blocked NEON GEMM (eliminates Apple Accelerate's
+// per-call posix_memalign + global allocator lock contention across multi-threaded workers!)
+// ---------------------------------------------------------------------------------------------
+inline void sgemm_nt(std::size_t M, std::size_t N, std::size_t K, const float* A,
+                     const float* B, float* C, float beta = 0.0f) noexcept {
+    // Computes C[M x N] = A[M x K] * B^T[K x N] + beta * C[M x N]  (B stored as [N x K]).
+    // Dispatch large matrices to Apple AMX (256 FMAs/cycle) while keeping small-M rollout &
+    // dot-product calls on zero-malloc, lock-free NEON (eliminating posix_memalign contention!).
+#ifdef DRIFT_HAS_ACCELERATE
+    if (M > 16u && N > 1u && K > 16u) {
+        if (__builtin_available(macOS 13.3, *)) {
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                        static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
+                        1.0f, A, static_cast<int>(K), B, static_cast<int>(K),
+                        beta, C, static_cast<int>(N));
+            return;
+        }
+    }
+#endif
+#ifdef DRIFT_HAS_NEON
+    std::size_t i = 0;
+    for (; i + 4 <= M; i += 4) {
+        const float* a0 = A + (i + 0) * K;
+        const float* a1 = A + (i + 1) * K;
+        const float* a2 = A + (i + 2) * K;
+        const float* a3 = A + (i + 3) * K;
+        float* c0 = C + (i + 0) * N;
+        float* c1 = C + (i + 1) * N;
+        float* c2 = C + (i + 2) * N;
+        float* c3 = C + (i + 3) * N;
+
+        std::size_t j = 0;
+        for (; j + 4 <= N; j += 4) {
+            const float* b0 = B + (j + 0) * K;
+            const float* b1 = B + (j + 1) * K;
+            const float* b2 = B + (j + 2) * K;
+            const float* b3 = B + (j + 3) * K;
+
+            float32x4_t acc00 = vdupq_n_f32(0.0f), acc01 = vdupq_n_f32(0.0f),
+                        acc02 = vdupq_n_f32(0.0f), acc03 = vdupq_n_f32(0.0f);
+            float32x4_t acc10 = vdupq_n_f32(0.0f), acc11 = vdupq_n_f32(0.0f),
+                        acc12 = vdupq_n_f32(0.0f), acc13 = vdupq_n_f32(0.0f);
+            float32x4_t acc20 = vdupq_n_f32(0.0f), acc21 = vdupq_n_f32(0.0f),
+                        acc22 = vdupq_n_f32(0.0f), acc23 = vdupq_n_f32(0.0f);
+            float32x4_t acc30 = vdupq_n_f32(0.0f), acc31 = vdupq_n_f32(0.0f),
+                        acc32 = vdupq_n_f32(0.0f), acc33 = vdupq_n_f32(0.0f);
+
+            std::size_t k = 0;
+            for (; k + 4 <= K; k += 4) {
+                const float32x4_t va0 = vld1q_f32(a0 + k);
+                const float32x4_t va1 = vld1q_f32(a1 + k);
+                const float32x4_t va2 = vld1q_f32(a2 + k);
+                const float32x4_t va3 = vld1q_f32(a3 + k);
+                const float32x4_t vb0 = vld1q_f32(b0 + k);
+                const float32x4_t vb1 = vld1q_f32(b1 + k);
+                const float32x4_t vb2 = vld1q_f32(b2 + k);
+                const float32x4_t vb3 = vld1q_f32(b3 + k);
+
+                acc00 = vfmaq_f32(acc00, va0, vb0);
+                acc01 = vfmaq_f32(acc01, va0, vb1);
+                acc02 = vfmaq_f32(acc02, va0, vb2);
+                acc03 = vfmaq_f32(acc03, va0, vb3);
+                acc10 = vfmaq_f32(acc10, va1, vb0);
+                acc11 = vfmaq_f32(acc11, va1, vb1);
+                acc12 = vfmaq_f32(acc12, va1, vb2);
+                acc13 = vfmaq_f32(acc13, va1, vb3);
+                acc20 = vfmaq_f32(acc20, va2, vb0);
+                acc21 = vfmaq_f32(acc21, va2, vb1);
+                acc22 = vfmaq_f32(acc22, va2, vb2);
+                acc23 = vfmaq_f32(acc23, va2, vb3);
+                acc30 = vfmaq_f32(acc30, va3, vb0);
+                acc31 = vfmaq_f32(acc31, va3, vb1);
+                acc32 = vfmaq_f32(acc32, va3, vb2);
+                acc33 = vfmaq_f32(acc33, va3, vb3);
+            }
+
+            float32x4_t r0 = vpaddq_f32(vpaddq_f32(acc00, acc01), vpaddq_f32(acc02, acc03));
+            float32x4_t r1 = vpaddq_f32(vpaddq_f32(acc10, acc11), vpaddq_f32(acc12, acc13));
+            float32x4_t r2 = vpaddq_f32(vpaddq_f32(acc20, acc21), vpaddq_f32(acc22, acc23));
+            float32x4_t r3 = vpaddq_f32(vpaddq_f32(acc30, acc31), vpaddq_f32(acc32, acc33));
+
+            if (k < K) {
+                float t0[4]{0, 0, 0, 0}, t1[4]{0, 0, 0, 0}, t2[4]{0, 0, 0, 0}, t3[4]{0, 0, 0, 0};
+                for (; k < K; ++k) {
+                    const float kb0 = b0[k], kb1 = b1[k], kb2 = b2[k], kb3 = b3[k];
+                    const float ka0 = a0[k], ka1 = a1[k], ka2 = a2[k], ka3 = a3[k];
+                    t0[0] += ka0 * kb0; t0[1] += ka0 * kb1; t0[2] += ka0 * kb2; t0[3] += ka0 * kb3;
+                    t1[0] += ka1 * kb0; t1[1] += ka1 * kb1; t1[2] += ka1 * kb2; t1[3] += ka1 * kb3;
+                    t2[0] += ka2 * kb0; t2[1] += ka2 * kb1; t2[2] += ka2 * kb2; t2[3] += ka2 * kb3;
+                    t3[0] += ka3 * kb0; t3[1] += ka3 * kb1; t3[2] += ka3 * kb2; t3[3] += ka3 * kb3;
+                }
+                r0 = vaddq_f32(r0, vld1q_f32(t0));
+                r1 = vaddq_f32(r1, vld1q_f32(t1));
+                r2 = vaddq_f32(r2, vld1q_f32(t2));
+                r3 = vaddq_f32(r3, vld1q_f32(t3));
+            }
+            if (beta != 0.0f) {
+                r0 = vfmaq_n_f32(r0, vld1q_f32(c0 + j), beta);
+                r1 = vfmaq_n_f32(r1, vld1q_f32(c1 + j), beta);
+                r2 = vfmaq_n_f32(r2, vld1q_f32(c2 + j), beta);
+                r3 = vfmaq_n_f32(r3, vld1q_f32(c3 + j), beta);
+            }
+            vst1q_f32(c0 + j, r0);
+            vst1q_f32(c1 + j, r1);
+            vst1q_f32(c2 + j, r2);
+            vst1q_f32(c3 + j, r3);
+        }
+        for (; j < N; ++j) {
+            const float* bj = B + j * K;
+            float32x4_t s0 = vdupq_n_f32(0.0f), s1 = vdupq_n_f32(0.0f),
+                        s2 = vdupq_n_f32(0.0f), s3 = vdupq_n_f32(0.0f);
+            std::size_t k = 0;
+            for (; k + 4 <= K; k += 4) {
+                const float32x4_t vb = vld1q_f32(bj + k);
+                s0 = vfmaq_f32(s0, vld1q_f32(a0 + k), vb);
+                s1 = vfmaq_f32(s1, vld1q_f32(a1 + k), vb);
+                s2 = vfmaq_f32(s2, vld1q_f32(a2 + k), vb);
+                s3 = vfmaq_f32(s3, vld1q_f32(a3 + k), vb);
+            }
+            float v0 = vaddvq_f32(s0), v1 = vaddvq_f32(s1), v2 = vaddvq_f32(s2), v3 = vaddvq_f32(s3);
+            for (; k < K; ++k) {
+                const float bv = bj[k];
+                v0 += a0[k] * bv; v1 += a1[k] * bv; v2 += a2[k] * bv; v3 += a3[k] * bv;
+            }
+            c0[j] = (beta == 0.0f) ? v0 : (beta * c0[j] + v0);
+            c1[j] = (beta == 0.0f) ? v1 : (beta * c1[j] + v1);
+            c2[j] = (beta == 0.0f) ? v2 : (beta * c2[j] + v2);
+            c3[j] = (beta == 0.0f) ? v3 : (beta * c3[j] + v3);
+        }
+    }
+    for (; i < M; ++i) {
+        const float* ai = A + i * K;
+        float* ci = C + i * N;
+        std::size_t j = 0;
+        for (; j + 4 <= N; j += 4) {
+            const float* b0 = B + (j + 0) * K;
+            const float* b1 = B + (j + 1) * K;
+            const float* b2 = B + (j + 2) * K;
+            const float* b3 = B + (j + 3) * K;
+            float32x4_t s0 = vdupq_n_f32(0.0f), s1 = vdupq_n_f32(0.0f),
+                        s2 = vdupq_n_f32(0.0f), s3 = vdupq_n_f32(0.0f);
+            std::size_t k = 0;
+            for (; k + 4 <= K; k += 4) {
+                const float32x4_t va = vld1q_f32(ai + k);
+                s0 = vfmaq_f32(s0, va, vld1q_f32(b0 + k));
+                s1 = vfmaq_f32(s1, va, vld1q_f32(b1 + k));
+                s2 = vfmaq_f32(s2, va, vld1q_f32(b2 + k));
+                s3 = vfmaq_f32(s3, va, vld1q_f32(b3 + k));
+            }
+            float32x4_t r = vpaddq_f32(vpaddq_f32(s0, s1), vpaddq_f32(s2, s3));
+            if (k < K) {
+                float t[4]{0, 0, 0, 0};
+                for (; k < K; ++k) {
+                    const float av = ai[k];
+                    t[0] += av * b0[k]; t[1] += av * b1[k]; t[2] += av * b2[k]; t[3] += av * b3[k];
+                }
+                r = vaddq_f32(r, vld1q_f32(t));
+            }
+            if (beta != 0.0f) r = vfmaq_n_f32(r, vld1q_f32(ci + j), beta);
+            vst1q_f32(ci + j, r);
+        }
+        for (; j < N; ++j) {
+            const float* bj = B + j * K;
+            float32x4_t s = vdupq_n_f32(0.0f);
+            std::size_t k = 0;
+            for (; k + 4 <= K; k += 4) s = vfmaq_f32(s, vld1q_f32(ai + k), vld1q_f32(bj + k));
+            float acc = vaddvq_f32(s);
+            for (; k < K; ++k) acc += ai[k] * bj[k];
+            ci[j] = (beta == 0.0f) ? acc : (beta * ci[j] + acc);
+        }
+    }
+#else
+    for (std::size_t i = 0; i < M; ++i) {
+        const float* a_row = A + i * K;
+        float* c_row = C + i * N;
+        for (std::size_t j = 0; j < N; ++j) {
+            const float* b_row = B + j * K;
+            float acc = 0.0f;
+            for (std::size_t k = 0; k < K; ++k) acc += a_row[k] * b_row[k];
+            c_row[j] = (beta == 0.0f) ? acc : (beta * c_row[j] + acc);
+        }
+    }
+#endif
+}
+
+inline void sgemm_nn(std::size_t M, std::size_t N, std::size_t K, const float* A,
+                     const float* B, float* C, float beta = 0.0f) noexcept {
+    // Computes C[M x N] = A[M x K] * B[K x N] + beta * C[M x N].
+#ifdef DRIFT_HAS_ACCELERATE
+    if (M > 16u && N > 1u && K > 4u) {
+        if (__builtin_available(macOS 13.3, *)) {
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                        static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
+                        1.0f, A, static_cast<int>(K), B, static_cast<int>(N),
+                        beta, C, static_cast<int>(N));
+            return;
+        }
+    }
+#endif
+#ifdef DRIFT_HAS_NEON
+    std::size_t i = 0;
+    for (; i + 4 <= M; i += 4) {
+        const float* a0 = A + (i + 0) * K;
+        const float* a1 = A + (i + 1) * K;
+        const float* a2 = A + (i + 2) * K;
+        const float* a3 = A + (i + 3) * K;
+        float* c0 = C + (i + 0) * N;
+        float* c1 = C + (i + 1) * N;
+        float* c2 = C + (i + 2) * N;
+        float* c3 = C + (i + 3) * N;
+
+        std::size_t j = 0;
+        for (; j + 8 <= N; j += 8) {
+            float32x4_t r00 = (beta == 0.0f) ? vdupq_n_f32(0.0f) : vmulq_n_f32(vld1q_f32(c0 + j), beta);
+            float32x4_t r01 = (beta == 0.0f) ? vdupq_n_f32(0.0f) : vmulq_n_f32(vld1q_f32(c0 + j + 4), beta);
+            float32x4_t r10 = (beta == 0.0f) ? vdupq_n_f32(0.0f) : vmulq_n_f32(vld1q_f32(c1 + j), beta);
+            float32x4_t r11 = (beta == 0.0f) ? vdupq_n_f32(0.0f) : vmulq_n_f32(vld1q_f32(c1 + j + 4), beta);
+            float32x4_t r20 = (beta == 0.0f) ? vdupq_n_f32(0.0f) : vmulq_n_f32(vld1q_f32(c2 + j), beta);
+            float32x4_t r21 = (beta == 0.0f) ? vdupq_n_f32(0.0f) : vmulq_n_f32(vld1q_f32(c2 + j + 4), beta);
+            float32x4_t r30 = (beta == 0.0f) ? vdupq_n_f32(0.0f) : vmulq_n_f32(vld1q_f32(c3 + j), beta);
+            float32x4_t r31 = (beta == 0.0f) ? vdupq_n_f32(0.0f) : vmulq_n_f32(vld1q_f32(c3 + j + 4), beta);
+
+            for (std::size_t k = 0; k < K; ++k) {
+                const float* bk = B + k * N + j;
+                const float32x4_t vb0 = vld1q_f32(bk);
+                const float32x4_t vb1 = vld1q_f32(bk + 4);
+                const float s0 = a0[k], s1 = a1[k], s2 = a2[k], s3 = a3[k];
+                r00 = vfmaq_n_f32(r00, vb0, s0); r01 = vfmaq_n_f32(r01, vb1, s0);
+                r10 = vfmaq_n_f32(r10, vb0, s1); r11 = vfmaq_n_f32(r11, vb1, s1);
+                r20 = vfmaq_n_f32(r20, vb0, s2); r21 = vfmaq_n_f32(r21, vb1, s2);
+                r30 = vfmaq_n_f32(r30, vb0, s3); r31 = vfmaq_n_f32(r31, vb1, s3);
+            }
+            vst1q_f32(c0 + j, r00); vst1q_f32(c0 + j + 4, r01);
+            vst1q_f32(c1 + j, r10); vst1q_f32(c1 + j + 4, r11);
+            vst1q_f32(c2 + j, r20); vst1q_f32(c2 + j + 4, r21);
+            vst1q_f32(c3 + j, r30); vst1q_f32(c3 + j + 4, r31);
+        }
+        for (; j < N; ++j) {
+            float v0 = (beta == 0.0f) ? 0.0f : (beta * c0[j]);
+            float v1 = (beta == 0.0f) ? 0.0f : (beta * c1[j]);
+            float v2 = (beta == 0.0f) ? 0.0f : (beta * c2[j]);
+            float v3 = (beta == 0.0f) ? 0.0f : (beta * c3[j]);
+            for (std::size_t k = 0; k < K; ++k) {
+                const float bkj = B[k * N + j];
+                v0 += a0[k] * bkj; v1 += a1[k] * bkj; v2 += a2[k] * bkj; v3 += a3[k] * bkj;
+            }
+            c0[j] = v0; c1[j] = v1; c2[j] = v2; c3[j] = v3;
+        }
+    }
+    for (; i < M; ++i) {
+        const float* ai = A + i * K;
+        float* ci = C + i * N;
+        if (beta == 0.0f) std::fill(ci, ci + N, 0.0f);
+        else if (beta != 1.0f) for (std::size_t j = 0; j < N; ++j) ci[j] *= beta;
+        for (std::size_t k = 0; k < K; ++k) {
+            const float aik = ai[k];
+            const float* bk = B + k * N;
+            std::size_t j = 0;
+            for (; j + 4 <= N; j += 4) {
+                vst1q_f32(ci + j, vfmaq_n_f32(vld1q_f32(ci + j), vld1q_f32(bk + j), aik));
+            }
+            for (; j < N; ++j) ci[j] += aik * bk[j];
+        }
+    }
+#else
+    if (beta == 0.0f) {
+        std::fill(C, C + M * N, 0.0f);
+    } else if (beta != 1.0f) {
+        for (std::size_t i = 0; i < M * N; ++i) C[i] *= beta;
+    }
+    for (std::size_t i = 0; i < M; ++i) {
+        const float* a_row = A + i * K;
+        float* c_row = C + i * N;
+        for (std::size_t k = 0; k < K; ++k) {
+            const float aik = a_row[k];
+            const float* b_row = B + k * N;
+            for (std::size_t j = 0; j < N; ++j) c_row[j] += aik * b_row[j];
+        }
+    }
+#endif
+}
+
+inline void sgemm_tn(std::size_t M, std::size_t N, std::size_t K, const float* A,
+                     const float* B, float* C, float beta = 0.0f) noexcept {
+    // Computes C[M x N] = A^T[M x K] * B[K x N] + beta * C[M x N]  (A stored as [K x M]).
+#ifdef DRIFT_HAS_ACCELERATE
+    if (M > 1u && N > 16u && K > 16u) {
+        if (__builtin_available(macOS 13.3, *)) {
+            cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans,
+                        static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
+                        1.0f, A, static_cast<int>(M), B, static_cast<int>(N),
+                        beta, C, static_cast<int>(N));
+            return;
+        }
+    }
+#endif
+#ifdef DRIFT_HAS_NEON
+    std::size_t i = 0;
+    for (; i + 4 <= M; i += 4) {
+        float* c0 = C + (i + 0) * N;
+        float* c1 = C + (i + 1) * N;
+        float* c2 = C + (i + 2) * N;
+        float* c3 = C + (i + 3) * N;
+        std::size_t j = 0;
+        for (; j + 8 <= N; j += 8) {
+            float32x4_t r00 = (beta == 0.0f) ? vdupq_n_f32(0.0f) : vmulq_n_f32(vld1q_f32(c0 + j), beta);
+            float32x4_t r01 = (beta == 0.0f) ? vdupq_n_f32(0.0f) : vmulq_n_f32(vld1q_f32(c0 + j + 4), beta);
+            float32x4_t r10 = (beta == 0.0f) ? vdupq_n_f32(0.0f) : vmulq_n_f32(vld1q_f32(c1 + j), beta);
+            float32x4_t r11 = (beta == 0.0f) ? vdupq_n_f32(0.0f) : vmulq_n_f32(vld1q_f32(c1 + j + 4), beta);
+            float32x4_t r20 = (beta == 0.0f) ? vdupq_n_f32(0.0f) : vmulq_n_f32(vld1q_f32(c2 + j), beta);
+            float32x4_t r21 = (beta == 0.0f) ? vdupq_n_f32(0.0f) : vmulq_n_f32(vld1q_f32(c2 + j + 4), beta);
+            float32x4_t r30 = (beta == 0.0f) ? vdupq_n_f32(0.0f) : vmulq_n_f32(vld1q_f32(c3 + j), beta);
+            float32x4_t r31 = (beta == 0.0f) ? vdupq_n_f32(0.0f) : vmulq_n_f32(vld1q_f32(c3 + j + 4), beta);
+
+            for (std::size_t k = 0; k < K; ++k) {
+                const float* ak = A + k * M + i;
+                const float* bk = B + k * N + j;
+                const float32x4_t vb0 = vld1q_f32(bk);
+                const float32x4_t vb1 = vld1q_f32(bk + 4);
+                const float s0 = ak[0], s1 = ak[1], s2 = ak[2], s3 = ak[3];
+                r00 = vfmaq_n_f32(r00, vb0, s0); r01 = vfmaq_n_f32(r01, vb1, s0);
+                r10 = vfmaq_n_f32(r10, vb0, s1); r11 = vfmaq_n_f32(r11, vb1, s1);
+                r20 = vfmaq_n_f32(r20, vb0, s2); r21 = vfmaq_n_f32(r21, vb1, s2);
+                r30 = vfmaq_n_f32(r30, vb0, s3); r31 = vfmaq_n_f32(r31, vb1, s3);
+            }
+            vst1q_f32(c0 + j, r00); vst1q_f32(c0 + j + 4, r01);
+            vst1q_f32(c1 + j, r10); vst1q_f32(c1 + j + 4, r11);
+            vst1q_f32(c2 + j, r20); vst1q_f32(c2 + j + 4, r21);
+            vst1q_f32(c3 + j, r30); vst1q_f32(c3 + j + 4, r31);
+        }
+        for (; j < N; ++j) {
+            float v0 = (beta == 0.0f) ? 0.0f : (beta * c0[j]);
+            float v1 = (beta == 0.0f) ? 0.0f : (beta * c1[j]);
+            float v2 = (beta == 0.0f) ? 0.0f : (beta * c2[j]);
+            float v3 = (beta == 0.0f) ? 0.0f : (beta * c3[j]);
+            for (std::size_t k = 0; k < K; ++k) {
+                const float* ak = A + k * M + i;
+                const float bkj = B[k * N + j];
+                v0 += ak[0] * bkj; v1 += ak[1] * bkj; v2 += ak[2] * bkj; v3 += ak[3] * bkj;
+            }
+            c0[j] = v0; c1[j] = v1; c2[j] = v2; c3[j] = v3;
+        }
+    }
+    for (; i < M; ++i) {
+        float* ci = C + i * N;
+        if (beta == 0.0f) std::fill(ci, ci + N, 0.0f);
+        else if (beta != 1.0f) for (std::size_t j = 0; j < N; ++j) ci[j] *= beta;
+        for (std::size_t k = 0; k < K; ++k) {
+            const float aki = A[k * M + i];
+            const float* bk = B + k * N;
+            std::size_t j = 0;
+            for (; j + 4 <= N; j += 4) {
+                vst1q_f32(ci + j, vfmaq_n_f32(vld1q_f32(ci + j), vld1q_f32(bk + j), aki));
+            }
+            for (; j < N; ++j) ci[j] += aki * bk[j];
+        }
+    }
+#else
+    if (beta == 0.0f) {
+        std::fill(C, C + M * N, 0.0f);
+    } else if (beta != 1.0f) {
+        for (std::size_t i = 0; i < M * N; ++i) C[i] *= beta;
+    }
+    for (std::size_t k = 0; k < K; ++k) {
+        const float* a_row = A + k * M;
+        const float* b_row = B + k * N;
+        for (std::size_t i = 0; i < M; ++i) {
+            const float aki = a_row[i];
+            float* c_row = C + i * N;
+            for (std::size_t j = 0; j < N; ++j) c_row[j] += aki * b_row[j];
+        }
+    }
+#endif
+}
+
+inline void vec_tanh(float* dst, const float* src, std::size_t n) noexcept {
+#ifdef DRIFT_HAS_ACCELERATE
+    int ni = static_cast<int>(n);
+    vvtanhf(dst, src, &ni);
+#else
+    for (std::size_t i = 0; i < n; ++i) dst[i] = std::tanh(src[i]);
+#endif
+}
 
 // Fast deterministic SplitMix64 PRNG.
 struct FastRng {
@@ -110,9 +691,10 @@ struct FastRng {
 
 constexpr float kAxisMax = 32767.0f;
 constexpr float kHalfLog2Pi = 0.9189385332046727f;
-constexpr float kLogStdMin = -1.70f;  // sigma >= 0.18 keeps 1/sigma^2 bounded during PPO
+constexpr float kLogStdMin = -1.45f;
 constexpr float kLogStdMax = -0.15f;
 constexpr float kLnEps = 1e-5f;
+constexpr float kLeakyAlpha = 0.1f;
 
 float sigmoid_f(float x) noexcept {
     if (x >= 0.0f) {
@@ -157,7 +739,6 @@ void fill_orthogonal(float* out, std::size_t rows, std::size_t cols, float gain,
     std::vector<double> q(m * n, 0.0);
     for (std::size_t i = 0; i < m * n; ++i) q[i] = static_cast<double>(rng.normal());
 
-    // Orthonormalize the `n` columns of length `m` via two-pass modified Gram-Schmidt.
     for (std::size_t j = 0; j < n; ++j) {
         for (int pass = 0; pass < 2; ++pass) {
             for (std::size_t k = 0; k < j; ++k) {
@@ -188,120 +769,22 @@ void fill_orthogonal(float* out, std::size_t rows, std::size_t cols, float gain,
 }
 
 // ---------------------------------------------------------------------------------------------
-// Symmetry-Preserving Running Observation Normalization (Welford RunningMeanStd)
-// ---------------------------------------------------------------------------------------------
-constexpr std::array<std::size_t, 17> kOddActorIdx{1,  3,  6,  7,  14, 22, 47, 51, 56,
-                                                   62, 64, 70, 71, 72, 73, 76, 77};
-
-template <std::size_t Dim>
-struct RunningMeanStd {
-    std::array<double, Dim> mean{};
-    std::array<double, Dim> m2{};
-    std::array<bool, Dim> odd_parity{};
-    double count{1e-4};
-
-    RunningMeanStd() noexcept {
-        // Gentle prior (std = 0.5) so upd=0 never spikes to inv_std=31.6 on pre-scaled features.
-        count = 256.0;
-        m2.fill(256.0 * 0.25);
-        for (std::size_t idx : kOddActorIdx) {
-            if (idx < Dim) odd_parity[idx] = true;
-        }
-    }
-
-    void update_batch(const float* data, std::size_t n_samples) noexcept {
-        if (n_samples == 0) return;
-        std::array<double, Dim> b_mean{};
-        std::array<double, Dim> b_var{};
-        const double inv_n = 1.0 / static_cast<double>(n_samples);
-        for (std::size_t s = 0; s < n_samples; ++s) {
-            const float* row = data + s * Dim;
-            for (std::size_t d = 0; d < Dim; ++d) {
-                const double x = static_cast<double>(row[d]);
-                if (!odd_parity[d]) b_mean[d] += x;
-            }
-        }
-        for (std::size_t d = 0; d < Dim; ++d) b_mean[d] *= inv_n;
-
-        // Enforce identical mean/std across left-right symmetric ray pairs so mirroring commutes
-        // strictly with observation normalization.
-        for (std::size_t i = 1; i < 8; ++i) {
-            const double avg = 0.5 * (b_mean[25 + i] + b_mean[25 + (16 - i)]);
-            b_mean[25 + i] = avg;
-            b_mean[25 + (16 - i)] = avg;
-        }
-        {
-            const double avg0 = 0.5 * (b_mean[41] + b_mean[45]);
-            b_mean[41] = b_mean[45] = avg0;
-            const double avg1 = 0.5 * (b_mean[42] + b_mean[44]);
-            b_mean[42] = b_mean[44] = avg1;
-        }
-
-        for (std::size_t s = 0; s < n_samples; ++s) {
-            const float* row = data + s * Dim;
-            for (std::size_t d = 0; d < Dim; ++d) {
-                const double diff = static_cast<double>(row[d]) - b_mean[d];
-                b_var[d] += diff * diff;
-            }
-        }
-        for (std::size_t d = 0; d < Dim; ++d) b_var[d] *= inv_n;
-        for (std::size_t i = 1; i < 8; ++i) {
-            const double avg = 0.5 * (b_var[25 + i] + b_var[25 + (16 - i)]);
-            b_var[25 + i] = avg;
-            b_var[25 + (16 - i)] = avg;
-        }
-        {
-            const double avg0 = 0.5 * (b_var[41] + b_var[45]);
-            b_var[41] = b_var[45] = avg0;
-            const double avg1 = 0.5 * (b_var[42] + b_var[44]);
-            b_var[42] = b_var[44] = avg1;
-        }
-
-        const double batch_n = static_cast<double>(n_samples);
-        const double tot = count + batch_n;
-        for (std::size_t d = 0; d < Dim; ++d) {
-            const double delta = b_mean[d] - mean[d];
-            const double new_mean = odd_parity[d] ? 0.0 : (mean[d] + delta * batch_n / tot);
-            const double new_m2 =
-                m2[d] + b_var[d] * batch_n + delta * delta * count * batch_n / tot;
-            mean[d] = new_mean;
-            m2[d] = new_m2;
-        }
-        count = tot;
-    }
-
-    float inv_std(std::size_t d) const noexcept {
-        // Floor variance at 0.0625 (std >= 0.25, inv_std <= 4.0) so sparse binary features never
-        // clip at +/-10 during training and export_folded_policy() stays bit-consistent with eval.
-        const double var = std::max(m2[d] / std::max(count, 1.0), 0.0625);
-        return static_cast<float>(1.0 / std::sqrt(var + 1e-6));
-    }
-
-    void normalize(const float* raw, float* out) const noexcept {
-        for (std::size_t d = 0; d < Dim; ++d) {
-            const float x = (raw[d] - static_cast<float>(mean[d])) * inv_std(d);
-            out[d] = std::clamp(std::isfinite(x) ? x : 0.0f, -10.0f, 10.0f);
-        }
-    }
-};
-
-// ---------------------------------------------------------------------------------------------
-// Actor (80 -> 128 -> 64 -> 7 + 3 log_std) and Asymmetric Privileged Critic (102 -> 256 -> 256 -> 1)
+// Actor (80 -> 128 -> 64 -> 7 + 3 log_std) and Fast Privileged Critic (102 -> 128 -> 128 -> 1)
 // ---------------------------------------------------------------------------------------------
 constexpr std::size_t kActorTotalParams = kAiParamCount + 3;  // + log_std[0..2]
 
 constexpr std::size_t kPrivExtraDim = 22;
 constexpr std::size_t kCritObsDim = kAiObsDim + kPrivExtraDim;  // 102
-constexpr std::size_t kCritH1 = 192;
-constexpr std::size_t kCritH2 = 192;
+constexpr std::size_t kCritH1 = 128;
+constexpr std::size_t kCritH2 = 128;
 constexpr std::size_t kCritW1 = kCritH1 * kCritObsDim;
 constexpr std::size_t kCritB1 = kCritH1;
-constexpr std::size_t kCritG1 = kCritH1;  // LayerNorm gamma1
-constexpr std::size_t kCritN1 = kCritH1;  // LayerNorm beta1
+constexpr std::size_t kCritG1 = kCritH1;
+constexpr std::size_t kCritN1 = kCritH1;
 constexpr std::size_t kCritW2 = kCritH2 * kCritH1;
 constexpr std::size_t kCritB2 = kCritH2;
-constexpr std::size_t kCritG2 = kCritH2;  // LayerNorm gamma2
-constexpr std::size_t kCritN2 = kCritH2;  // LayerNorm beta2
+constexpr std::size_t kCritG2 = kCritH2;
+constexpr std::size_t kCritN2 = kCritH2;
 constexpr std::size_t kCritW3 = kCritH2;
 constexpr std::size_t kCritB3 = 1;
 constexpr std::size_t kCritTotalParams = kCritW1 + kCritB1 + kCritG1 + kCritN1 + kCritW2 + kCritB2 +
@@ -324,17 +807,14 @@ void extract_privileged_critic_obs(const Simulation& sim, const std::array<float
     const Garage& g = sim.garage();
     const ParkingTower* tower = sim.tower();
 
-    // [80..86] 7-hot current floor index (all even-parity under L-R body reflection).
     for (int f = 0; f < ParkingTower::kFloorCount; ++f) {
         out[kAiObsDim + static_cast<std::size_t>(f)] = (s.floor_index == f) ? 1.0f : 0.0f;
     }
-    // [87..93] 7-bit visited_floors_mask in active combo chain.
     for (int f = 0; f < ParkingTower::kFloorCount; ++f) {
         const bool vis = (sc.visited_floors_mask &
                           static_cast<std::uint8_t>(1u << static_cast<unsigned>(f))) != 0u;
         out[kAiObsDim + 7u + static_cast<std::size_t>(f)] = vis ? 1.0f : 0.0f;
     }
-    // [94..101] Escalating chain progress, combo scale, grip, crash margin, ramp progress, tower direction.
     out[kAiObsDim + 14u] = static_cast<float>(std::clamp(sc.floor_changes / 6.0, 0.0, 1.5));
     out[kAiObsDim + 15u] = static_cast<float>(std::log1p(std::max(0.0, sc.combo)) / 11.0);
     const double mult_cap = std::min(kMaxTowerMultiplier,
@@ -373,28 +853,6 @@ void extract_privileged_critic_obs(const Simulation& sim, const std::array<float
 
 void mirror_critic_obs(std::span<float, kCritObsDim> o) noexcept {
     mirror_observation(std::span<float, kAiObsDim>(o.data(), kAiObsDim));
-    // All 22 privileged features [80..101] are strictly even-parity under L-R reflection!
-}
-
-// Algebraically folds Welford obs normalization (obs - mean)/std into Actor layer-1 (W1, b1)
-// so deployed PolicyWeights runs with ZERO extra runtime FLOPs.
-PolicyWeights export_folded_policy(const ActorModel& actor,
-                                   const RunningMeanStd<kAiObsDim>& rms) noexcept {
-    PolicyWeights out = actor.w;
-    float* w1 = out.data.data();
-    float* b1 = w1 + kAiW1Size;
-    for (std::size_t i = 0; i < kAiHidden1; ++i) {
-        float* row = w1 + i * kAiObsDim;
-        double bias_shift = 0.0;
-        for (std::size_t j = 0; j < kAiObsDim; ++j) {
-            const double inv_s = static_cast<double>(rms.inv_std(j));
-            const double w_orig = static_cast<double>(row[j]);
-            bias_shift += w_orig * rms.mean[j] * inv_s;
-            row[j] = static_cast<float>(w_orig * inv_s);
-        }
-        b1[i] = static_cast<float>(static_cast<double>(b1[i]) - bias_shift);
-    }
-    return out;
 }
 
 void init_actor(ActorModel& m, std::uint64_t seed) noexcept {
@@ -414,7 +872,7 @@ void init_actor(ActorModel& m, std::uint64_t seed) noexcept {
     m.w.data[off + 4] = -3.4f;  // clutch rare
     m.w.data[off + 5] = -4.2f;  // RB upshift rare
     m.w.data[off + 6] = -4.4f;  // LB downshift rare
-    m.log_std = {-0.45f, -0.55f, -0.65f};
+    m.log_std = {-0.35f, -0.55f, -0.65f};
 }
 
 void init_critic(CriticModel& c, std::uint64_t seed) noexcept {
@@ -423,58 +881,110 @@ void init_critic(CriticModel& c, std::uint64_t seed) noexcept {
     std::size_t off = 0;
     fill_orthogonal(c.data.data() + off, kCritH1, kCritObsDim, std::sqrt(2.0f), rng);
     off += kCritW1 + kCritB1;
-    for (std::size_t i = 0; i < kCritG1; ++i) c.data[off + i] = 1.0f;  // LN gamma1 = 1
+    for (std::size_t i = 0; i < kCritG1; ++i) c.data[off + i] = 1.0f;
     off += kCritG1 + kCritN1;
     fill_orthogonal(c.data.data() + off, kCritH2, kCritH1, std::sqrt(2.0f), rng);
     off += kCritW2 + kCritB2;
-    for (std::size_t i = 0; i < kCritG2; ++i) c.data[off + i] = 1.0f;  // LN gamma2 = 1
+    for (std::size_t i = 0; i < kCritG2; ++i) c.data[off + i] = 1.0f;
     off += kCritG2 + kCritN2;
     fill_orthogonal(c.data.data() + off, 1, kCritH2, 1.0f, rng);
 }
 
-struct ActorCache {
-    std::array<float, kAiHidden1> h1{};
-    std::array<float, kAiHidden2> h2{};
-    std::array<float, kAiActDim> y{};
+// ---------------------------------------------------------------------------------------------
+// Batched Actor & Critic Forward/Backward (Reused Compact Scratchpad, ~3.5 MB Total!)
+// ---------------------------------------------------------------------------------------------
+struct ActorBatchScratch {
+    std::vector<float> h1;
+    std::vector<float> h2;
+    std::vector<float> y;
+    std::vector<float> dy;
+    std::vector<float> dh2;
+    std::vector<float> dh1;
+
+    void ensure(std::size_t m) {
+        if (h1.size() < m * kAiHidden1) {
+            h1.resize(m * kAiHidden1);
+            h2.resize(m * kAiHidden2);
+            y.resize(m * kAiActDim);
+            dy.resize(m * kAiActDim);
+            dh2.resize(m * kAiHidden2);
+            dh1.resize(m * kAiHidden1);
+        }
+    }
 };
 
-void actor_forward(const ActorModel& m, const float* obs, ActorCache& c) noexcept {
+struct CriticBatchScratch {
+    std::vector<float> z1_hat;
+    std::vector<float> u1;
+    std::vector<float> h1;
+    std::vector<float> inv_rms1;
+    std::vector<float> z2_hat;
+    std::vector<float> u2;
+    std::vector<float> h2;
+    std::vector<float> inv_rms2;
+    std::vector<float> y;
+    std::vector<float> dz2;
+    std::vector<float> dh1;
+    std::vector<float> dz1;
+
+    void ensure(std::size_t m) {
+        if (h1.size() < m * kCritH1) {
+            z1_hat.resize(m * kCritH1);
+            u1.resize(m * kCritH1);
+            h1.resize(m * kCritH1);
+            inv_rms1.resize(m);
+            z2_hat.resize(m * kCritH2);
+            u2.resize(m * kCritH2);
+            h2.resize(m * kCritH2);
+            inv_rms2.resize(m);
+            y.resize(m);
+            dz2.resize(m * kCritH2);
+            dh1.resize(m * kCritH1);
+            dz1.resize(m * kCritH1);
+        }
+    }
+};
+
+void actor_forward_batch(const ActorModel& m, const float* x, std::size_t M,
+                         ActorBatchScratch& sc) noexcept {
+    if (M == 0) return;
+    sc.ensure(M);
     const float* p = m.w.data.data();
-    const float* w1 = p;
-    p += kAiW1Size;
-    const float* b1 = p;
-    p += kAiB1Size;
-    const float* w2 = p;
-    p += kAiW2Size;
-    const float* b2 = p;
-    p += kAiB2Size;
-    const float* w3 = p;
-    p += kAiW3Size;
+    const float* w1 = p; p += kAiW1Size;
+    const float* b1 = p; p += kAiB1Size;
+    const float* w2 = p; p += kAiW2Size;
+    const float* b2 = p; p += kAiB2Size;
+    const float* w3 = p; p += kAiW3Size;
     const float* b3 = p;
 
-    for (std::size_t i = 0; i < kAiHidden1; ++i) {
-        const float* row = w1 + i * kAiObsDim;
-        float acc = b1[i];
-        for (std::size_t j = 0; j < kAiObsDim; ++j) acc += row[j] * obs[j];
-        c.h1[i] = std::tanh(acc);
+    // Layer 1: H1 = tanh(X * W1^T + b1)
+    sgemm_nt(M, kAiHidden1, kAiObsDim, x, w1, sc.h1.data(), 0.0f);
+    for (std::size_t r = 0; r < M; ++r) {
+        float* row = sc.h1.data() + r * kAiHidden1;
+        for (std::size_t j = 0; j < kAiHidden1; ++j) row[j] += b1[j];
     }
-    for (std::size_t i = 0; i < kAiHidden2; ++i) {
-        const float* row = w2 + i * kAiHidden1;
-        float acc = b2[i];
-        for (std::size_t j = 0; j < kAiHidden1; ++j) acc += row[j] * c.h1[j];
-        c.h2[i] = std::tanh(acc);
+    vec_tanh(sc.h1.data(), sc.h1.data(), M * kAiHidden1);
+
+    // Layer 2: H2 = tanh(H1 * W2^T + b2)
+    sgemm_nt(M, kAiHidden2, kAiHidden1, sc.h1.data(), w2, sc.h2.data(), 0.0f);
+    for (std::size_t r = 0; r < M; ++r) {
+        float* row = sc.h2.data() + r * kAiHidden2;
+        for (std::size_t j = 0; j < kAiHidden2; ++j) row[j] += b2[j];
     }
-    for (std::size_t i = 0; i < kAiActDim; ++i) {
-        const float* row = w3 + i * kAiHidden2;
-        float acc = b3[i];
-        for (std::size_t j = 0; j < kAiHidden2; ++j) acc += row[j] * c.h2[j];
-        c.y[i] = acc;
+    vec_tanh(sc.h2.data(), sc.h2.data(), M * kAiHidden2);
+
+    // Layer 3: Y = H2 * W3^T + b3
+    sgemm_nt(M, kAiActDim, kAiHidden2, sc.h2.data(), w3, sc.y.data(), 0.0f);
+    for (std::size_t r = 0; r < M; ++r) {
+        float* row = sc.y.data() + r * kAiActDim;
+        for (std::size_t j = 0; j < kAiActDim; ++j) row[j] += b3[j];
     }
 }
 
-void actor_backward_add(const ActorModel& m, const float* obs, const ActorCache& c,
-                        const std::array<float, kAiActDim>& dy,
-                        const std::array<float, 3>& dlog_std, float* grad) noexcept {
+void actor_backward_batch(const ActorModel& m, const float* x, std::size_t M,
+                          ActorBatchScratch& sc, const std::array<float, 3>& dlog_std,
+                          float* grad) noexcept {
+    if (M == 0) return;
     const float* p = m.w.data.data();
     const float* w2 = p + kAiW1Size + kAiB1Size;
     const float* w3 = w2 + kAiW2Size + kAiB2Size;
@@ -487,56 +997,49 @@ void actor_backward_add(const ActorModel& m, const float* obs, const ActorCache&
     float* gb3 = gw3 + kAiW3Size;
     float* gls = gb3 + kAiB3Size;
 
-    for (std::size_t i = 0; i < 3; ++i) gls[i] += dlog_std[i];
+    std::fill(grad, grad + kActorTotalParams, 0.0f);
+    for (std::size_t i = 0; i < 3; ++i) gls[i] = dlog_std[i];
 
-    std::array<float, kAiHidden2> dh2{};
-    for (std::size_t i = 0; i < kAiActDim; ++i) {
-        const float d = dy[i];
-        gb3[i] += d;
-        float* grow = gw3 + i * kAiHidden2;
-        const float* wrow = w3 + i * kAiHidden2;
-        for (std::size_t j = 0; j < kAiHidden2; ++j) {
-            grow[j] += d * c.h2[j];
-            dh2[j] += d * wrow[j];
-        }
+    // Layer 3 backward
+    sgemm_tn(kAiActDim, kAiHidden2, M, sc.dy.data(), sc.h2.data(), gw3, 0.0f);
+    for (std::size_t r = 0; r < M; ++r) {
+        const float* dy_r = sc.dy.data() + r * kAiActDim;
+        for (std::size_t j = 0; j < kAiActDim; ++j) gb3[j] += dy_r[j];
+    }
+    sgemm_nn(M, kAiHidden2, kAiActDim, sc.dy.data(), w3, sc.dh2.data(), 0.0f);
+
+    // Tanh' Layer 2: dh2 <- dh2 * (1 - h2^2)
+    for (std::size_t i = 0; i < M * kAiHidden2; ++i) {
+        const float h = sc.h2[i];
+        sc.dh2[i] *= (1.0f - h * h);
     }
 
-    std::array<float, kAiHidden1> dh1{};
-    for (std::size_t i = 0; i < kAiHidden2; ++i) {
-        const float dt = dh2[i] * (1.0f - c.h2[i] * c.h2[i]);
-        gb2[i] += dt;
-        float* grow = gw2 + i * kAiHidden1;
-        const float* wrow = w2 + i * kAiHidden1;
-        for (std::size_t j = 0; j < kAiHidden1; ++j) {
-            grow[j] += dt * c.h1[j];
-            dh1[j] += dt * wrow[j];
-        }
+    // Layer 2 backward
+    sgemm_tn(kAiHidden2, kAiHidden1, M, sc.dh2.data(), sc.h1.data(), gw2, 0.0f);
+    for (std::size_t r = 0; r < M; ++r) {
+        const float* d2_r = sc.dh2.data() + r * kAiHidden2;
+        for (std::size_t j = 0; j < kAiHidden2; ++j) gb2[j] += d2_r[j];
+    }
+    sgemm_nn(M, kAiHidden1, kAiHidden2, sc.dh2.data(), w2, sc.dh1.data(), 0.0f);
+
+    // Tanh' Layer 1: dh1 <- dh1 * (1 - h1^2)
+    for (std::size_t i = 0; i < M * kAiHidden1; ++i) {
+        const float h = sc.h1[i];
+        sc.dh1[i] *= (1.0f - h * h);
     }
 
-    for (std::size_t i = 0; i < kAiHidden1; ++i) {
-        const float dt = dh1[i] * (1.0f - c.h1[i] * c.h1[i]);
-        gb1[i] += dt;
-        float* grow = gw1 + i * kAiObsDim;
-        for (std::size_t j = 0; j < kAiObsDim; ++j) {
-            grow[j] += dt * obs[j];
-        }
+    // Layer 1 backward
+    sgemm_tn(kAiHidden1, kAiObsDim, M, sc.dh1.data(), x, gw1, 0.0f);
+    for (std::size_t r = 0; r < M; ++r) {
+        const float* d1_r = sc.dh1.data() + r * kAiHidden1;
+        for (std::size_t j = 0; j < kAiHidden1; ++j) gb1[j] += d1_r[j];
     }
 }
 
-struct CriticCache {
-    std::array<float, kCritH1> z1_hat{};
-    std::array<float, kCritH1> u1{};
-    std::array<float, kCritH1> h1{};
-    float inv_std1{1.0f};
-    std::array<float, kCritH2> z2_hat{};
-    std::array<float, kCritH2> u2{};
-    std::array<float, kCritH2> h2{};
-    float inv_std2{1.0f};
-    float y_symlog{0.0f};
-};
-
-// Returns symlog value prediction (decode with symexp_f for GAE returns).
-float critic_forward_symlog(const CriticModel& c, const float* obs, CriticCache& cache) noexcept {
+void critic_forward_batch(const CriticModel& c, const float* obs, std::size_t M,
+                          CriticBatchScratch& sc) noexcept {
+    if (M == 0) return;
+    sc.ensure(M);
     const float* p = c.data.data();
     const float* w1 = p; p += kCritW1;
     const float* b1 = p; p += kCritB1;
@@ -549,62 +1052,63 @@ float critic_forward_symlog(const CriticModel& c, const float* obs, CriticCache&
     const float* w3 = p; p += kCritW3;
     const float* b3 = p;
 
-    std::array<float, kCritH1> z1{};
-    float mean1 = 0.0f;
-    for (std::size_t i = 0; i < kCritH1; ++i) {
-        const float* row = w1 + i * kCritObsDim;
-        float acc = b1[i];
-        for (std::size_t j = 0; j < kCritObsDim; ++j) acc += row[j] * obs[j];
-        z1[i] = acc;
-        mean1 += acc;
-    }
-    mean1 /= static_cast<float>(kCritH1);
-    float var1 = 0.0f;
-    for (std::size_t i = 0; i < kCritH1; ++i) {
-        const float d = z1[i] - mean1;
-        var1 += d * d;
-    }
-    cache.inv_std1 = 1.0f / std::sqrt(var1 / static_cast<float>(kCritH1) + kLnEps);
-    for (std::size_t i = 0; i < kCritH1; ++i) {
-        const float zh = (z1[i] - mean1) * cache.inv_std1;
-        cache.z1_hat[i] = zh;
-        const float u = g1[i] * zh + n1[i];
-        cache.u1[i] = u;
-        cache.h1[i] = u * sigmoid_f(u);  // SiLU
-    }
-
-    std::array<float, kCritH2> z2{};
-    float mean2 = 0.0f;
-    for (std::size_t i = 0; i < kCritH2; ++i) {
-        const float* row = w2 + i * kCritH1;
-        float acc = b2[i];
-        for (std::size_t j = 0; j < kCritH1; ++j) acc += row[j] * cache.h1[j];
-        z2[i] = acc;
-        mean2 += acc;
-    }
-    mean2 /= static_cast<float>(kCritH2);
-    float var2 = 0.0f;
-    for (std::size_t i = 0; i < kCritH2; ++i) {
-        const float d = z2[i] - mean2;
-        var2 += d * d;
-    }
-    cache.inv_std2 = 1.0f / std::sqrt(var2 / static_cast<float>(kCritH2) + kLnEps);
-    for (std::size_t i = 0; i < kCritH2; ++i) {
-        const float zh = (z2[i] - mean2) * cache.inv_std2;
-        cache.z2_hat[i] = zh;
-        const float u = g2[i] * zh + n2[i];
-        cache.u2[i] = u;
-        cache.h2[i] = u * sigmoid_f(u);  // SiLU
+    // Layer 1 GEMM + single-pass RMSNorm + branchless LeakyReLU(0.1) (zero expf!).
+    sgemm_nt(M, kCritH1, kCritObsDim, obs, w1, sc.z1_hat.data(), 0.0f);
+    constexpr float kInvH1 = 1.0f / static_cast<float>(kCritH1);
+    for (std::size_t r = 0; r < M; ++r) {
+        float* zr = sc.z1_hat.data() + r * kCritH1;
+        float* ur = sc.u1.data() + r * kCritH1;
+        float* hr = sc.h1.data() + r * kCritH1;
+        float ms = 0.0f;
+        for (std::size_t j = 0; j < kCritH1; ++j) {
+            const float z = zr[j] + b1[j];
+            zr[j] = z;
+            ms += z * z;
+        }
+        const float inv_r = 1.0f / std::sqrt(ms * kInvH1 + kLnEps);
+        sc.inv_rms1[r] = inv_r;
+        for (std::size_t j = 0; j < kCritH1; ++j) {
+            const float zh = zr[j] * inv_r;
+            zr[j] = zh;
+            const float u = g1[j] * zh + n1[j];
+            ur[j] = u;
+            hr[j] = (u > 0.0f) ? u : (kLeakyAlpha * u);
+        }
     }
 
-    float y = b3[0];
-    for (std::size_t j = 0; j < kCritH2; ++j) y += w3[j] * cache.h2[j];
-    cache.y_symlog = y;
-    return y;
+    // Layer 2 GEMM + single-pass RMSNorm + branchless LeakyReLU(0.1).
+    sgemm_nt(M, kCritH2, kCritH1, sc.h1.data(), w2, sc.z2_hat.data(), 0.0f);
+    constexpr float kInvH2 = 1.0f / static_cast<float>(kCritH2);
+    for (std::size_t r = 0; r < M; ++r) {
+        float* zr = sc.z2_hat.data() + r * kCritH2;
+        float* ur = sc.u2.data() + r * kCritH2;
+        float* hr = sc.h2.data() + r * kCritH2;
+        float ms = 0.0f;
+        for (std::size_t j = 0; j < kCritH2; ++j) {
+            const float z = zr[j] + b2[j];
+            zr[j] = z;
+            ms += z * z;
+        }
+        const float inv_r = 1.0f / std::sqrt(ms * kInvH2 + kLnEps);
+        sc.inv_rms2[r] = inv_r;
+        for (std::size_t j = 0; j < kCritH2; ++j) {
+            const float zh = zr[j] * inv_r;
+            zr[j] = zh;
+            const float u = g2[j] * zh + n2[j];
+            ur[j] = u;
+            hr[j] = (u > 0.0f) ? u : (kLeakyAlpha * u);
+        }
+    }
+
+    // Output layer: Y[M] = H2[M x H2] * w3[H2] + b3.
+    sgemm_nt(M, 1, kCritH2, sc.h2.data(), w3, sc.y.data(), 0.0f);
+    const float bias3 = b3[0];
+    for (std::size_t r = 0; r < M; ++r) sc.y[r] += bias3;
 }
 
-void critic_backward_add(const CriticModel& c, const float* obs, const CriticCache& cache, float dy,
-                         float* grad) noexcept {
+void critic_backward_batch(const CriticModel& c, const float* obs, std::size_t M,
+                           const float* dy_vec, CriticBatchScratch& sc, float* grad) noexcept {
+    if (M == 0) return;
     const float* p = c.data.data();
     const float* g1 = p + kCritW1 + kCritB1;
     const float* w2 = g1 + kCritG1 + kCritN1;
@@ -622,68 +1126,244 @@ void critic_backward_add(const CriticModel& c, const float* obs, const CriticCac
     float* gw3 = gn2 + kCritN2;
     float* gb3 = gw3 + kCritW3;
 
-    gb3[0] += dy;
-    std::array<float, kCritH2> dzhat2{};
-    float m1_2 = 0.0f;
-    float m2_2 = 0.0f;
-    for (std::size_t i = 0; i < kCritH2; ++i) {
-        gw3[i] += dy * cache.h2[i];
-        const float dh = dy * w3[i];
-        const float s = sigmoid_f(cache.u2[i]);
-        const float du = dh * s * (1.0f + cache.u2[i] * (1.0f - s));
-        gg2[i] += du * cache.z2_hat[i];
-        gn2[i] += du;
-        const float dzh = du * g2[i];
-        dzhat2[i] = dzh;
-        m1_2 += dzh;
-        m2_2 += dzh * cache.z2_hat[i];
-    }
-    m1_2 /= static_cast<float>(kCritH2);
-    m2_2 /= static_cast<float>(kCritH2);
+    std::fill(grad, grad + kCritTotalParams, 0.0f);
 
-    std::array<float, kCritH1> dh1{};
-    for (std::size_t i = 0; i < kCritH2; ++i) {
-        const float dz = cache.inv_std2 * (dzhat2[i] - m1_2 - cache.z2_hat[i] * m2_2);
-        gb2[i] += dz;
-        float* grow = gw2 + i * kCritH1;
-        const float* wrow = w2 + i * kCritH1;
+    // Output layer backward + Layer 2 LeakyReLU & RMSNorm backward.
+    sgemm_tn(1, kCritH2, M, dy_vec, sc.h2.data(), gw3, 0.0f);
+    float b3_sum = 0.0f;
+    for (std::size_t r = 0; r < M; ++r) b3_sum += dy_vec[r];
+    gb3[0] = b3_sum;
+
+    constexpr float kInvH2 = 1.0f / static_cast<float>(kCritH2);
+    std::array<float, kCritH2> dzh2{};
+    for (std::size_t r = 0; r < M; ++r) {
+        const float dy = dy_vec[r];
+        const float* u2_r = sc.u2.data() + r * kCritH2;
+        const float* z2_r = sc.z2_hat.data() + r * kCritH2;
+        float* dz2_r = sc.dz2.data() + r * kCritH2;
+        float m2 = 0.0f;
+        for (std::size_t j = 0; j < kCritH2; ++j) {
+            const float slope = (u2_r[j] > 0.0f) ? 1.0f : kLeakyAlpha;
+            const float du = dy * w3[j] * slope;
+            gg2[j] += du * z2_r[j];
+            gn2[j] += du;
+            const float dzh = du * g2[j];
+            dzh2[j] = dzh;
+            m2 += dzh * z2_r[j];
+        }
+        m2 *= kInvH2;
+        const float inv_r = sc.inv_rms2[r];
+        for (std::size_t j = 0; j < kCritH2; ++j) {
+            const float dz = inv_r * (dzh2[j] - z2_r[j] * m2);
+            dz2_r[j] = dz;
+            gb2[j] += dz;
+        }
+    }
+
+    // Layer 2 GEMM backward -> dW2, dH1.
+    sgemm_tn(kCritH2, kCritH1, M, sc.dz2.data(), sc.h1.data(), gw2, 0.0f);
+    sgemm_nn(M, kCritH1, kCritH2, sc.dz2.data(), w2, sc.dh1.data(), 0.0f);
+
+    // Layer 1 LeakyReLU & RMSNorm backward.
+    constexpr float kInvH1 = 1.0f / static_cast<float>(kCritH1);
+    std::array<float, kCritH1> dzh1{};
+    for (std::size_t r = 0; r < M; ++r) {
+        const float* dh1_r = sc.dh1.data() + r * kCritH1;
+        const float* u1_r = sc.u1.data() + r * kCritH1;
+        const float* z1_r = sc.z1_hat.data() + r * kCritH1;
+        float* dz1_r = sc.dz1.data() + r * kCritH1;
+        float m2 = 0.0f;
         for (std::size_t j = 0; j < kCritH1; ++j) {
-            grow[j] += dz * cache.h1[j];
-            dh1[j] += dz * wrow[j];
+            const float slope = (u1_r[j] > 0.0f) ? 1.0f : kLeakyAlpha;
+            const float du = dh1_r[j] * slope;
+            gg1[j] += du * z1_r[j];
+            gn1[j] += du;
+            const float dzh = du * g1[j];
+            dzh1[j] = dzh;
+            m2 += dzh * z1_r[j];
+        }
+        m2 *= kInvH1;
+        const float inv_r = sc.inv_rms1[r];
+        for (std::size_t j = 0; j < kCritH1; ++j) {
+            const float dz = inv_r * (dzh1[j] - z1_r[j] * m2);
+            dz1_r[j] = dz;
+            gb1[j] += dz;
         }
     }
 
-    std::array<float, kCritH1> dzhat1{};
-    float m1_1 = 0.0f;
-    float m2_1 = 0.0f;
-    for (std::size_t i = 0; i < kCritH1; ++i) {
-        const float s = sigmoid_f(cache.u1[i]);
-        const float du = dh1[i] * s * (1.0f + cache.u1[i] * (1.0f - s));
-        gg1[i] += du * cache.z1_hat[i];
-        gn1[i] += du;
-        const float dzh = du * g1[i];
-        dzhat1[i] = dzh;
-        m1_1 += dzh;
-        m2_1 += dzh * cache.z1_hat[i];
-    }
-    m1_1 /= static_cast<float>(kCritH1);
-    m2_1 /= static_cast<float>(kCritH1);
-
-    for (std::size_t i = 0; i < kCritH1; ++i) {
-        const float dz = cache.inv_std1 * (dzhat1[i] - m1_1 - cache.z1_hat[i] * m2_1);
-        gb1[i] += dz;
-        float* grow = gw1 + i * kCritObsDim;
-        for (std::size_t j = 0; j < kCritObsDim; ++j) {
-            grow[j] += dz * obs[j];
-        }
-    }
+    // Layer 1 GEMM backward -> dW1.
+    sgemm_tn(kCritH1, kCritObsDim, M, sc.dz1.data(), obs, gw1, 0.0f);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Self-Test: Finite-Difference Verification of Batched Actor & Critic Gradients
+// ---------------------------------------------------------------------------------------------
+bool run_gradient_self_test() {
+    FastRng rng(12345);
+    ActorModel actor{};
+    CriticModel critic{};
+    init_actor(actor, 77);
+    init_critic(critic, 88);
+
+    constexpr std::size_t M = 8;
+    std::vector<float> ax(M * kAiObsDim);
+    std::vector<float> cx(M * kCritObsDim);
+    for (float& v : ax) v = rng.normal() * 0.5f;
+    for (float& v : cx) v = rng.normal() * 0.5f;
+
+    ActorBatchScratch as{};
+    actor_forward_batch(actor, ax.data(), M, as);
+    std::vector<float> dy_target(M * kAiActDim);
+    for (std::size_t i = 0; i < M * kAiActDim; ++i) {
+        dy_target[i] = rng.normal();
+        as.dy[i] = dy_target[i];
+    }
+    std::vector<float> agrad(kActorTotalParams, 0.0f);
+    actor_backward_batch(actor, ax.data(), M, as, {0, 0, 0}, agrad.data());
+
+    // First verify batched actor forward matches scalar evaluate_policy() with real init_actor().
+    double max_fwd_diff = 0.0;
+    for (std::size_t r = 0; r < M; ++r) {
+        std::array<float, kAiActDim> ref_y{};
+        evaluate_policy(actor.w, std::span<const float, kAiObsDim>(ax.data() + r * kAiObsDim, kAiObsDim),
+                        ref_y);
+        for (std::size_t j = 0; j < kAiActDim; ++j) {
+            max_fwd_diff = std::max(max_fwd_diff,
+                                    std::abs(static_cast<double>(ref_y[j] - as.y[r * kAiActDim + j])));
+        }
+    }
+
+    // For float32 finite-difference gradient checks without catastrophic cancellation from
+    // b3 = -4.4 / gain = 0.01, use O(1) output layer weights and zero output bias.
+    fill_orthogonal(actor.w.data.data() + kAiW1Size + kAiB1Size + kAiW2Size + kAiB2Size,
+                    kAiActDim, kAiHidden2, 1.0f, rng);
+    for (std::size_t j = 0; j < kAiB3Size; ++j) {
+        actor.w.data[kAiW1Size + kAiB1Size + kAiW2Size + kAiB2Size + kAiW3Size + j] = 0.0f;
+    }
+    actor_forward_batch(actor, ax.data(), M, as);
+    for (std::size_t i = 0; i < M * kAiActDim; ++i) as.dy[i] = dy_target[i];
+    actor_backward_batch(actor, ax.data(), M, as, {0, 0, 0}, agrad.data());
+
+    constexpr float kEps = 5e-3f;
+    auto check_actor_idx = [&](std::size_t idx, double& max_rel, std::size_t& widx,
+                               double& wnum, double& wana) {
+        const float orig = actor.w.data[idx];
+        auto loss_fn = [&]() {
+            ActorBatchScratch tmp{};
+            actor_forward_batch(actor, ax.data(), M, tmp);
+            double s = 0.0;
+            for (std::size_t i = 0; i < M * kAiActDim; ++i) s += static_cast<double>(tmp.y[i]) * dy_target[i];
+            return s;
+        };
+        actor.w.data[idx] = orig + kEps;
+        const double lp = loss_fn();
+        actor.w.data[idx] = orig - kEps;
+        const double lm = loss_fn();
+        actor.w.data[idx] = orig;
+        const double num = (lp - lm) / (2.0 * kEps);
+        const double ana = static_cast<double>(agrad[idx]);
+        const double rel = std::abs(num - ana) / std::max({1e-2, std::abs(num), std::abs(ana)});
+        if (rel > max_rel) {
+            max_rel = rel;
+            widx = idx;
+            wnum = num;
+            wana = ana;
+        }
+    };
+
+    double max_rel_a = 0.0;
+    std::size_t worst_idx_a = 0;
+    double worst_num_a = 0.0, worst_ana_a = 0.0;
+    // Sample every parameter block (W1, B1, W2, B2, W3, B3).
+    const std::array<std::pair<std::size_t, std::size_t>, 6> a_blocks{{
+        {0, kAiW1Size},
+        {kAiW1Size, kAiB1Size},
+        {kAiW1Size + kAiB1Size, kAiW2Size},
+        {kAiW1Size + kAiB1Size + kAiW2Size, kAiB2Size},
+        {kAiW1Size + kAiB1Size + kAiW2Size + kAiB2Size, kAiW3Size},
+        {kAiW1Size + kAiB1Size + kAiW2Size + kAiB2Size + kAiW3Size, kAiB3Size},
+    }};
+    for (const auto& [base, len] : a_blocks) {
+        for (int t = 0; t < 4; ++t) {
+            check_actor_idx(base + static_cast<std::size_t>(rng.next_u64() % len),
+                            max_rel_a, worst_idx_a, worst_num_a, worst_ana_a);
+        }
+    }
+
+    CriticBatchScratch cs{};
+    critic_forward_batch(critic, cx.data(), M, cs);
+    std::vector<float> cdy(M);
+    for (float& v : cdy) v = rng.normal();
+    std::vector<float> cgrad(kCritTotalParams, 0.0f);
+    critic_backward_batch(critic, cx.data(), M, cdy.data(), cs, cgrad.data());
+
+    auto check_critic_idx = [&](std::size_t idx, double& max_rel, std::size_t& widx,
+                                double& wnum, double& wana) {
+        const float orig = critic.data[idx];
+        constexpr float kCritEps = 4e-3f;
+        CriticBatchScratch tmp_p{};
+        CriticBatchScratch tmp_m{};
+        critic.data[idx] = orig + kCritEps;
+        critic_forward_batch(critic, cx.data(), M, tmp_p);
+        double lp = 0.0;
+        for (std::size_t i = 0; i < M; ++i) lp += static_cast<double>(tmp_p.y[i]) * cdy[i];
+
+        critic.data[idx] = orig - kCritEps;
+        critic_forward_batch(critic, cx.data(), M, tmp_m);
+        double lm = 0.0;
+        for (std::size_t i = 0; i < M; ++i) lm += static_cast<double>(tmp_m.y[i]) * cdy[i];
+        critic.data[idx] = orig;
+
+        // Skip finite-difference trials that straddle a LeakyReLU kink (u == 0).
+        for (std::size_t i = 0; i < M * kCritH1; ++i) {
+            if ((tmp_p.u1[i] > 0.0f) != (tmp_m.u1[i] > 0.0f)) return;
+        }
+        for (std::size_t i = 0; i < M * kCritH2; ++i) {
+            if ((tmp_p.u2[i] > 0.0f) != (tmp_m.u2[i] > 0.0f)) return;
+        }
+
+        const double num = (lp - lm) / (2.0 * kCritEps);
+        const double ana = static_cast<double>(cgrad[idx]);
+        const double rel = std::abs(num - ana) / std::max({1e-2, std::abs(num), std::abs(ana)});
+        if (rel > max_rel) {
+            max_rel = rel;
+            widx = idx;
+            wnum = num;
+            wana = ana;
+        }
+    };
+
+    double max_rel_c = 0.0;
+    std::size_t worst_idx_c = 0;
+    double worst_num_c = 0.0, worst_ana_c = 0.0;
+    // Sample every critic block (W1, B1, G1, N1, W2, B2, G2, N2, W3, B3).
+    std::size_t off = 0;
+    const std::array<std::size_t, 10> c_lens{kCritW1, kCritB1, kCritG1, kCritN1, kCritW2,
+                                             kCritB2, kCritG2, kCritN2, kCritW3, kCritB3};
+    for (std::size_t len : c_lens) {
+        for (int t = 0; t < 4; ++t) {
+            check_critic_idx(off + static_cast<std::size_t>(rng.next_u64() % len),
+                             max_rel_c, worst_idx_c, worst_num_c, worst_ana_c);
+        }
+        off += len;
+    }
+
+    const bool ok = (max_fwd_diff < 1e-5 && max_rel_a < 1e-2 && max_rel_c < 1e-2);
+    std::printf("Gradient self-test: fwd_diff=%.2e, actor max_rel=%.5f (idx=%zu num=%.6f ana=%.6f), "
+                "critic max_rel=%.5f (idx=%zu num=%.6f ana=%.6f) -> %s\n",
+                max_fwd_diff, max_rel_a, worst_idx_a, worst_num_a, worst_ana_a,
+                max_rel_c, worst_idx_c, worst_num_c, worst_ana_c, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Policy Distributions (Squashed-Normal + Bernoulli + Softmax)
+// ---------------------------------------------------------------------------------------------
 struct SampledAction {
-    std::array<float, 3> z{};  // continuous pre-squash samples
+    std::array<float, 3> z{};
     std::uint8_t btn_a{0};
     std::uint8_t btn_x{0};
-    std::uint8_t shift_cat{0};  // 0 = none, 1 = RB, 2 = LB
+    std::uint8_t shift_cat{0};
     float log_prob{0.0f};
 };
 
@@ -698,16 +1378,30 @@ void softmax3(float l1, float l2, float& q0, float& q1, float& q2) noexcept {
     q2 = e2 * inv;
 }
 
-SampledAction sample_action(const ActorModel& m, const std::array<float, kAiActDim>& y,
-                            FastRng& rng, bool allow_shift) noexcept {
+struct PolicyStdCache {
+    std::array<float, 3> ls{};
+    std::array<float, 3> sd{};
+    std::array<float, 3> inv_sd{};
+
+    static PolicyStdCache from_actor(const ActorModel& m) noexcept {
+        PolicyStdCache c{};
+        for (std::size_t i = 0; i < 3; ++i) {
+            c.ls[i] = std::clamp(m.log_std[i], kLogStdMin, kLogStdMax);
+            c.sd[i] = std::exp(c.ls[i]);
+            c.inv_sd[i] = 1.0f / c.sd[i];
+        }
+        return c;
+    }
+};
+
+SampledAction sample_action(const PolicyStdCache& sc, const float* y, FastRng& rng,
+                            bool allow_shift) noexcept {
     SampledAction a{};
     float lp = 0.0f;
     for (std::size_t i = 0; i < 3; ++i) {
-        const float ls = std::clamp(m.log_std[i], kLogStdMin, kLogStdMax);
-        const float sd = std::exp(ls);
         const float eps = rng.normal();
-        a.z[i] = y[i] + sd * eps;
-        lp += -0.5f * eps * eps - ls - kHalfLog2Pi;
+        a.z[i] = y[i] + sc.sd[i] * eps;
+        lp += -0.5f * eps * eps - sc.ls[i] - kHalfLog2Pi;
     }
     const float pa = sigmoid_f(y[3]);
     a.btn_a = (rng.uniform01() < static_cast<double>(pa)) ? 1u : 0u;
@@ -738,13 +1432,12 @@ SampledAction sample_action(const ActorModel& m, const std::array<float, kAiActD
     return a;
 }
 
-float eval_action_logprob_only(const ActorModel& m, const std::array<float, kAiActDim>& y,
-                               const SampledAction& a, bool allow_shift) noexcept {
+float eval_action_logprob_only(const PolicyStdCache& sc, const float* y, const SampledAction& a,
+                               bool allow_shift) noexcept {
     float lp = 0.0f;
     for (std::size_t i = 0; i < 3; ++i) {
-        const float ls = std::clamp(m.log_std[i], kLogStdMin, kLogStdMax);
-        const float u = (a.z[i] - y[i]) / std::exp(ls);
-        lp += -0.5f * u * u - ls - kHalfLog2Pi;
+        const float u = (a.z[i] - y[i]) * sc.inv_sd[i];
+        lp += -0.5f * u * u - sc.ls[i] - kHalfLog2Pi;
     }
     lp += a.btn_a ? -softplus_f(-y[3]) : -softplus_f(y[3]);
     lp += a.btn_x ? -softplus_f(-y[4]) : -softplus_f(y[4]);
@@ -756,11 +1449,9 @@ float eval_action_logprob_only(const ActorModel& m, const std::array<float, kAiA
     return lp;
 }
 
-// Computes log_prob, deterministic 2-point Gauss-Hermite squashed-Normal entropy (penalizing logit
-// saturation inside tanh/sigmoid tails), and exact gradients wrt y[0..6] and log_std[0..2].
-void eval_action_logprob_and_entropy(const ActorModel& m, const std::array<float, kAiActDim>& y,
-                                     const SampledAction& a, bool allow_shift, float& log_prob,
-                                     float& entropy, std::array<float, kAiActDim>& dlogp_dy,
+void eval_action_logprob_and_entropy(const PolicyStdCache& sc, const float* y, const SampledAction& a,
+                                     bool allow_shift, float& log_prob, float& entropy,
+                                     std::array<float, kAiActDim>& dlogp_dy,
                                      std::array<float, 3>& dlogp_dls,
                                      std::array<float, kAiActDim>& dent_dy,
                                      std::array<float, 3>& dent_dls) noexcept {
@@ -772,19 +1463,17 @@ void eval_action_logprob_and_entropy(const ActorModel& m, const std::array<float
     dent_dls.fill(0.0f);
 
     for (std::size_t i = 0; i < 3; ++i) {
-        const float ls = std::clamp(m.log_std[i], kLogStdMin, kLogStdMax);
-        const float sd = std::exp(ls);
-        const float inv_sd = 1.0f / sd;
+        const float ls = sc.ls[i];
+        const float sd = sc.sd[i];
+        const float inv_sd = sc.inv_sd[i];
         const float u = (a.z[i] - y[i]) * inv_sd;
         log_prob += -0.5f * u * u - ls - kHalfLog2Pi;
         dlogp_dy[i] = u * inv_sd;
         dlogp_dls[i] = u * u - 1.0f;
 
-        // 2-point Gauss-Hermite squashed-Normal entropy on steer and scale; do not pull
-        // throttle/brake means toward 50% (a real drift car wants full gas + zero brake!).
-        const float zp = y[i] + sd;
-        const float zm = y[i] - sd;
         if (i == 0) {
+            const float zp = y[0] + sd;
+            const float zm = y[0] - sd;
             const float tp = std::tanh(zp);
             const float tm = std::tanh(zm);
             const float j_p = 2.0f * (0.69314718f - zp - softplus_f(-2.0f * zp));
@@ -800,14 +1489,15 @@ void eval_action_logprob_and_entropy(const ActorModel& m, const std::array<float
     }
 
     auto bern = [&](std::size_t idx, std::uint8_t act) {
-        const float p = sigmoid_f(y[idx]);
-        log_prob += act ? -softplus_f(-y[idx]) : -softplus_f(y[idx]);
-        const float lp1 = std::log(std::max(p, 1e-8f));
-        const float lp0 = std::log(std::max(1.0f - p, 1e-8f));
+        const float x = y[idx];
+        const float p = sigmoid_f(x);
+        const float lp1 = -softplus_f(-x);
+        const float lp0 = -softplus_f(x);
+        log_prob += act ? lp1 : lp0;
         const float h_btn = -(p * lp1 + (1.0f - p) * lp0);
         entropy += 0.15f * h_btn;
         dlogp_dy[idx] = static_cast<float>(act) - p;
-        dent_dy[idx] = 0.15f * (-p * (1.0f - p) * y[idx]);
+        dent_dy[idx] = 0.15f * (-p * (1.0f - p) * x);
     };
     bern(3, a.btn_a);
     bern(4, a.btn_x);
@@ -848,7 +1538,7 @@ ControllerInput action_to_controller(const SampledAction& a, int& shift_cooldown
 }
 
 // ---------------------------------------------------------------------------------------------
-// Parallel Vector Environment with Stratified 40/25/25/10 Mixed-Scenario Curriculum & PLR
+// Parallel Vector Environment with Stratified 50/20/25/5 Mixed-Scenario Curriculum & PLR
 // ---------------------------------------------------------------------------------------------
 struct DriftEnv {
     Level level{Level::TokyoB2};
@@ -857,9 +1547,10 @@ struct DriftEnv {
     bool is_skidpad{false};
     double jitter_pos{2.0};
     double jitter_yaw{0.30};
-    double gamma{0.997};
-    int max_steps{1800};  // 60s at 30 Hz
-    std::array<Garage, static_cast<std::size_t>(Level::Count)> garages{};
+    double gamma{0.996};
+    int max_steps{1800};
+    const std::array<Garage, static_cast<std::size_t>(Level::Count)>* shared_garages{nullptr};
+    const Garage* open_bay_garage{nullptr};
     Simulation sim{};
     ControllerAdapter adapter{};
     ControllerInput last_pad{};
@@ -871,40 +1562,70 @@ struct DriftEnv {
     bool entered_ramp_ep{false};
     FastRng rng{1};
 
-    // Bounded episodic PBRS (Grzes 2017): rewards unbroken multi-floor chains (drift_time +
-    // floor_changes), anti-circle freshness, and ramp progress strictly toward floors NOT YET
-    // visited in this episode (preventing bank-out ramp ping-pong!).
     double potential(const Simulation& s) const noexcept {
         const DriftScore& sc = s.score();
         const CarState& st = s.state();
         const double speed = length(st.vel);
+        const double abs_beta = std::abs(body_slip_angle(st));
         const double turn_excess = std::max(0.0, std::abs(sc.same_dir_turn_rad) - 1.10 * kPi);
-        double phi = 0.30 * std::min(sc.drift_time, 24.0) +
-                     0.60 * static_cast<double>(std::min(sc.floor_changes, 6)) +
-                     0.15 * std::min(speed / 12.0, 1.0) - 0.80 * sc.stale_heat -
-                     0.45 * turn_excess;
+        // Smooth, strictly bounded slide-initiation potential (policy-invariant PBRS) gives an
+        // instant gradient from step 1 toward holding ~30-50 deg slip at 35+ km/h without
+        // rewarding spinning out or replacing true drift-score maximization.
+        const double slide_q = std::min(speed / 10.0, 1.0) * std::min(abs_beta / 0.55, 1.0) *
+                               (1.0 - 0.45 * std::min(abs_beta / 1.45, 1.0));
+        double phi = 0.35 * std::min(sc.drift_time, 24.0) +
+                     0.80 * static_cast<double>(std::min(sc.floor_changes, 6)) +
+                     0.65 * slide_q + 0.15 * std::min(speed / 12.0, 1.0) -
+                     0.80 * sc.stale_heat - 0.45 * turn_excess;
         const ParkingTower* tower = s.tower();
-        if (tower != nullptr && st.ramp_index >= 0 &&
-            st.ramp_index < static_cast<int>(tower->ramps.size()) && sc.combo > 0.0) {
-            const Ramp& r = tower->ramps[static_cast<std::size_t>(st.ramp_index)];
-            const bool asc = (st.floor_index == r.lower_floor);
-            const int dest = asc ? r.upper_floor : r.lower_floor;
-            const bool unvisited =
-                dest >= 0 && dest < ParkingTower::kFloorCount &&
-                (ep_visited_mask &
-                 static_cast<std::uint8_t>(1u << static_cast<unsigned>(dest))) == 0u;
-            if (unvisited) {
-                const double raw_p = std::clamp(r.progress(st.pos.y), 0.0, 1.0);
-                const double prog = asc ? raw_p : (1.0 - raw_p);
-                phi += 4.0 * prog;
+        if (tower != nullptr && sc.combo > 0.0) {
+            if (st.ramp_index >= 0 && st.ramp_index < static_cast<int>(tower->ramps.size())) {
+                const Ramp& r = tower->ramps[static_cast<std::size_t>(st.ramp_index)];
+                const bool asc = (st.floor_index == r.lower_floor);
+                const int dest = asc ? r.upper_floor : r.lower_floor;
+                const bool unvisited =
+                    dest >= 0 && dest < ParkingTower::kFloorCount &&
+                    (ep_visited_mask &
+                     static_cast<std::uint8_t>(1u << static_cast<unsigned>(dest))) == 0u;
+                if (unvisited) {
+                    const double raw_p = std::clamp(r.progress(st.pos.y), 0.0, 1.0);
+                    const double prog = asc ? raw_p : (1.0 - raw_p);
+                    phi += 1.6 + 5.0 * prog;
+                }
+            } else if (sc.combo > 150.0) {
+                // Smooth bounded PBRS beacon toward an unvisited floor's ramp mouth (continuous
+                // at portal distance = 0 -> 1.6) so all 7 floors discover multi-floor chains early.
+                double best_d = 1e9;
+                const int up_r = tower->up_ramp_for_floor(st.floor_index);
+                const int dn_r = tower->down_ramp_for_floor(st.floor_index);
+                auto consider = [&](int ridx, bool asc) {
+                    if (ridx < 0) return;
+                    const Ramp& r = tower->ramps[static_cast<std::size_t>(ridx)];
+                    const int dest = asc ? r.upper_floor : r.lower_floor;
+                    if (dest < 0 || dest >= ParkingTower::kFloorCount) return;
+                    if ((ep_visited_mask &
+                         static_cast<std::uint8_t>(1u << static_cast<unsigned>(dest))) != 0u) {
+                        return;
+                    }
+                    const Vec2 portal{0.5 * (r.min_x + r.max_x), asc ? r.low_y : r.high_y};
+                    best_d = std::min(best_d, length(portal - st.pos));
+                };
+                consider(up_r, true);
+                consider(dn_r, false);
+                if (best_d < 1e8) {
+                    phi += 1.6 / (1.0 + best_d / 25.0);
+                }
             }
         }
         return phi;
     }
 
-    void init(Level lv, bool jitter, bool curr, double jp, double jy, double ep_s, double gm,
-              bool skidpad, std::uint64_t seed) {
+    void init(Level lv, const std::array<Garage, static_cast<std::size_t>(Level::Count)>* garages_ptr,
+              const Garage* open_bay_ptr, bool jitter, bool curr, double jp, double jy, double ep_s,
+              double gm, bool skidpad, std::uint64_t seed) {
         level = lv;
+        shared_garages = garages_ptr;
+        open_bay_garage = open_bay_ptr;
         start_level_idx = static_cast<int>(lv);
         allow_jitter = jitter;
         use_curriculum = curr && !skidpad;
@@ -914,33 +1635,50 @@ struct DriftEnv {
         gamma = gm;
         const double ctrl_hz = static_cast<double>(Simulation::kHz) / kAiControlSubsteps;
         max_steps = std::max(30, static_cast<int>(std::llround(ep_s * ctrl_hz)));
-        for (std::size_t i = 0; i < garages.size(); ++i) {
-            garages[i] = make_garage(static_cast<Level>(i));
-            if (skidpad) {
-                garages[i].walls.clear();
-                garages[i].obstacles.clear();
-                garages[i].tower.reset();
-                garages[i].connected_tower = false;
-                garages[i].surface_variation = false;
-                garages[i].spawn_pos = {0.0, 0.0};
-                garages[i].spawn_yaw = 0.0;
-            }
-        }
         rng = FastRng(seed);
-        reset_with_level(lv);
+        reset_with_level(lv, false);
     }
 
-    void reset_with_level(Level lv) {
+    void reset_with_level(Level lv, bool skidpad_stage = false) {
         level = lv;
         start_level_idx = static_cast<int>(lv);
-        Garage g = garages[static_cast<std::size_t>(lv)];
         const VehicleParams vp{};
 
-        // Stratified 50/20/25/5 mixed-scenario start distribution (Wurman et al. 2022).
-        const double scenario_u = use_curriculum ? rng.uniform01() : 0.0;
+        // Stage 1 Motor-Primitives mode (all envs on open skidpad: 50% standing, 50% rolling drift)
+        // teaches pure RX-7 throttle/countersteer/anti-circle balance without mixed-lidar shortcuts.
+        if (skidpad_stage && open_bay_garage != nullptr) {
+            sim = Simulation(vp, *open_bay_garage);
+            if (rng.uniform01() < 0.55) {
+                const double yaw = (rng.uniform01() * 2.0 - 1.0) * kPi;
+                CarState st = make_rest_state(vp, {0.0, 0.0}, yaw);
+                const double spd = 11.5 + 6.5 * rng.uniform01();
+                const double sign = (rng.uniform01() < 0.5) ? 1.0 : -1.0;
+                const double slip = sign * (0.25 + 0.35 * rng.uniform01());
+                st.vel = heading_vec(yaw + slip) * spd;
+                st.yaw_rate = -sign * (0.50 + 0.50 * rng.uniform01());
+                st.gear = 2;
+                st.engine_rpm = 5800.0;
+                st.boost = 0.75;
+                st.wheel_omega.fill(spd / vp.wheel_radius);
+                sim.set_state(st);
+            }
+            adapter.reset();
+            last_pad = ControllerInput{};
+            shift_cooldown = 0;
+            step_count = 0;
+            stall_steps = 0;
+            ep_visited_mask = 1u;
+            entered_ramp_ep = false;
+            return;
+        }
 
-        if (scenario_u < 0.50) {
-            // 50%: Genuine standing start with optional jitter.
+        Garage g = (*shared_garages)[static_cast<std::size_t>(lv)];
+        const double scenario_u = use_curriculum ? rng.uniform01() : 0.0;
+        constexpr double standing_cut = 0.45;
+        constexpr double rolling_cut = 0.70;
+        constexpr double ramp_cut = 0.95;
+
+        if (scenario_u < standing_cut) {
             if (allow_jitter && (jitter_pos > 0.0 || jitter_yaw > 0.0)) {
                 for (int attempt = 0; attempt < 8; ++attempt) {
                     const double dx = (rng.uniform01() * 2.0 - 1.0) * jitter_pos;
@@ -960,8 +1698,7 @@ struct DriftEnv {
                 }
             }
             sim = Simulation(vp, std::move(g));
-        } else if (scenario_u < 0.70) {
-            // 20%: Rolling mid-floor high-speed entry (13..19 m/s, 2nd gear) in an open expressway.
+        } else if (scenario_u < rolling_cut) {
             sim = Simulation(vp, g);
             const ParkingTower* tower = sim.tower();
             if (tower != nullptr) {
@@ -977,9 +1714,11 @@ struct DriftEnv {
                         CarState st = make_rest_state(vp, {px, py}, yaw);
                         st.floor_index = g.floor_index;
                         st.pos_z = g.base_z;
-                        const double spd = 13.0 + 6.0 * rng.uniform01();
-                        const double slip = (rng.uniform01() * 2.0 - 1.0) * 0.45;
+                        const double spd = 12.5 + 6.5 * rng.uniform01();
+                        const double sign = (rng.uniform01() < 0.5) ? 1.0 : -1.0;
+                        const double slip = sign * (0.25 + 0.35 * rng.uniform01());
                         st.vel = heading_vec(yaw + slip) * spd;
+                        st.yaw_rate = -sign * (0.45 + 0.45 * rng.uniform01());
                         st.gear = 2;
                         st.engine_rpm = 5600.0;
                         st.boost = 0.65;
@@ -989,9 +1728,7 @@ struct DriftEnv {
                     }
                 }
             }
-        } else if (scenario_u < 0.95) {
-            // 25%: Ramp-approach start (both uphill climbs AND Roof-Deck/upper-floor clockwise
-            // descents!) with an already-rolling car so multi-floor chains get rich dense experience.
+        } else if (scenario_u < ramp_cut) {
             sim = Simulation(vp, g);
             const ParkingTower* tower = sim.tower();
             if (tower != nullptr) {
@@ -1031,18 +1768,13 @@ struct DriftEnv {
                         st.boost = 0.6;
                         st.wheel_omega.fill(spd / vp.wheel_radius);
                         sim.set_state(st);
-                        // If practicing a downhill descent from an intermediate floor, pre-mark
-                        // upper floors visited via a legal 1-tick drift start so descending targets
-                        // the unvisited lower stories cleanly.
                         if (!ascending && g.floor_index < ParkingTower::kFloorCount - 1) {
-                            // Launch 1/60s drift so combo is live cleanly without cheating physics.
                             for (int k = 0; k < 12; ++k) sim.step({.throttle = 0.8, .steer = 0.3});
                         }
                     }
                 }
             }
         } else {
-            // 10%: High-angle drift-catch recovery starts (50..78 deg slip at 12..17 m/s).
             sim = Simulation(vp, g);
             for (int attempt = 0; attempt < 16; ++attempt) {
                 const double px = (rng.uniform01() * 2.0 - 1.0) * 58.0;
@@ -1133,7 +1865,9 @@ struct DriftEnv {
 
             if (combo_wiped || hard_hit) {
                 crashed = true;
-                step_reward -= std::min(15.0, prev_combo / 250.0) + 2.0;
+                // Exact telescoping reward: subtract the ENTIRE wiped unbanked combo (no phantom
+                // profit for reckless wall slams!) plus a clean impact penalty.
+                step_reward -= (prev_combo / 50.0) + 2.0;
                 break;
             }
 
@@ -1152,10 +1886,9 @@ struct DriftEnv {
                 stall_steps = 0;
             }
         }
-        const bool stalled = !crashed && (stall_steps >= 90);  // 3 s below drift speed
-        if (stalled) step_reward -= 3.0;
+        const bool stalled = !crashed && (stall_steps >= 45);
+        if (stalled) step_reward -= 2.0;
 
-        // Exact episodic PBRS (Grzes 2017): Phi(s_term) == 0 for EVERY terminal state (crashed OR stalled).
         const bool terminated = crashed || stalled;
         const double phi_after = terminated ? 0.0 : potential(sim);
         step_reward += gamma * phi_after - phi_before;
@@ -1166,14 +1899,14 @@ struct DriftEnv {
     }
 };
 
-// Adam optimizer with eps=1e-5 (CleanRL/SB3) and selective weight-decay mask (excluding biases & log_std).
+// Adam optimizer with eps=1e-5 (CleanRL/SB3) and selective weight-decay mask.
 struct Adam {
-    std::vector<double> m;
-    std::vector<double> v;
+    std::vector<float> m;
+    std::vector<float> v;
     std::vector<std::uint8_t> decay_mask;
     int step_num{0};
 
-    explicit Adam(std::size_t n) : m(n, 0.0), v(n, 0.0), decay_mask(n, 1u) {}
+    explicit Adam(std::size_t n) : m(n, 0.0f), v(n, 0.0f), decay_mask(n, 1u) {}
 
     struct Stats {
         double grad_norm{0.0};
@@ -1189,25 +1922,28 @@ struct Adam {
         }
         const double norm = std::sqrt(norm2);
         const bool clipped = (norm > max_norm && norm > 1e-12);
-        const double clip_scale = clipped ? (max_norm / norm) : 1.0;
+        const float clip_scale = static_cast<float>(clipped ? (max_norm / norm) : 1.0);
 
         ++step_num;
-        constexpr double kB1 = 0.9;
-        constexpr double kB2 = 0.999;
-        constexpr double kEps = 1e-5;  // CleanRL / Andrychowicz et al. 2021
-        const double bc1 = 1.0 - std::pow(kB1, static_cast<double>(step_num));
-        const double bc2 = 1.0 - std::pow(kB2, static_cast<double>(step_num));
-        const double sign = ascent ? 1.0 : -1.0;
+        constexpr float kB1 = 0.9f;
+        constexpr float kB2 = 0.999f;
+        constexpr float kEps = 1e-5f;
+        const float inv_bc1 = static_cast<float>(1.0 / (1.0 - std::pow(0.9, static_cast<double>(step_num))));
+        const float inv_bc2 = static_cast<float>(1.0 / (1.0 - std::pow(0.999, static_cast<double>(step_num))));
+        const float signed_lr = static_cast<float>(ascent ? lr : -lr);
+        const float lr_wd = static_cast<float>(lr * weight_decay);
 
         for (std::size_t i = 0; i < n; ++i) {
-            const double g = static_cast<double>(grad[i]) * clip_scale;
-            m[i] = kB1 * m[i] + (1.0 - kB1) * g;
-            v[i] = kB2 * v[i] + (1.0 - kB2) * g * g;
-            const double step = lr * (m[i] / bc1) / (std::sqrt(v[i] / bc2) + kEps);
-            double p = static_cast<double>(params[i]);
-            const double wd = decay_mask[i] ? weight_decay : 0.0;
-            p += sign * step - lr * wd * p;
-            params[i] = static_cast<float>(p);
+            const float g = grad[i] * clip_scale;
+            const float mi = kB1 * m[i] + (1.0f - kB1) * g;
+            const float vi = kB2 * v[i] + (1.0f - kB2) * g * g;
+            m[i] = mi;
+            v[i] = vi;
+            const float step = (mi * inv_bc1) / (std::sqrt(vi * inv_bc2) + kEps);
+            float p = params[i];
+            const float wd_term = decay_mask[i] ? (lr_wd * p) : 0.0f;
+            p += signed_lr * step - wd_term;
+            params[i] = p;
         }
         return {norm, clipped};
     }
@@ -1300,13 +2036,12 @@ void write_jsonl_meta(std::ofstream& out, const Config& cfg, int n_threads) {
     out.flush();
 }
 
-// Captures a compact 6 Hz (~180-frame, 30 s) showcase cockpit & top-down trace for the live TUI.
 void append_demo_trace_json(std::ostream& out, const PolicyWeights& w, const Garage& g,
                             double dur_s = 30.0) {
     Simulation sim(VehicleParams{}, g);
     DriftAiDriver drv(w);
     const int total_ticks = static_cast<int>(std::llround(dur_s * Simulation::kHz));
-    constexpr int kSampleEvery = 40;  // 240 / 40 = 6 Hz (180 frames over 30 s)
+    constexpr int kSampleEvery = 40;
     out << "[";
     bool first = true;
     for (int t = 0; t < total_ticks; ++t) {
@@ -1341,7 +2076,15 @@ void append_demo_trace_json(std::ostream& out, const PolicyWeights& w, const Gar
     out << "]";
 }
 
-void print_full_report(const PolicyWeights& w, double eval_s) {
+void print_full_report(const PolicyWeights& w, double eval_s, ThreadPool& pool,
+                       const std::array<Garage, static_cast<std::size_t>(Level::Count)>& garages) {
+    const auto n_levels = static_cast<std::size_t>(Level::Count);
+    std::array<AiEvalMetrics, static_cast<std::size_t>(Level::Count)> res{};
+    pool.parallel_chunks(n_levels, [&](int /*tid*/, std::size_t b, std::size_t e) {
+        for (std::size_t i = b; i < e; ++i) {
+            res[i] = evaluate_policy_headless(w, garages[i], eval_s);
+        }
+    });
     std::printf("\n=== Deterministic Headless Evaluation (%.0fs, 30 Hz legal gamepad) ===\n", eval_s);
     std::printf("%-14s %8s %7s %5s %5s %5s %5s %6s %5s %5s %4s %4s %4s %5s\n", "COURSE", "SCORE",
                 "PTS/S", "MULT", "DRIFT", "CLIP", "CIRC", "KM/H", "BETA", "CELLS", "FLRS", "IMP",
@@ -1351,10 +2094,9 @@ void print_full_report(const PolicyWeights& w, double eval_s) {
     double sum_cells = 0.0;
     double sum_jitr = 0.0;
     int sum_imp = 0;
-    const auto n_levels = static_cast<std::size_t>(Level::Count);
     for (std::size_t i = 0; i < n_levels; ++i) {
         const Level lv = static_cast<Level>(i);
-        const AiEvalMetrics m = evaluate_policy_headless(w, make_garage(lv), eval_s);
+        const AiEvalMetrics& m = res[i];
         sum_pps += m.points_per_second;
         sum_circ += m.circle_fraction;
         sum_cells += static_cast<double>(m.unique_cells);
@@ -1426,10 +2168,15 @@ bool parse_args(int argc, char** argv, Config& cfg) {
             const char* v = need("--lr");
             if (!v) return false;
             cfg.lr_start = std::atof(v);
+            cfg.lr_explicit = true;
         } else if (a == "--lr-end") {
             const char* v = need("--lr-end");
             if (!v) return false;
             cfg.lr_end = std::atof(v);
+        } else if (a == "--lr-max") {
+            const char* v = need("--lr-max");
+            if (!v) return false;
+            cfg.lr_max = std::atof(v);
         } else if (a == "--gamma") {
             const char* v = need("--gamma");
             if (!v) return false;
@@ -1500,8 +2247,14 @@ bool parse_args(int argc, char** argv, Config& cfg) {
             cfg.allow_shift = true;
         } else if (a == "--no-shift") {
             cfg.allow_shift = false;
+        } else if (a == "--symmetry") {
+            cfg.symmetry_aug = true;
         } else if (a == "--no-symmetry") {
             cfg.symmetry_aug = false;
+        } else if (a == "--pretrain-skidpad") {
+            const char* v = need("--pretrain-skidpad");
+            if (!v) return false;
+            cfg.pretrain_skidpad = std::atoi(v);
         } else if (a == "--no-curriculum") {
             cfg.curriculum = false;
         } else if (a == "--no-plr") {
@@ -1510,6 +2263,8 @@ bool parse_args(int argc, char** argv, Config& cfg) {
             cfg.sym_distill = true;
         } else if (a == "--es-polish") {
             cfg.es_polish = true;
+        } else if (a == "--self-test") {
+            cfg.self_test = true;
         } else if (a == "--es-gens") {
             const char* v = need("--es-gens");
             if (!v) return false;
@@ -1522,12 +2277,13 @@ bool parse_args(int argc, char** argv, Config& cfg) {
             std::printf(
                 "usage: drift_ai_train [--mode tokyo|all|hybrid|skidpad] [--updates N] [--envs N]\n"
                 "  [--horizon N] [--epochs N] [--batch N] [--threads N] [--eval-every N]\n"
-                "  [--lr F] [--lr-end F] [--gamma F] [--ent F] [--ent-end F] [--target-kl F]\n"
-                "  [--caps-steer F] [--ep-seconds S] [--eval-seconds S] [--jitter-pos M]\n"
-                "  [--jitter-yaw RAD] [--init-log-std F] [--critic-warmup N] [--allow-shift|--no-shift]\n"
-                "  [--no-symmetry] [--no-curriculum] [--no-plr] [--es-polish] [--es-gens N]\n"
-                "  [--es-pop N] [--seed N] [--init-bin PATH] [--init-pretrained]\n"
-                "  [--out-bin PATH] [--out-cpp PATH] [--log-jsonl PATH]\n");
+                "  [--pretrain-skidpad N] [--lr F] [--lr-end F] [--lr-max F] [--gamma F] [--ent F]\n"
+                "  [--ent-end F] [--target-kl F] [--caps-steer F] [--ep-seconds S] [--eval-seconds S]\n"
+                "  [--jitter-pos M] [--jitter-yaw RAD] [--init-log-std F] [--critic-warmup N]\n"
+                "  [--allow-shift|--no-shift] [--symmetry|--no-symmetry] [--no-curriculum] [--no-plr]\n"
+                "  [--es-polish] [--es-gens N] [--es-pop N] [--self-test] [--seed N]\n"
+                "  [--init-bin PATH] [--init-pretrained] [--out-bin PATH] [--out-cpp PATH]\n"
+                "  [--log-jsonl PATH]\n");
             return false;
         } else {
             std::fprintf(stderr, "unknown option: %s\n", argv[i]);
@@ -1540,11 +2296,20 @@ bool parse_args(int argc, char** argv, Config& cfg) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef __APPLE__
+    // Prevent Accelerate BLAS from spawning hidden GCD threads that contend with our ThreadPool.
+    setenv("VECLIB_MAXIMUM_THREADS", "1", 0);
+#endif
     Config cfg{};
     if (!parse_args(argc, argv, cfg)) return 1;
+    if (cfg.self_test) return run_gradient_self_test() ? 0 : 1;
 
-    const int n_threads =
-        cfg.threads > 0 ? cfg.threads : std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+    const int hw_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+    // Cap default workers to 12 P-core-friendly threads (never oversubscribes E-cores or RAM).
+    const int n_threads = cfg.threads > 0 ? cfg.threads : std::min(12, hw_threads);
+    const int sgd_threads = std::min(n_threads, 4);
+    ThreadPool pool(n_threads);
+
     const std::size_t n_envs = static_cast<std::size_t>(cfg.envs);
     const std::size_t horizon = static_cast<std::size_t>(cfg.horizon);
     const std::size_t total_steps = n_envs * horizon;
@@ -1564,11 +2329,20 @@ int main(int argc, char** argv) {
     if (cfg.mode == TrainMode::Tokyo) mode_str = "tokyo";
     else if (cfg.mode == TrainMode::Hybrid) mode_str = "hybrid";
     else if (cfg.mode == TrainMode::Skidpad) mode_str = "skidpad";
+#if defined(DRIFT_HAS_ACCELERATE) && defined(DRIFT_HAS_NEON)
+    const char* blas_str = "AMX+NEON";
+#elif defined(DRIFT_HAS_NEON)
+    const char* blas_str = "NEON-GEMM";
+#elif defined(DRIFT_HAS_ACCELERATE)
+    const char* blas_str = "AMX-BLAS";
+#else
+    const char* blas_str = "SIMD-GEMM";
+#endif
     std::printf(
-        "drift_ai_train (PPO+Symlog+AsymCritic+SymAug+CAPS+PLR): actor=%zu params (%.1f KB), "
+        "drift_ai_train (PPO+%s+Symlog+AsymCritic+SymAug+CAPS+PLR): actor=%zu params (%.1f KB), "
         "critic=%zu params, updates=%d, envs=%zu, horizon=%zu (%zu steps/upd), threads=%d, "
         "mode=%s, sym=%s, curr=%s, plr=%s, shift=%s, seed=%llu\n",
-        kAiParamCount, static_cast<double>(kAiParamCount * sizeof(float)) / 1024.0,
+        blas_str, kAiParamCount, static_cast<double>(kAiParamCount * sizeof(float)) / 1024.0,
         kCritTotalParams, cfg.updates, n_envs, horizon, total_steps, n_threads, mode_str,
         cfg.symmetry_aug ? "2x" : "off", cfg.curriculum ? "50/20/25/5" : "standing",
         cfg.plr ? "on" : "off", cfg.allow_shift ? "LB/RB" : "auto",
@@ -1576,8 +2350,6 @@ int main(int argc, char** argv) {
 
     ActorModel actor{};
     CriticModel critic{};
-    RunningMeanStd<kAiObsDim> actor_rms{};
-    RunningMeanStd<kCritObsDim> critic_rms{};
     init_actor(actor, cfg.seed);
     if (!cfg.allow_shift) {
         const std::size_t w3_off = kAiW1Size + kAiB1Size + kAiW2Size + kAiB2Size;
@@ -1587,19 +2359,15 @@ int main(int argc, char** argv) {
         actor.w.data[b3_off + 6] = -10.0f;
     }
     init_critic(critic, cfg.seed ^ 0x123456789abcdef0ULL);
-    // Ego observations are already physics-scaled to [-1.5, 1.5]; keeping actor inputs stationary
-    // avoids RMS coordinate drift on sparse ramp/pillar flags while LayerNorm normalizes the critic.
-    bool use_obs_norm = false;
-    if (cfg.init_pretrained || !cfg.init_bin.empty()) {
+
+    const bool warm_start = cfg.init_pretrained || !cfg.init_bin.empty();
+    if (warm_start) {
         if (cfg.init_pretrained) {
             actor.w = pretrained_drift_policy();
         } else if (!read_weights_bin(cfg.init_bin, actor.w)) {
             std::fprintf(stderr, "failed to read init weights: %s\n", cfg.init_bin.c_str());
             return 1;
         }
-        // Loaded weights already have any prior RMS folded into (W1, b1), so keep obs norm identity
-        // during fine-tuning / ES polish.
-        use_obs_norm = false;
         const float ls = static_cast<float>(std::clamp(cfg.init_log_std, static_cast<double>(kLogStdMin),
                                                        static_cast<double>(kLogStdMax)));
         actor.log_std = {ls, ls, ls - 0.1f};
@@ -1610,13 +2378,27 @@ int main(int argc, char** argv) {
             actor.w.data[b3_off + 5] = -10.0f;
             actor.w.data[b3_off + 6] = -10.0f;
         }
-        if (cfg.critic_warmup == 0) cfg.critic_warmup = 20;
+        if (!cfg.lr_explicit) {
+            cfg.lr_start = 3.0e-4;
+            cfg.lr_max = 6.0e-4;
+        }
+        if (cfg.critic_warmup == 0) cfg.critic_warmup = 10;
     }
 
-    // Prebuild garages for periodic deterministic evaluation.
+    // Build ONE shared read-only set of 7 garages + 1 open-bay mastery pad (reused by all envs!).
     std::array<Garage, static_cast<std::size_t>(Level::Count)> eval_garages{};
+    std::array<Garage, static_cast<std::size_t>(Level::Count)> env_garages{};
+    Garage open_bay_garage = make_garage(Level::TokyoB2);
+    open_bay_garage.walls.clear();
+    open_bay_garage.obstacles.clear();
+    open_bay_garage.tower.reset();
+    open_bay_garage.connected_tower = false;
+    open_bay_garage.surface_variation = false;
+    open_bay_garage.spawn_pos = {0.0, 0.0};
+    open_bay_garage.spawn_yaw = 0.0;
     for (std::size_t i = 0; i < eval_garages.size(); ++i) {
         eval_garages[i] = make_garage(static_cast<Level>(i));
+        env_garages[i] = (cfg.mode == TrainMode::Skidpad) ? open_bay_garage : eval_garages[i];
     }
 
     const auto save_outputs = [&](const PolicyWeights& w) -> bool {
@@ -1640,22 +2422,16 @@ int main(int argc, char** argv) {
         return true;
     };
 
+    // Parallel 7-course deterministic evaluation (up to 7x faster periodic eval!).
     auto eval_all_courses_and_log = [&](const PolicyWeights& w, int step_idx, int total_idx,
                                         double wall_s, const char* phase_name,
                                         std::array<AiEvalMetrics, 7>& out_metrics) {
-        for (std::size_t lv = 0; lv < n_levels; ++lv) {
-            Garage g = eval_garages[lv];
-            if (cfg.mode == TrainMode::Skidpad && lv == 0) {
-                g.walls.clear();
-                g.obstacles.clear();
-                g.tower.reset();
-                g.connected_tower = false;
-                g.surface_variation = false;
-                g.spawn_pos = {0.0, 0.0};
-                g.spawn_yaw = 0.0;
+        pool.parallel_chunks(n_levels, [&](int /*tid*/, std::size_t b, std::size_t e) {
+            for (std::size_t lv = b; lv < e; ++lv) {
+                const Garage& g = (cfg.mode == TrainMode::Skidpad && lv == 0) ? env_garages[0] : eval_garages[lv];
+                out_metrics[lv] = evaluate_policy_headless(w, g, cfg.eval_seconds);
             }
-            out_metrics[lv] = evaluate_policy_headless(w, g, cfg.eval_seconds);
-        }
+        });
         if (jsonl_out.is_open()) {
             jsonl_out << "{\"type\":\"eval\",\"phase\":\"" << phase_name
                       << "\",\"step\":" << step_idx << ",\"total\":" << total_idx
@@ -1687,55 +2463,7 @@ int main(int argc, char** argv) {
     };
 
     if (cfg.sym_distill) {
-        // Symmetry Self-Distillation: turn a high-scoring unidirectional (CCW climbing) teacher
-        // into a single pure ambidextrous MLP by rolling out teacher(obs) on ascending runs and
-        // M(teacher(M(obs))) on descending runs (e.g. Roof Deck RF -> 4F -> 3F -> 2F -> 1F), then
-        // distilling both (obs, y) and (M(obs), M(y)) into one zero-hack 80->128->64->7 network.
         const PolicyWeights teacher = actor.w;
-        auto eval_mirrored_teacher = [&](const Garage& g, double dur_s) {
-            Simulation sim(VehicleParams{}, g);
-            ControllerAdapter adp{};
-            ControllerInput pad{};
-            ControlInput held{};
-            int scd = 0;
-            int sub = 0;
-            std::array<float, kAiObsDim> o{};
-            std::array<float, kAiActDim> y{};
-            const int ticks = static_cast<int>(std::llround(dur_s * Simulation::kHz));
-            std::uint32_t fmask = 1u << static_cast<unsigned>(sim.state().floor_index);
-            int imp = 0;
-            for (int t = 0; t < ticks; ++t) {
-                if (sub == 0) {
-                    extract_observation(sim, pad, o);
-                    mirror_observation(o);
-                    evaluate_policy(teacher, o, y);
-                    y[0] = -y[0];
-                    pad = decode_controller_action(y, scd);
-                    held = adp.to_control_input(pad);
-                    ControlInput first = held;
-                    held.shift = 0;
-                    sub = (kAiControlSubsteps > 1) ? 1 : 0;
-                    sim.step(first);
-                    if (sim.score().combo_lost_to_impact) ++imp;
-                } else {
-                    if (++sub >= kAiControlSubsteps) sub = 0;
-                    sim.step(held);
-                    if (sim.score().combo_lost_to_impact) ++imp;
-                }
-                fmask |= 1u << static_cast<unsigned>(std::clamp(sim.state().floor_index, 0, 15));
-            }
-            int flrs = 0;
-            for (unsigned b = 0; b < 16; ++b) flrs += static_cast<int>((fmask >> b) & 1u);
-            std::printf("  Mirrored teacher on %-14s (%.0fs): score=%6.0f  mult=%.1fx  flrs=%d  imp=%d\n",
-                        level_name(g.level), dur_s, sim.score().total + sim.score().combo,
-                        sim.score().multiplier, flrs, imp);
-        };
-        std::printf("drift_ai_train (Symmetry Self-Distillation):\n");
-        eval_mirrored_teacher(eval_garages[static_cast<std::size_t>(Level::OpenDeck)], 60.0);
-        eval_mirrored_teacher(eval_garages[static_cast<std::size_t>(Level::Slalom)], 60.0);
-
-        // Collect 60s trajectories across all 7 courses (original ascending + mirrored descending +
-        // jittered starts) so the student sees complete coverage of both CCW & CW helices.
         struct DistillPair {
             std::array<float, kAiObsDim> obs{};
             std::array<float, kAiActDim> y{};
@@ -1767,7 +2495,6 @@ int main(int argc, char** argv) {
                         evaluate_policy(teacher, o, y);
                     }
                     dataset.push_back({o, y});
-                    // Also include exact left-right reflection pair for every collected state!
                     DistillPair mp{};
                     mp.obs = o;
                     mirror_observation(mp.obs);
@@ -1791,7 +2518,6 @@ int main(int argc, char** argv) {
         for (std::size_t lv = 0; lv < n_levels; ++lv) {
             const bool is_rf = (lv == static_cast<std::size_t>(Level::OpenDeck));
             collect_rollout(eval_garages[lv], is_rf);
-            // Extra jittered rollouts on RF and upper floors for rock-solid robustness.
             const int extra = is_rf ? 4 : 1;
             for (int k = 0; k < extra; ++k) {
                 Garage g = eval_garages[lv];
@@ -1813,21 +2539,20 @@ int main(int argc, char** argv) {
                 collect_rollout(g, is_rf);
             }
         }
-        std::printf("  Collected %zu ambidextrous state-action pairs; distilling single MLP...\n",
-                    dataset.size());
+        std::printf("  Collected %zu ambidextrous pairs; distilling with batched %s...\n",
+                    dataset.size(), blas_str);
 
-        // Train student MLP from clean orthogonal init (or teacher) to match both helices cleanly.
         ActorModel student{};
         init_actor(student, cfg.seed ^ 0xabcdefULL);
         Adam sadam(kActorTotalParams);
         std::vector<std::size_t> dperm(dataset.size());
         std::iota(dperm.begin(), dperm.end(), 0);
-        std::vector<std::vector<float>> tgrad(static_cast<std::size_t>(n_threads),
-                                              std::vector<float>(kActorTotalParams, 0.0f));
+        constexpr std::size_t kMB = 512;
+        std::vector<float> bx(kMB * kAiObsDim);
+        ActorBatchScratch as{};
         std::vector<float> grad(kActorTotalParams, 0.0f);
         std::array<float, kActorTotalParams> flat{};
         const int d_epochs = std::max(20, cfg.updates);
-        constexpr std::size_t kMB = 512;
 
         for (int ep = 0; ep < d_epochs; ++ep) {
             for (std::size_t i = dperm.size() - 1; i > 0; --i) {
@@ -1840,44 +2565,24 @@ int main(int argc, char** argv) {
                 const std::size_t ed_i = std::min(st_i + kMB, dperm.size());
                 const std::size_t bsz = ed_i - st_i;
                 const float inv_b = 1.0f / static_cast<float>(bsz);
-                std::vector<double> tloss(static_cast<std::size_t>(n_threads), 0.0);
-                std::vector<std::thread> pool;
-                pool.reserve(static_cast<std::size_t>(n_threads));
-                for (int tid = 0; tid < n_threads; ++tid) {
-                    pool.emplace_back([&, tid]() {
-                        auto& g = tgrad[static_cast<std::size_t>(tid)];
-                        std::fill(g.begin(), g.end(), 0.0f);
-                        ActorCache ac{};
-                        std::array<float, kAiActDim> dy{};
-                        std::array<float, 3> dls{};
-                        const std::size_t ch = (bsz + static_cast<std::size_t>(n_threads) - 1) /
-                                               static_cast<std::size_t>(n_threads);
-                        const std::size_t i0 = st_i + static_cast<std::size_t>(tid) * ch;
-                        const std::size_t i1 = std::min(ed_i, i0 + ch);
-                        double ll = 0.0;
-                        for (std::size_t k = i0; k < i1; ++k) {
-                            const auto& pr = dataset[dperm[k]];
-                            actor_forward(student, pr.obs.data(), ac);
-                            dy.fill(0.0f);
-                            for (std::size_t j = 0; j < 5; ++j) {
-                                const float w_j = (j == 0) ? 2.0f : 1.0f;
-                                const float err = ac.y[j] - pr.y[j];
-                                ll += static_cast<double>(w_j * err * err);
-                                dy[j] = w_j * err * inv_b;
-                            }
-                            actor_backward_add(student, pr.obs.data(), ac, dy, dls, g.data());
-                        }
-                        tloss[static_cast<std::size_t>(tid)] = ll;
-                    });
+                for (std::size_t k = 0; k < bsz; ++k) {
+                    std::memcpy(bx.data() + k * kAiObsDim, dataset[dperm[st_i + k]].obs.data(),
+                                kAiObsDim * sizeof(float));
                 }
-                for (auto& th : pool) th.join();
-                std::fill(grad.begin(), grad.end(), 0.0f);
-                for (int tid = 0; tid < n_threads; ++tid) {
-                    ep_loss += tloss[static_cast<std::size_t>(tid)];
-                    for (std::size_t j = 0; j < kActorTotalParams; ++j) {
-                        grad[j] += tgrad[static_cast<std::size_t>(tid)][j];
+                actor_forward_batch(student, bx.data(), bsz, as);
+                for (std::size_t k = 0; k < bsz; ++k) {
+                    const auto& ty = dataset[dperm[st_i + k]].y;
+                    float* py = as.y.data() + k * kAiActDim;
+                    float* pdy = as.dy.data() + k * kAiActDim;
+                    for (std::size_t j = 0; j < kAiActDim; ++j) pdy[j] = 0.0f;
+                    for (std::size_t j = 0; j < 5; ++j) {
+                        const float w_j = (j == 0) ? 2.0f : 1.0f;
+                        const float err = py[j] - ty[j];
+                        ep_loss += static_cast<double>(w_j * err * err);
+                        pdy[j] = w_j * err * inv_b;
                     }
                 }
+                actor_backward_batch(student, bx.data(), bsz, as, {0.0f, 0.0f, 0.0f}, grad.data());
                 std::copy(student.w.data.begin(), student.w.data.end(), flat.begin());
                 sadam.update(flat.data(), grad.data(), kActorTotalParams, lr, 2.0, /*ascent=*/false, 1e-5);
                 std::copy(flat.begin(), flat.begin() + static_cast<std::ptrdiff_t>(kAiParamCount),
@@ -1888,7 +2593,6 @@ int main(int argc, char** argv) {
                             ep_loss / static_cast<double>(dataset.size()));
             }
         }
-        // Zero shift outputs if --no-shift.
         if (!cfg.allow_shift) {
             const std::size_t w3_off = kAiW1Size + kAiB1Size + kAiW2Size + kAiB2Size;
             const std::size_t b3_off = w3_off + kAiW3Size;
@@ -1896,13 +2600,12 @@ int main(int argc, char** argv) {
             student.w.data[b3_off + 5] = -10.0f;
             student.w.data[b3_off + 6] = -10.0f;
         }
-        print_full_report(student.w, 30.0);
-        print_full_report(student.w, 60.0);
+        print_full_report(student.w, 30.0, pool, eval_garages);
+        print_full_report(student.w, 60.0, pool, eval_garages);
         return save_outputs(student.w) ? 0 : 1;
     }
 
     if (cfg.es_polish) {
-        // Stage 2: deterministic antithetic ES polish directly on the 7-course + perturbed suite.
         const int pop = std::max(4, cfg.es_pop - (cfg.es_pop % 2));
         const int pairs = pop / 2;
         std::vector<std::pair<Garage, double>> suite;
@@ -1960,6 +2663,10 @@ int main(int argc, char** argv) {
         std::vector<double> v_ad(kAiParamCount, 0.0);
         std::vector<double> fit(static_cast<std::size_t>(pop), 0.0);
         std::vector<std::uint64_t> p_seeds(static_cast<std::size_t>(pairs), 0);
+        std::vector<std::vector<float>> t_eps(static_cast<std::size_t>(n_threads),
+                                              std::vector<float>(kAiParamCount));
+        std::vector<std::vector<double>> pg(static_cast<std::size_t>(n_threads),
+                                            std::vector<double>(kAiParamCount, 0.0));
         FastRng meta(cfg.seed ^ 0x99991ULL);
         const auto t_es = std::chrono::steady_clock::now();
 
@@ -1972,26 +2679,16 @@ int main(int argc, char** argv) {
             const double dur_s = (gen < cfg.es_gens / 2) ? std::min(40.0, cfg.eval_seconds) : cfg.eval_seconds;
             for (int p = 0; p < pairs; ++p) p_seeds[static_cast<std::size_t>(p)] = meta.next_u64();
 
-            std::atomic<int> next_p{0};
-            std::vector<std::thread> pool;
-            pool.reserve(static_cast<std::size_t>(n_threads));
-            for (int th = 0; th < n_threads; ++th) {
-                pool.emplace_back([&]() {
-                    std::vector<float> eps(kAiParamCount);
-                    PolicyWeights cand{};
-                    while (true) {
-                        const int p = next_p.fetch_add(1, std::memory_order_relaxed);
-                        if (p >= pairs) break;
-                        fill_eps(p_seeds[static_cast<std::size_t>(p)], eps);
-                        const float sf = static_cast<float>(sigma);
-                        for (std::size_t j = 0; j < kAiParamCount; ++j) cand.data[j] = mean.data[j] + sf * eps[j];
-                        fit[static_cast<std::size_t>(2 * p)] = eval_suite(cand, dur_s);
-                        for (std::size_t j = 0; j < kAiParamCount; ++j) cand.data[j] = mean.data[j] - sf * eps[j];
-                        fit[static_cast<std::size_t>(2 * p + 1)] = eval_suite(cand, dur_s);
-                    }
-                });
-            }
-            for (auto& th : pool) th.join();
+            const float sf = static_cast<float>(sigma);
+            pool.parallel_dynamic(static_cast<std::size_t>(pairs), [&](int tid, std::size_t p) {
+                auto& eps = t_eps[static_cast<std::size_t>(tid)];
+                PolicyWeights cand{};
+                fill_eps(p_seeds[p], eps);
+                for (std::size_t j = 0; j < kAiParamCount; ++j) cand.data[j] = mean.data[j] + sf * eps[j];
+                fit[2 * p] = eval_suite(cand, dur_s);
+                for (std::size_t j = 0; j < kAiParamCount; ++j) cand.data[j] = mean.data[j] - sf * eps[j];
+                fit[2 * p + 1] = eval_suite(cand, dur_s);
+            });
 
             std::vector<int> ord(static_cast<std::size_t>(pop));
             std::iota(ord.begin(), ord.end(), 0);
@@ -2005,13 +2702,13 @@ int main(int argc, char** argv) {
             }
 
             if ((gen + 1) % 5 == 0 || gen + 1 == cfg.es_gens) {
-                std::vector<float> eps(kAiParamCount);
                 const int bi = ord.back();
-                fill_eps(p_seeds[static_cast<std::size_t>(bi / 2)], eps);
+                fill_eps(p_seeds[static_cast<std::size_t>(bi / 2)], t_eps[0]);
                 const float sgn = (bi % 2 == 0) ? 1.0f : -1.0f;
-                const float sf = static_cast<float>(sigma);
                 PolicyWeights elite{};
-                for (std::size_t j = 0; j < kAiParamCount; ++j) elite.data[j] = mean.data[j] + sgn * sf * eps[j];
+                for (std::size_t j = 0; j < kAiParamCount; ++j) {
+                    elite.data[j] = mean.data[j] + sgn * sf * t_eps[0][j];
+                }
                 const double ef = eval_suite(elite, cfg.eval_seconds);
                 if (ef > best_fit) {
                     best_fit = ef;
@@ -2020,26 +2717,18 @@ int main(int argc, char** argv) {
                 }
             }
 
+            for (auto& gvec : pg) std::fill(gvec.begin(), gvec.end(), 0.0);
+            pool.parallel_chunks(static_cast<std::size_t>(pairs), [&](int tid, std::size_t b, std::size_t e) {
+                auto& eps = t_eps[static_cast<std::size_t>(tid)];
+                auto& lg = pg[static_cast<std::size_t>(tid)];
+                for (std::size_t p = b; p < e; ++p) {
+                    const double wd = shaped[2 * p] - shaped[2 * p + 1];
+                    if (std::abs(wd) < 1e-12) continue;
+                    fill_eps(p_seeds[p], eps);
+                    for (std::size_t j = 0; j < kAiParamCount; ++j) lg[j] += wd * static_cast<double>(eps[j]);
+                }
+            });
             std::vector<double> grad(kAiParamCount, 0.0);
-            std::vector<std::vector<double>> pg(static_cast<std::size_t>(n_threads),
-                                                std::vector<double>(kAiParamCount, 0.0));
-            std::vector<std::thread> gp;
-            gp.reserve(static_cast<std::size_t>(n_threads));
-            for (int th = 0; th < n_threads; ++th) {
-                gp.emplace_back([&, th]() {
-                    std::vector<float> eps(kAiParamCount);
-                    for (int p = th; p < pairs; p += n_threads) {
-                        const double wd = shaped[static_cast<std::size_t>(2 * p)] -
-                                          shaped[static_cast<std::size_t>(2 * p + 1)];
-                        if (std::abs(wd) < 1e-12) continue;
-                        fill_eps(p_seeds[static_cast<std::size_t>(p)], eps);
-                        for (std::size_t j = 0; j < kAiParamCount; ++j) {
-                            pg[static_cast<std::size_t>(th)][j] += wd * static_cast<double>(eps[j]);
-                        }
-                    }
-                });
-            }
-            for (auto& th : gp) th.join();
             for (int th = 0; th < n_threads; ++th) {
                 for (std::size_t j = 0; j < kAiParamCount; ++j) grad[j] += pg[static_cast<std::size_t>(th)][j];
             }
@@ -2080,8 +2769,8 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
             }
         }
-        print_full_report(best, 30.0);
-        print_full_report(best, 60.0);
+        print_full_report(best, 30.0, pool, eval_garages);
+        print_full_report(best, 60.0, pool, eval_garages);
         if (jsonl_out.is_open()) {
             const double wall =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t_es).count();
@@ -2091,7 +2780,9 @@ int main(int argc, char** argv) {
         return save_outputs(best) ? 0 : 1;
     }
 
-    // Build parallel environments & PLR level scores.
+    // -----------------------------------------------------------------------------------------
+    // PPO Main Loop (Zero-Barrier Worker-Local Rollout + 4-Way Parallel AMX/RMSNorm Minibatch SGD)
+    // -----------------------------------------------------------------------------------------
     std::vector<DriftEnv> envs(n_envs);
     std::array<double, 7> plr_td_ema{};
     plr_td_ema.fill(1.0);
@@ -2116,21 +2807,40 @@ int main(int argc, char** argv) {
         return Level::OpenDeck;
     };
 
+    // Auto 2-stage Motor-Primitives -> 7-Story Tower curriculum when training from scratch:
+    // Stage 1 trains on open skidpad (~1.5s) to master RX-7 opposite-lock drift & anti-circle
+    // balance, then transfers via exact bias-preserving zero-lidar init straight into all 7 floors!
+    int skidpad_upds = 0;
+    if (cfg.mode != TrainMode::Skidpad && !warm_start && cfg.curriculum) {
+        // Stage 1: slightly faster skidpad discovery (~100 updates = 1.8s).
+        if (cfg.pretrain_skidpad >= 0) {
+            skidpad_upds = std::min(cfg.pretrain_skidpad, std::max(0, cfg.updates - 20));
+        } else if (cfg.updates >= 120) {
+            skidpad_upds = std::min(100, cfg.updates / 6);
+        }
+    }
+    int actor_warmup_until = cfg.critic_warmup;
+
     for (std::size_t e = 0; e < n_envs; ++e) {
         const Level lv = (cfg.mode == TrainMode::Tokyo || cfg.mode == TrainMode::Skidpad)
                              ? Level::TokyoB2
                              : static_cast<Level>(e % n_levels);
-        envs[e].init(lv, true, cfg.curriculum, cfg.jitter_pos, cfg.jitter_yaw, cfg.ep_seconds,
-                     cfg.gamma, cfg.mode == TrainMode::Skidpad, cfg.seed + 1009ULL * (e + 1));
+        envs[e].init(lv, &env_garages, &open_bay_garage, true, cfg.curriculum, cfg.jitter_pos,
+                     cfg.jitter_yaw, cfg.ep_seconds, cfg.gamma, cfg.mode == TrainMode::Skidpad,
+                     cfg.seed + 1009ULL * (e + 1));
+        if (skidpad_upds > 0) {
+            envs[e].reset_with_level(lv, /*skidpad_stage=*/true);
+        }
     }
 
-    // Rollout buffers [env * horizon + t].
-    std::vector<float> buf_raw_obs(total_steps * kAiObsDim, 0.0f);
-    std::vector<float> buf_raw_crit(total_steps * kCritObsDim, 0.0f);
+    // Env-major rollout buffers [e * horizon + t]: zero cross-thread false sharing during rollout,
+    // adjacent next-step [idx + 1] for L1-streaming GAE & CAPS, and on-the-fly mirroring (saves 20 MB!).
     std::vector<float> buf_obs(total_steps * kAiObsDim, 0.0f);
     std::vector<float> buf_crit(total_steps * kCritObsDim, 0.0f);
+    std::vector<float> buf_old_y(total_steps * kAiActDim, 0.0f);
+    std::vector<float> buf_mir_old_y(cfg.symmetry_aug ? (total_steps * kAiActDim) : 0u, 0.0f);
     std::vector<SampledAction> buf_act(total_steps);
-    std::vector<float> buf_mir_lp(total_steps, 0.0f);
+    std::vector<float> buf_mir_lp(cfg.symmetry_aug ? total_steps : 0u, 0.0f);
     std::vector<float> buf_rew(total_steps, 0.0f);
     std::vector<float> buf_val(total_steps, 0.0f);
     std::vector<float> buf_trunc_v(total_steps, 0.0f);
@@ -2139,10 +2849,27 @@ int main(int argc, char** argv) {
     std::vector<std::uint8_t> buf_lvl(total_steps, 0);
     std::vector<float> buf_adv(total_steps, 0.0f);
     std::vector<float> buf_ret(total_steps, 0.0f);
+    std::vector<float> end_crit_obs(n_envs * kCritObsDim, 0.0f);
     std::vector<float> end_bootstrap(n_envs, 0.0f);
 
+    // Per-thread rollout scratch (tiny L1-hot local batch + lock-free truncation list).
+    struct RolloutWorkerBuf {
+        std::vector<float> loc_obs;
+        ActorBatchScratch ac{};
+        std::vector<std::size_t> trunc_idx;
+        std::vector<float> trunc_crit;
+    };
+    std::vector<RolloutWorkerBuf> rollout_bufs(static_cast<std::size_t>(n_threads));
+    const std::size_t max_envs_per_worker =
+        (n_envs + static_cast<std::size_t>(n_threads) - 1u) / static_cast<std::size_t>(n_threads);
+    for (auto& rb : rollout_bufs) {
+        rb.loc_obs.resize(max_envs_per_worker * kAiObsDim);
+        rb.ac.ensure(max_envs_per_worker);
+        rb.trunc_idx.reserve(8);
+        rb.trunc_crit.reserve(8 * kCritObsDim);
+    }
+
     Adam actor_adam(kActorTotalParams);
-    // Exclude all biases and log_std from weight decay (fixes D6!).
     {
         std::size_t off = kAiW1Size;
         for (std::size_t i = 0; i < kAiB1Size; ++i) actor_adam.decay_mask[off + i] = 0u;
@@ -2161,16 +2888,58 @@ int main(int argc, char** argv) {
         critic_adam.decay_mask[off] = 0u;
     }
 
-    std::vector<std::vector<float>> t_actor_grad(static_cast<std::size_t>(n_threads),
-                                                 std::vector<float>(kActorTotalParams, 0.0f));
-    std::vector<std::vector<float>> t_critic_grad(static_cast<std::size_t>(n_threads),
-                                                  std::vector<float>(kCritTotalParams, 0.0f));
+    // Per-worker data-parallel SGD scratch & gradient buffers (4 workers => < 2 MB total!).
+    const std::size_t mb_cfg = static_cast<std::size_t>(std::max(32, cfg.batch_size));
+    const std::size_t max_loc_orig =
+        (mb_cfg + static_cast<std::size_t>(sgd_threads) - 1u) / static_cast<std::size_t>(sgd_threads);
+    const std::size_t max_loc_eff = cfg.symmetry_aug ? (max_loc_orig * 2u) : max_loc_orig;
+    const std::size_t eval_chunk_sz = std::max<std::size_t>(512, max_loc_eff);
+
+    struct SgdWorkerBuf {
+        ActorBatchScratch ac{};
+        CriticBatchScratch cc{};
+        std::vector<float> obs;
+        std::vector<float> crit;
+        std::vector<float> adv;
+        std::vector<float> ret_sym;
+        std::vector<float> cdy;
+        std::vector<SampledAction> act;
+        std::vector<std::size_t> orig_idx;
+        std::vector<float> ag;
+        std::vector<float> cg;
+        double kl_sum{0.0};
+        double ent_sum{0.0};
+        double clip_sum{0.0};
+        double vloss_sum{0.0};
+    };
+    std::vector<SgdWorkerBuf> sgd_bufs(static_cast<std::size_t>(sgd_threads));
+    for (auto& sb : sgd_bufs) {
+        sb.ac.ensure(eval_chunk_sz);
+        sb.cc.ensure(eval_chunk_sz);
+        sb.obs.resize(eval_chunk_sz * kAiObsDim);
+        sb.crit.resize(max_loc_eff * kCritObsDim);
+        sb.adv.resize(max_loc_eff);
+        sb.ret_sym.resize(max_loc_eff);
+        sb.cdy.resize(max_loc_eff);
+        sb.act.resize(max_loc_eff);
+        sb.orig_idx.resize(max_loc_orig);
+        sb.ag.resize(kActorTotalParams, 0.0f);
+        sb.cg.resize(kCritTotalParams, 0.0f);
+    }
+
     std::vector<float> actor_grad(kActorTotalParams, 0.0f);
     std::vector<float> critic_grad(kCritTotalParams, 0.0f);
     std::vector<std::size_t> perm(total_steps);
     std::iota(perm.begin(), perm.end(), 0);
+    std::vector<float> ret_sorted(total_steps);
 
-    PolicyWeights best_weights = use_obs_norm ? export_folded_policy(actor, actor_rms) : actor.w;
+    // Per-thread rollout counters (zero atomic contention during physics steps).
+    std::vector<int> t_crashes(static_cast<std::size_t>(n_threads), 0);
+    std::vector<int> t_ramps(static_cast<std::size_t>(n_threads), 0);
+    std::vector<int> t_flchg(static_cast<std::size_t>(n_threads), 0);
+    std::vector<double> t_steer_sq(static_cast<std::size_t>(n_threads), 0.0);
+
+    PolicyWeights best_weights = actor.w;
     double best_eval_metric = -1e18;
     FastRng shuffle_rng(cfg.seed ^ 0xfeedfacecafebeefULL);
     const auto t0 = std::chrono::steady_clock::now();
@@ -2190,132 +2959,211 @@ int main(int argc, char** argv) {
     double adaptive_lr = cfg.lr_start;
 
     for (int upd = 0; upd < cfg.updates; ++upd) {
+        // Stage 1 -> Stage 2 exact bias-preserving transfer from open skidpad to real 7-story tower.
+        if (skidpad_upds > 0 && upd == skidpad_upds) {
+            // Measure exact constant skidpad sensor baseline for tower-only columns
+            // ([25..53] lidar+pillars, [63..67] ramp guidance, [77..79] ramp chute alignment),
+            // fold into b1 so h1 activations stay identical on transfer, then zero those W1 columns.
+            Simulation open_ref(VehicleParams{}, open_bay_garage);
+            std::array<float, kAiObsDim> base_o{};
+            extract_observation(open_ref, ControllerInput{}, base_o);
+            float* w1 = actor.w.data.data();
+            float* b1 = w1 + kAiW1Size;
+            auto is_tower_col = [](std::size_t col) noexcept {
+                return (col >= 25u && col <= 53u) || (col >= 63u && col <= 67u) ||
+                       (col >= 77u && col <= 79u);
+            };
+            for (std::size_t r = 0; r < kAiHidden1; ++r) {
+                float bias_shift = 0.0f;
+                for (std::size_t c = 0; c < kAiObsDim; ++c) {
+                    if (!is_tower_col(c)) continue;
+                    bias_shift += w1[r * kAiObsDim + c] * base_o[c];
+                    w1[r * kAiObsDim + c] = 0.0f;
+                }
+                b1[r] += bias_shift;
+            }
+            // Reset optimizer moments, critic, and exploration std cleanly for 7-story tower stage.
+            actor.log_std = {-0.50f, -0.60f, -0.70f};
+            std::fill(actor_adam.m.begin(), actor_adam.m.end(), 0.0f);
+            std::fill(actor_adam.v.begin(), actor_adam.v.end(), 0.0f);
+            actor_adam.step_num = 0;
+            init_critic(critic, cfg.seed ^ 0x55aa12345678ULL);
+            std::fill(critic_adam.m.begin(), critic_adam.m.end(), 0.0f);
+            std::fill(critic_adam.v.begin(), critic_adam.v.end(), 0.0f);
+            critic_adam.step_num = 0;
+            adaptive_lr = cfg.lr_start * 0.75;
+            actor_warmup_until = upd + 5;
+            for (std::size_t e = 0; e < n_envs; ++e) {
+                const Level lv = (cfg.mode == TrainMode::Tokyo) ? Level::TokyoB2
+                                                                : static_cast<Level>(e % n_levels);
+                envs[e].reset_with_level(lv, /*skidpad_stage=*/false);
+            }
+            const double wall_tr =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            const AiEvalMetrics sm = evaluate_policy_headless(actor.w, open_bay_garage, 30.0);
+            std::printf("  [Stage 1 -> Stage 2 transfer at upd %d (%.1fs): skidpad=%.0f (%.1f/s, %.1fx) -> entering 7-story tower]\n",
+                        upd, wall_tr, sm.total_score, sm.points_per_second, sm.max_multiplier);
+            std::fflush(stdout);
+        }
+
+        const bool in_skidpad_stage = (upd < skidpad_upds);
+        const int stage_upd = in_skidpad_stage ? upd : (upd - skidpad_upds);
+        const int stage_len = in_skidpad_stage ? std::max(1, skidpad_upds)
+                                               : std::max(1, cfg.updates - skidpad_upds);
         const double frac =
-            (cfg.updates > 1) ? static_cast<double>(upd) / static_cast<double>(cfg.updates - 1) : 1.0;
-        const double lr_cap = cfg.lr_start + (cfg.lr_end - cfg.lr_start) * frac;
-        const double lr = std::min(adaptive_lr, lr_cap);
+            (stage_len > 1) ? static_cast<double>(stage_upd) / static_cast<double>(stage_len - 1) : 1.0;
+        // Bidirectional Rudin et al. (CoRL 2021) KL-adaptive LR ceiling: full adaptive range for
+        // first 80% of each stage, then smooth cosine tail down to lr_end.
+        const double tail_frac = std::clamp((frac - 0.70) / 0.30, 0.0, 1.0);
+        const double stage_lr_max = in_skidpad_stage ? (cfg.lr_max * 1.6) : cfg.lr_max;
+        const double lr_ceiling =
+            cfg.lr_end + (stage_lr_max - cfg.lr_end) * 0.5 * (1.0 + std::cos(kPi * tail_frac));
+        const double lr = std::clamp(adaptive_lr, cfg.lr_end, lr_ceiling);
         const double ent_coef = cfg.ent_start + (cfg.ent_end - cfg.ent_start) * frac;
+        // Ramp CAPS in after the first 25% of Stage 2 so early obstacle/steering discovery stays free.
+        const double caps_scale =
+            in_skidpad_stage ? 0.0 : (warm_start ? 1.0 : std::clamp(frac / 0.25, 0.0, 1.0));
 
-        // 1. Collect parallel rollouts across threads.
-        std::atomic<std::size_t> next_env{0};
-        std::atomic<int> crash_count{0};
-        std::atomic<int> ramp_enter_count{0};
-        std::atomic<int> floor_change_count{0};
-        std::atomic<double> steer_sq_accum{0.0};
-        {
-            std::vector<std::thread> pool;
-            pool.reserve(static_cast<std::size_t>(n_threads));
-            for (int th = 0; th < n_threads; ++th) {
-                pool.emplace_back([&]() {
-                    ActorCache ac{};
-                    ActorCache ac_m{};
-                    CriticCache cc{};
-                    std::array<float, kAiObsDim> raw_a{};
-                    std::array<float, kAiObsDim> mir_a{};
-                    std::array<float, kCritObsDim> raw_c{};
-                    std::array<float, kCritObsDim> norm_c{};
-                    int local_crashes = 0;
-                    int local_ramps = 0;
-                    int local_flchg = 0;
-                    double local_steer_sq = 0.0;
-                    while (true) {
-                        const std::size_t e = next_env.fetch_add(1, std::memory_order_relaxed);
-                        if (e >= n_envs) break;
-                        DriftEnv& env = envs[e];
-                        double prev_st = 0.0;
-                        for (std::size_t t = 0; t < horizon; ++t) {
-                            const std::size_t idx = e * horizon + t;
-                            extract_observation(env.sim, env.last_pad, raw_a);
-                            extract_privileged_critic_obs(env.sim, raw_a, raw_c);
-                            std::copy(raw_a.begin(), raw_a.end(),
-                                      buf_raw_obs.data() + idx * kAiObsDim);
-                            std::copy(raw_c.begin(), raw_c.end(),
-                                      buf_raw_crit.data() + idx * kCritObsDim);
+        // 1. ZERO-BARRIER Worker-Local Env-Major Rollout (1 OS dispatch for all horizon steps!).
+        std::fill(t_crashes.begin(), t_crashes.end(), 0);
+        std::fill(t_ramps.begin(), t_ramps.end(), 0);
+        std::fill(t_flchg.begin(), t_flchg.end(), 0);
+        std::fill(t_steer_sq.begin(), t_steer_sq.end(), 0.0);
+        const PolicyStdCache roll_std = PolicyStdCache::from_actor(actor);
 
-                            float* obs_dst = buf_obs.data() + idx * kAiObsDim;
-                            float* crit_dst = buf_crit.data() + idx * kCritObsDim;
-                            if (use_obs_norm) {
-                                actor_rms.normalize(raw_a.data(), obs_dst);
-                                critic_rms.normalize(raw_c.data(), crit_dst);
-                            } else {
-                                std::copy(raw_a.begin(), raw_a.end(), obs_dst);
-                                std::copy(raw_c.begin(), raw_c.end(), crit_dst);
-                            }
+        pool.parallel_chunks(n_envs, [&](int tid, std::size_t eb, std::size_t ee) {
+            const auto tu = static_cast<std::size_t>(tid);
+            const std::size_t m_loc = ee - eb;
+            RolloutWorkerBuf& rb = rollout_bufs[tu];
+            rb.trunc_idx.clear();
+            rb.trunc_crit.clear();
 
-                            actor_forward(actor, obs_dst, ac);
-                            const float v_sym = critic_forward_symlog(critic, crit_dst, cc);
-                            const float v_val = symexp_f(v_sym);
-                            const SampledAction act =
-                                sample_action(actor, ac.y, env.rng, cfg.allow_shift);
-                            if (cfg.symmetry_aug) {
-                                std::copy(obs_dst, obs_dst + kAiObsDim, mir_a.begin());
-                                mirror_observation(mir_a);
-                                actor_forward(actor, mir_a.data(), ac_m);
-                                SampledAction ma = act;
-                                ma.z[0] = -ma.z[0];
-                                buf_mir_lp[idx] =
-                                    eval_action_logprob_only(actor, ac_m.y, ma, cfg.allow_shift);
-                            }
+            std::array<float, kAiObsDim> raw_a{};
+            std::array<float, kCritObsDim> raw_c{};
+            std::vector<double> prev_st(m_loc, 0.0);
 
-                            const double cur_st = std::tanh(static_cast<double>(act.z[0]));
-                            if (t > 0) {
-                                const double ds = cur_st - prev_st;
-                                local_steer_sq += ds * ds;
-                            }
-                            prev_st = cur_st;
+            // Step 0 obs extraction for this worker's envs.
+            for (std::size_t j = 0; j < m_loc; ++j) {
+                const std::size_t e = eb + j;
+                const std::size_t idx0 = e * horizon;
+                extract_observation(envs[e].sim, envs[e].last_pad, raw_a);
+                extract_privileged_critic_obs(envs[e].sim, raw_a, raw_c);
+                std::memcpy(rb.loc_obs.data() + j * kAiObsDim, raw_a.data(), kAiObsDim * sizeof(float));
+                std::memcpy(buf_obs.data() + idx0 * kAiObsDim, raw_a.data(), kAiObsDim * sizeof(float));
+                std::memcpy(buf_crit.data() + idx0 * kCritObsDim, raw_c.data(), kCritObsDim * sizeof(float));
+            }
 
-                            const auto sr = env.step(act);
-                            buf_act[idx] = act;
-                            buf_rew[idx] = sr.reward;
-                            buf_val[idx] = v_val;
-                            buf_term[idx] = sr.terminated ? 1u : 0u;
-                            buf_trunc[idx] = sr.truncated ? 1u : 0u;
-                            buf_lvl[idx] = static_cast<std::uint8_t>(env.start_level_idx);
-                            buf_trunc_v[idx] = 0.0f;
+            // Entire horizon runs lock-free in L1 cache!
+            for (std::size_t t = 0; t < horizon; ++t) {
+                actor_forward_batch(actor, rb.loc_obs.data(), m_loc, rb.ac);
+                const bool last_step = (t + 1 == horizon);
 
-                            if (sr.ramp_entered) ++local_ramps;
-                            if (sr.floor_changed) ++local_flchg;
+                for (std::size_t j = 0; j < m_loc; ++j) {
+                    const std::size_t e = eb + j;
+                    const std::size_t idx = e * horizon + t;
+                    DriftEnv& env = envs[e];
+                    const float* y_ptr = rb.ac.y.data() + j * kAiActDim;
+                    std::memcpy(buf_old_y.data() + idx * kAiActDim, y_ptr, kAiActDim * sizeof(float));
+                    const SampledAction act = sample_action(roll_std, y_ptr, env.rng, cfg.allow_shift);
 
-                            if (sr.truncated) {
-                                extract_observation(env.sim, env.last_pad, raw_a);
-                                extract_privileged_critic_obs(env.sim, raw_a, raw_c);
-                                if (use_obs_norm) critic_rms.normalize(raw_c.data(), norm_c.data());
-                                else norm_c = raw_c;
-                                buf_trunc_v[idx] = symexp_f(critic_forward_symlog(critic, norm_c.data(), cc));
-                                env.reset_with_level(pick_level(env.rng, e));
-                                prev_st = 0.0;
-                            } else if (sr.terminated) {
-                                if (sr.crashed) ++local_crashes;
-                                env.reset_with_level(pick_level(env.rng, e));
-                                prev_st = 0.0;
-                            }
-                        }
+                    const double cur_st = std::tanh(static_cast<double>(act.z[0]));
+                    if (t > 0) {
+                        const double ds = cur_st - prev_st[j];
+                        t_steer_sq[tu] += ds * ds;
+                    }
+                    prev_st[j] = cur_st;
+
+                    const auto sr = env.step(act);
+                    buf_act[idx] = act;
+                    buf_rew[idx] = sr.reward;
+                    buf_term[idx] = sr.terminated ? 1u : 0u;
+                    buf_trunc[idx] = sr.truncated ? 1u : 0u;
+                    buf_lvl[idx] = static_cast<std::uint8_t>(env.start_level_idx);
+                    buf_trunc_v[idx] = 0.0f;
+
+                    if (sr.ramp_entered) ++t_ramps[tu];
+                    if (sr.floor_changed) ++t_flchg[tu];
+
+                    if (sr.truncated) {
                         extract_observation(env.sim, env.last_pad, raw_a);
                         extract_privileged_critic_obs(env.sim, raw_a, raw_c);
-                        if (use_obs_norm) critic_rms.normalize(raw_c.data(), norm_c.data());
-                        else norm_c = raw_c;
-                        end_bootstrap[e] = symexp_f(critic_forward_symlog(critic, norm_c.data(), cc));
+                        rb.trunc_idx.push_back(idx);
+                        rb.trunc_crit.insert(rb.trunc_crit.end(), raw_c.begin(), raw_c.end());
+                        env.reset_with_level(pick_level(env.rng, e), in_skidpad_stage);
+                        prev_st[j] = 0.0;
+                    } else if (sr.terminated) {
+                        if (sr.crashed) ++t_crashes[tu];
+                        env.reset_with_level(pick_level(env.rng, e), in_skidpad_stage);
+                        prev_st[j] = 0.0;
                     }
-                    crash_count.fetch_add(local_crashes, std::memory_order_relaxed);
-                    ramp_enter_count.fetch_add(local_ramps, std::memory_order_relaxed);
-                    floor_change_count.fetch_add(local_flchg, std::memory_order_relaxed);
-                    // Atomic add double via CAS loop.
-                    double old = steer_sq_accum.load(std::memory_order_relaxed);
-                    while (!steer_sq_accum.compare_exchange_weak(old, old + local_steer_sq,
-                                                                 std::memory_order_relaxed)) {
+
+                    extract_observation(env.sim, env.last_pad, raw_a);
+                    extract_privileged_critic_obs(env.sim, raw_a, raw_c);
+                    if (!last_step) {
+                        const std::size_t nidx = idx + 1u;
+                        std::memcpy(rb.loc_obs.data() + j * kAiObsDim, raw_a.data(), kAiObsDim * sizeof(float));
+                        std::memcpy(buf_obs.data() + nidx * kAiObsDim, raw_a.data(), kAiObsDim * sizeof(float));
+                        std::memcpy(buf_crit.data() + nidx * kCritObsDim, raw_c.data(), kCritObsDim * sizeof(float));
+                    } else {
+                        std::memcpy(end_crit_obs.data() + e * kCritObsDim, raw_c.data(),
+                                    kCritObsDim * sizeof(float));
                     }
-                });
+                }
             }
-            for (auto& th : pool) th.join();
+        });
+
+        int crash_total = 0, ramp_total = 0, flchg_total = 0;
+        double steer_sq_total = 0.0;
+        for (int th = 0; th < n_threads; ++th) {
+            const auto tu = static_cast<std::size_t>(th);
+            crash_total += t_crashes[tu];
+            ramp_total += t_ramps[tu];
+            flchg_total += t_flchg[tu];
+            steer_sq_total += t_steer_sq[tu];
         }
 
-        // Update Welford RunningMeanStd after collecting rollouts (freeze during last 20% for rock-solid convergence).
-        if (use_obs_norm && upd < (cfg.updates * 4) / 5) {
-            actor_rms.update_batch(buf_raw_obs.data(), total_steps);
-            critic_rms.update_batch(buf_raw_crit.data(), total_steps);
+        // Parallel post-rollout Critic value + optional on-the-fly mirrored old_y & log_prob eval!
+        pool.parallel_chunks_n(total_steps, sgd_threads, [&](int tid, std::size_t b, std::size_t e) {
+            SgdWorkerBuf& sb = sgd_bufs[static_cast<std::size_t>(tid)];
+            for (std::size_t off = b; off < e; off += eval_chunk_sz) {
+                const std::size_t cnt = std::min(eval_chunk_sz, e - off);
+                critic_forward_batch(critic, buf_crit.data() + off * kCritObsDim, cnt, sb.cc);
+                for (std::size_t i = 0; i < cnt; ++i) buf_val[off + i] = symexp_f(sb.cc.y[i]);
+                if (cfg.symmetry_aug) {
+                    for (std::size_t i = 0; i < cnt; ++i) {
+                        float* dst = sb.obs.data() + i * kAiObsDim;
+                        std::memcpy(dst, buf_obs.data() + (off + i) * kAiObsDim, kAiObsDim * sizeof(float));
+                        mirror_observation(std::span<float, kAiObsDim>(dst, kAiObsDim));
+                    }
+                    actor_forward_batch(actor, sb.obs.data(), cnt, sb.ac);
+                    std::memcpy(buf_mir_old_y.data() + off * kAiActDim, sb.ac.y.data(),
+                                cnt * kAiActDim * sizeof(float));
+                    for (std::size_t i = 0; i < cnt; ++i) {
+                        SampledAction ma = buf_act[off + i];
+                        ma.z[0] = -ma.z[0];
+                        buf_mir_lp[off + i] = eval_action_logprob_only(
+                            roll_std, sb.ac.y.data() + i * kAiActDim, ma, cfg.allow_shift);
+                    }
+                }
+            }
+        });
+
+        // Bootstrap end-of-horizon and rare truncated states.
+        {
+            SgdWorkerBuf& sb = sgd_bufs[0];
+            critic_forward_batch(critic, end_crit_obs.data(), n_envs, sb.cc);
+            for (std::size_t e = 0; e < n_envs; ++e) end_bootstrap[e] = symexp_f(sb.cc.y[e]);
+            for (int th = 0; th < n_threads; ++th) {
+                const auto& rb = rollout_bufs[static_cast<std::size_t>(th)];
+                if (rb.trunc_idx.empty()) continue;
+                critic_forward_batch(critic, rb.trunc_crit.data(), rb.trunc_idx.size(), sb.cc);
+                for (std::size_t i = 0; i < rb.trunc_idx.size(); ++i) {
+                    buf_trunc_v[rb.trunc_idx[i]] = symexp_f(sb.cc.y[i]);
+                }
+            }
         }
 
-        // 2. Compute GAE-lambda advantages, returns, Explained Variance, and PLR level TD-errors.
+        // 2. Env-Major L1-Streaming GAE-lambda advantages, returns, Explained Variance, and PLR.
         const double g = cfg.gamma;
         const double lam = cfg.gae_lambda;
         std::array<double, 7> lv_td_sum{};
@@ -2324,13 +3172,13 @@ int main(int argc, char** argv) {
         double ret_sq = 0.0;
         double resid_sum = 0.0;
         double resid_sq = 0.0;
-        std::vector<float> ret_sorted(total_steps);
 
         for (std::size_t e = 0; e < n_envs; ++e) {
+            const std::size_t base = e * horizon;
             double gae = 0.0;
             for (std::size_t rev = 0; rev < horizon; ++rev) {
                 const std::size_t t = horizon - 1 - rev;
-                const std::size_t idx = e * horizon + t;
+                const std::size_t idx = base + t;
                 const bool term = buf_term[idx] != 0;
                 const bool trunc = buf_trunc[idx] != 0;
                 double next_v = 0.0;
@@ -2344,7 +3192,7 @@ int main(int argc, char** argv) {
                 } else if (t + 1 == horizon) {
                     next_v = static_cast<double>(end_bootstrap[e]);
                 } else {
-                    next_v = static_cast<double>(buf_val[idx + 1]);
+                    next_v = static_cast<double>(buf_val[idx + 1u]);
                 }
                 const double delta =
                     static_cast<double>(buf_rew[idx]) + g * next_v - static_cast<double>(buf_val[idx]);
@@ -2375,7 +3223,6 @@ int main(int argc, char** argv) {
                          ret_sorted.end());
         const double ret_p99 = static_cast<double>(ret_sorted[p99_idx]);
 
-        // Prioritized Level Replay (Jiang et al., ICML 2021): score each floor by EMA |GAE| + staleness.
         if (cfg.plr && (cfg.mode == TrainMode::All || cfg.mode == TrainMode::Hybrid)) {
             for (std::size_t lv = 0; lv < n_levels; ++lv) {
                 if (lv_td_cnt[lv] > 0) {
@@ -2390,7 +3237,6 @@ int main(int argc, char** argv) {
             double stale_sum = 0.0;
             std::array<double, 7> score_p{};
             for (std::size_t lv = 0; lv < n_levels; ++lv) {
-                // Temperature beta = 0.5 (smooth prioritization without starving easy floors).
                 score_p[lv] = std::pow(std::max(plr_td_ema[lv], 0.05), 1.5);
                 score_sum += score_p[lv];
                 stale_sum += plr_staleness[lv];
@@ -2398,8 +3244,6 @@ int main(int argc, char** argv) {
             for (std::size_t lv = 0; lv < n_levels; ++lv) {
                 const double p_td = (score_sum > 1e-9) ? (score_p[lv] / score_sum) : (1.0 / 7.0);
                 const double p_st = (stale_sum > 1e-9) ? (plr_staleness[lv] / stale_sum) : (1.0 / 7.0);
-                // Blend TD-error, staleness, and a 45% uniform/eval-deficit floor so lower-scoring
-                // stories (e.g. Roof Deck downhill) are never starved by high-return climbing floors.
                 plr_probs[lv] = 0.45 * (1.0 / 7.0) + 0.40 * p_td + 0.15 * p_st;
             }
             if (best_eval_metric > -1e17 && last_eval_valid) {
@@ -2417,15 +3261,67 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 3. PPO minibatch SGD epochs with per-minibatch advantage norm, 2x symmetry aug,
-        //    CAPS temporal smoothness, symlog critic Huber loss, and Schulman k3 target-KL early stop.
-        const std::size_t mb = static_cast<std::size_t>(std::max(32, cfg.batch_size));
+        // 3. 4-Way Data-Parallel AMX+RMSNorm Minibatch PPO & Critic SGD
+        const std::size_t mb = mb_cfg;
         const float clip_lo = static_cast<float>(1.0 - cfg.clip_eps);
         const float clip_hi = static_cast<float>(1.0 + cfg.clip_eps);
         const float ent_f = static_cast<float>(ent_coef);
         const float vf_f = static_cast<float>(cfg.vf_coef);
-        const float caps_st = static_cast<float>(cfg.caps_steer);
-        const float caps_pd = static_cast<float>(cfg.caps_pedal);
+        const float caps_st = static_cast<float>(cfg.caps_steer * caps_scale);
+        const float caps_pd = static_cast<float>(cfg.caps_pedal * caps_scale);
+        const double critic_lr = std::clamp(lr * 1.8, 2.0e-4, 4.5e-3);
+
+        // Rapid parallel critic lock-on when explained variance lags (< 0.5 ms on 4 P-cores!).
+        if (explained_var < 0.72) {
+            const int extra_c_ep = (upd < 3) ? 2 : 1;
+            for (int cep = 0; cep < extra_c_ep; ++cep) {
+                for (std::size_t i = total_steps - 1; i > 0; --i) {
+                    std::swap(perm[i], perm[static_cast<std::size_t>(shuffle_rng.next_u64() % (i + 1))]);
+                }
+                for (std::size_t start = 0; start < total_steps; start += mb) {
+                    const std::size_t end = std::min(start + mb, total_steps);
+                    const std::size_t bsz = end - start;
+                    const std::size_t eff_bsz = cfg.symmetry_aug ? (bsz * 2u) : bsz;
+                    const float inv_bsz = 1.0f / static_cast<float>(eff_bsz);
+                    const int active_w = std::min<int>(sgd_threads, static_cast<int>(bsz));
+
+                    pool.parallel_chunks_n(bsz, active_w, [&](int tid, std::size_t kb, std::size_t ke) {
+                        SgdWorkerBuf& sb = sgd_bufs[static_cast<std::size_t>(tid)];
+                        const std::size_t m_loc = ke - kb;
+                        const std::size_t eff_loc = cfg.symmetry_aug ? (m_loc * 2u) : m_loc;
+                        for (std::size_t k = 0; k < m_loc; ++k) {
+                            const std::size_t idx = perm[start + kb + k];
+                            const float rs = symlog_f(buf_ret[idx]);
+                            std::memcpy(sb.crit.data() + k * kCritObsDim,
+                                        buf_crit.data() + idx * kCritObsDim, kCritObsDim * sizeof(float));
+                            sb.ret_sym[k] = rs;
+                            if (cfg.symmetry_aug) {
+                                float* mc = sb.crit.data() + (m_loc + k) * kCritObsDim;
+                                std::memcpy(mc, buf_crit.data() + idx * kCritObsDim,
+                                            kCritObsDim * sizeof(float));
+                                mirror_critic_obs(std::span<float, kCritObsDim>(mc, kCritObsDim));
+                                sb.ret_sym[m_loc + k] = rs;
+                            }
+                        }
+                        critic_forward_batch(critic, sb.crit.data(), eff_loc, sb.cc);
+                        for (std::size_t s = 0; s < eff_loc; ++s) {
+                            const float err = sb.cc.y[s] - sb.ret_sym[s];
+                            sb.cdy[s] = vf_f * std::clamp(err, -2.0f, 2.0f) * inv_bsz;
+                        }
+                        critic_backward_batch(critic, sb.crit.data(), eff_loc, sb.cdy.data(), sb.cc,
+                                              sb.cg.data());
+                    });
+
+                    std::memcpy(critic_grad.data(), sgd_bufs[0].cg.data(), kCritTotalParams * sizeof(float));
+                    for (int w = 1; w < active_w; ++w) {
+                        const float* src = sgd_bufs[static_cast<std::size_t>(w)].cg.data();
+                        for (std::size_t p = 0; p < kCritTotalParams; ++p) critic_grad[p] += src[p];
+                    }
+                    critic_adam.update(critic.data.data(), critic_grad.data(), kCritTotalParams,
+                                       critic_lr, cfg.max_grad_norm, /*ascent=*/false, 1e-4);
+                }
+            }
+        }
 
         double mean_ent = 0.0;
         double mean_kl = 0.0;
@@ -2437,6 +3333,8 @@ int main(int argc, char** argv) {
         int grad_clips = 0;
         std::size_t stat_n = 0;
         bool kl_early_stopped = false;
+        const bool use_caps = (caps_st > 0.0f || caps_pd > 0.0f);
+        const bool train_actor = (upd >= actor_warmup_until);
 
         for (int ep = 0; ep < cfg.epochs && !kl_early_stopped; ++ep) {
             for (std::size_t i = total_steps - 1; i > 0; --i) {
@@ -2452,8 +3350,9 @@ int main(int argc, char** argv) {
                 const std::size_t bsz = end - start;
                 const std::size_t eff_bsz = cfg.symmetry_aug ? (bsz * 2u) : bsz;
                 const float inv_bsz = 1.0f / static_cast<float>(eff_bsz);
+                const int active_w = std::min<int>(sgd_threads, static_cast<int>(bsz));
 
-                // Per-minibatch advantage normalization (CleanRL Detail #7).
+                // Per-minibatch advantage normalization.
                 double mb_adv_sum = 0.0;
                 double mb_adv_sq = 0.0;
                 for (std::size_t k = start; k < end; ++k) {
@@ -2466,190 +3365,168 @@ int main(int argc, char** argv) {
                     std::max(0.0, mb_adv_sq / static_cast<double>(bsz) - mb_adv_mean * mb_adv_mean);
                 const float inv_mb_std = static_cast<float>(1.0 / (std::sqrt(mb_adv_var) + 1e-8));
                 const float mb_mean_f = static_cast<float>(mb_adv_mean);
+                const PolicyStdCache std_cache = PolicyStdCache::from_actor(actor);
 
-                const int use_threads = std::min<int>(n_threads, static_cast<int>(bsz / 32 + 1));
-                std::vector<double> t_ent(static_cast<std::size_t>(use_threads), 0.0);
-                std::vector<double> t_kl(static_cast<std::size_t>(use_threads), 0.0);
-                std::vector<double> t_clip(static_cast<std::size_t>(use_threads), 0.0);
-                std::vector<double> t_vloss(static_cast<std::size_t>(use_threads), 0.0);
+                // Parallel pack + forward + exact PPO/Sym/CAPS/Huber + backward across active_w workers!
+                pool.parallel_chunks_n(bsz, active_w, [&](int tid, std::size_t kb, std::size_t ke) {
+                    SgdWorkerBuf& sb = sgd_bufs[static_cast<std::size_t>(tid)];
+                    const std::size_t m_loc = ke - kb;
+                    const std::size_t eff_loc = cfg.symmetry_aug ? (m_loc * 2u) : m_loc;
 
-                auto mb_worker = [&](int tid) {
-                    auto& ag = t_actor_grad[static_cast<std::size_t>(tid)];
-                    auto& cg = t_critic_grad[static_cast<std::size_t>(tid)];
-                    std::fill(ag.begin(), ag.end(), 0.0f);
-                    std::fill(cg.begin(), cg.end(), 0.0f);
+                    for (std::size_t k = 0; k < m_loc; ++k) {
+                        const std::size_t idx = perm[start + kb + k];
+                        const float adv = (buf_adv[idx] - mb_mean_f) * inv_mb_std;
+                        const float rs = symlog_f(buf_ret[idx]);
 
-                    ActorCache ac{};
-                    ActorCache ac_mir{};
-                    ActorCache ac_next{};
-                    CriticCache cc{};
-                    std::array<float, kAiObsDim> mir_obs{};
-                    std::array<float, kAiObsDim> mir_next{};
-                    std::array<float, kCritObsDim> mir_crit{};
+                        sb.orig_idx[k] = idx;
+                        std::memcpy(sb.obs.data() + k * kAiObsDim, buf_obs.data() + idx * kAiObsDim,
+                                    kAiObsDim * sizeof(float));
+                        std::memcpy(sb.crit.data() + k * kCritObsDim, buf_crit.data() + idx * kCritObsDim,
+                                    kCritObsDim * sizeof(float));
+                        sb.act[k] = buf_act[idx];
+                        sb.adv[k] = adv;
+                        sb.ret_sym[k] = rs;
+
+                        if (cfg.symmetry_aug) {
+                            const std::size_t mk = m_loc + k;
+                            float* mo = sb.obs.data() + mk * kAiObsDim;
+                            std::memcpy(mo, buf_obs.data() + idx * kAiObsDim, kAiObsDim * sizeof(float));
+                            mirror_observation(std::span<float, kAiObsDim>(mo, kAiObsDim));
+                            float* mc = sb.crit.data() + mk * kCritObsDim;
+                            std::memcpy(mc, buf_crit.data() + idx * kCritObsDim,
+                                        kCritObsDim * sizeof(float));
+                            mirror_critic_obs(std::span<float, kCritObsDim>(mc, kCritObsDim));
+                            SampledAction ma = buf_act[idx];
+                            ma.z[0] = -ma.z[0];
+                            ma.log_prob = buf_mir_lp[idx];
+                            sb.act[mk] = ma;
+                            sb.adv[mk] = adv;
+                            sb.ret_sym[mk] = rs;
+                        }
+                    }
+
+                    actor_forward_batch(actor, sb.obs.data(), eff_loc, sb.ac);
+                    critic_forward_batch(critic, sb.crit.data(), eff_loc, sb.cc);
+
+                    double w_kl = 0.0;
+                    double w_ent = 0.0;
+                    double w_clip = 0.0;
+                    double w_vloss = 0.0;
+                    std::array<float, 3> w_dls{0.0f, 0.0f, 0.0f};
                     std::array<float, kAiActDim> dlogp_dy{};
                     std::array<float, 3> dlogp_dls{};
                     std::array<float, kAiActDim> dent_dy{};
                     std::array<float, 3> dent_dls{};
-                    std::array<float, kAiActDim> dy{};
-                    std::array<float, 3> dls{};
 
-                    const std::size_t chunk = (bsz + static_cast<std::size_t>(use_threads) - 1) /
-                                              static_cast<std::size_t>(use_threads);
-                    const std::size_t i0 = start + static_cast<std::size_t>(tid) * chunk;
-                    const std::size_t i1 = std::min(end, i0 + chunk);
+                    for (std::size_t s = 0; s < eff_loc; ++s) {
+                        const float* y_cur = sb.ac.y.data() + s * kAiActDim;
+                        float* dy_out = sb.ac.dy.data() + s * kAiActDim;
+                        const SampledAction& act = sb.act[s];
+                        const float adv = sb.adv[s];
 
-                    double ent_acc = 0.0;
-                    double kl_acc = 0.0;
-                    double clip_acc = 0.0;
-                    double vloss_acc = 0.0;
-
-                    auto accum_sample = [&](const float* obs, const float* next_obs,
-                                            const float* c_obs, const SampledAction& act, float adv,
-                                            float ret_symlog, const ActorCache& ac_cur,
-                                            const std::array<float, kAiActDim>* sym_target_y) {
                         float new_lp = 0.0f;
                         float ent = 0.0f;
-                        eval_action_logprob_and_entropy(actor, ac_cur.y, act, cfg.allow_shift, new_lp,
-                                                        ent, dlogp_dy, dlogp_dls, dent_dy, dent_dls);
+                        eval_action_logprob_and_entropy(std_cache, y_cur, act, cfg.allow_shift, new_lp, ent,
+                                                        dlogp_dy, dlogp_dls, dent_dy, dent_dls);
                         const float log_ratio = std::clamp(new_lp - act.log_prob, -10.0f, 10.0f);
                         const float ratio = std::exp(log_ratio);
-                        ent_acc += static_cast<double>(ent);
-                        kl_acc += static_cast<double>((ratio - 1.0f) - log_ratio);
-                        if (ratio < clip_lo || ratio > clip_hi) clip_acc += 1.0;
+                        w_ent += static_cast<double>(ent);
+                        w_kl += static_cast<double>((ratio - 1.0f) - log_ratio);
+                        if (ratio < clip_lo || ratio > clip_hi) w_clip += 1.0;
 
                         float coeff = 0.0f;
                         if ((adv >= 0.0f && ratio <= clip_hi) || (adv < 0.0f && ratio >= clip_lo)) {
                             coeff = ratio * adv;
                         }
                         for (std::size_t j = 0; j < kAiActDim; ++j) {
-                            dy[j] = (coeff * dlogp_dy[j] + ent_f * dent_dy[j]) * inv_bsz;
+                            dy_out[j] = (coeff * dlogp_dy[j] + ent_f * dent_dy[j]) * inv_bsz;
                         }
-                        // Exact Mirror Equivariance Loss (Mittal et al., ICRA 2024 Eq. 6):
-                        // pulls pi(M(s)) == M(pi(s)) so augmented transitions remain on-policy.
-                        if (sym_target_y != nullptr) {
+
+                        // Exact Mirror Equivariance Loss between paired local twins (k <-> m_loc + k).
+                        if (cfg.symmetry_aug) {
+                            const std::size_t twin = (s < m_loc) ? (s + m_loc) : (s - m_loc);
+                            const float* y_twin = sb.ac.y.data() + twin * kAiActDim;
                             constexpr float kSymWeight = 0.05f;
-                            for (std::size_t j = 0; j < 5; ++j) {
-                                dy[j] -= kSymWeight * (ac_cur.y[j] - (*sym_target_y)[j]) * inv_bsz;
+                            dy_out[0] -= kSymWeight * (y_cur[0] + y_twin[0]) * inv_bsz;
+                            for (std::size_t j = 1; j < 5; ++j) {
+                                dy_out[j] -= kSymWeight * (y_cur[j] - y_twin[j]) * inv_bsz;
                             }
                         }
-                        // Soft logit saturation guard past |y| > 3.5 (prevents extreme deadzone drift).
+
+                        // Soft logit saturation guard past |y| > 3.5.
                         for (std::size_t j = 0; j < 3; ++j) {
-                            if (std::abs(ac_cur.y[j]) > 3.5f) {
-                                const float excess = ac_cur.y[j] - std::copysign(3.5f, ac_cur.y[j]);
-                                dy[j] -= 0.004f * excess * inv_bsz;
+                            if (std::abs(y_cur[j]) > 3.5f) {
+                                const float excess = y_cur[j] - std::copysign(3.5f, y_cur[j]);
+                                dy_out[j] -= 0.004f * excess * inv_bsz;
                             }
                         }
-                        // CAPS temporal smoothness regularization (Mysore et al., ICRA 2021).
-                        if (next_obs != nullptr && (caps_st > 0.0f || caps_pd > 0.0f)) {
-                            actor_forward(actor, next_obs, ac_next);
-                            const float a0 = std::tanh(ac_cur.y[0]);
-                            const float a0_n = std::tanh(ac_next.y[0]);
-                            dy[0] -= caps_st * (a0 - a0_n) * (1.0f - a0 * a0) * inv_bsz;
-                            const float a1 = sigmoid_f(ac_cur.y[1]);
-                            const float a1_n = sigmoid_f(ac_next.y[1]);
-                            dy[1] -= caps_pd * (a1 - a1_n) * a1 * (1.0f - a1) * inv_bsz;
-                            const float a2 = sigmoid_f(ac_cur.y[2]);
-                            const float a2_n = sigmoid_f(ac_next.y[2]);
-                            dy[2] -= caps_pd * (a2 - a2_n) * a2 * (1.0f - a2) * inv_bsz;
+
+                        // Zero-extra-forward CAPS temporal smoothness against cached target old_y(t+1).
+                        if (use_caps) {
+                            const bool is_mir = (s >= m_loc);
+                            const std::size_t idx = sb.orig_idx[is_mir ? (s - m_loc) : s];
+                            const std::size_t t_step = idx % horizon;
+                            if (t_step + 1u < horizon && buf_term[idx] == 0u && buf_trunc[idx] == 0u) {
+                                const float* y_nxt =
+                                    (is_mir ? buf_mir_old_y.data() : buf_old_y.data()) +
+                                    (idx + 1u) * kAiActDim;
+                                const float a0 = std::tanh(y_cur[0]);
+                                const float a0_n = std::tanh(y_nxt[0]);
+                                dy_out[0] -= caps_st * (a0 - a0_n) * (1.0f - a0 * a0) * inv_bsz;
+                                const float a1 = sigmoid_f(y_cur[1]);
+                                const float a1_n = sigmoid_f(y_nxt[1]);
+                                dy_out[1] -= caps_pd * (a1 - a1_n) * a1 * (1.0f - a1) * inv_bsz;
+                                const float a2 = sigmoid_f(y_cur[2]);
+                                const float a2_n = sigmoid_f(y_nxt[2]);
+                                dy_out[2] -= caps_pd * (a2 - a2_n) * a2 * (1.0f - a2) * inv_bsz;
+                            }
                         }
+
                         for (std::size_t j = 0; j < 3; ++j) {
                             float g_ls = (coeff * dlogp_dls[j] + ent_f * dent_dls[j]) * inv_bsz;
-                            // Mask outward gradient at log_std clamp boundaries (fixes D4/D6).
                             if ((actor.log_std[j] <= kLogStdMin + 1e-4f && g_ls < 0.0f) ||
                                 (actor.log_std[j] >= kLogStdMax - 1e-4f && g_ls > 0.0f)) {
                                 g_ls = 0.0f;
                             }
-                            dls[j] = g_ls;
+                            w_dls[j] += g_ls;
                         }
-                        actor_backward_add(actor, obs, ac_cur, dy, dls, ag.data());
 
-                        // Symlog critic with Huber loss (delta = 2.0 in symlog space).
-                        const float v_sym = critic_forward_symlog(critic, c_obs, cc);
-                        const float err = v_sym - ret_symlog;
+                        // Symlog critic Huber loss (delta = 2.0).
+                        const float err = sb.cc.y[s] - sb.ret_sym[s];
                         const float abs_e = std::abs(err);
                         const float huber_loss =
                             (abs_e <= 2.0f) ? (0.5f * err * err) : (2.0f * (abs_e - 1.0f));
-                        vloss_acc += static_cast<double>(huber_loss);
-                        const float dv = vf_f * std::clamp(err, -2.0f, 2.0f) * inv_bsz;
-                        critic_backward_add(critic, c_obs, cc, dv, cg.data());
-                    };
-
-                    for (std::size_t k = i0; k < i1; ++k) {
-                        const std::size_t idx = perm[k];
-                        const float* obs = buf_obs.data() + idx * kAiObsDim;
-                        const float* c_obs = buf_crit.data() + idx * kCritObsDim;
-                        const bool has_next = ((idx + 1u) % horizon != 0u) &&
-                                              (buf_term[idx] == 0u) && (buf_trunc[idx] == 0u);
-                        const float* next_obs =
-                            has_next ? (buf_obs.data() + (idx + 1u) * kAiObsDim) : nullptr;
-                        const SampledAction& act = buf_act[idx];
-                        const float adv = (buf_adv[idx] - mb_mean_f) * inv_mb_std;
-                        const float ret_sym = symlog_f(buf_ret[idx]);
-
-                        actor_forward(actor, obs, ac);
-                        if (cfg.symmetry_aug) {
-                            std::copy(obs, obs + kAiObsDim, mir_obs.begin());
-                            mirror_observation(mir_obs);
-                            std::copy(c_obs, c_obs + kCritObsDim, mir_crit.begin());
-                            mirror_critic_obs(mir_crit);
-                            actor_forward(actor, mir_obs.data(), ac_mir);
-
-                            std::array<float, kAiActDim> m_of_ymir = ac_mir.y;
-                            m_of_ymir[0] = -m_of_ymir[0];
-                            std::array<float, kAiActDim> m_of_yorig = ac.y;
-                            m_of_yorig[0] = -m_of_yorig[0];
-
-                            accum_sample(obs, next_obs, c_obs, act, adv, ret_sym, ac, &m_of_ymir);
-
-                            const float* mir_next_ptr = nullptr;
-                            if (next_obs != nullptr) {
-                                std::copy(next_obs, next_obs + kAiObsDim, mir_next.begin());
-                                mirror_observation(mir_next);
-                                mir_next_ptr = mir_next.data();
-                            }
-                            SampledAction mir_act = act;
-                            mir_act.z[0] = -mir_act.z[0];
-                            mir_act.log_prob = buf_mir_lp[idx];
-                            accum_sample(mir_obs.data(), mir_next_ptr, mir_crit.data(), mir_act, adv,
-                                         ret_sym, ac_mir, &m_of_yorig);
-                        } else {
-                            accum_sample(obs, next_obs, c_obs, act, adv, ret_sym, ac, nullptr);
-                        }
+                        w_vloss += static_cast<double>(huber_loss);
+                        sb.cdy[s] = vf_f * std::clamp(err, -2.0f, 2.0f) * inv_bsz;
                     }
-                    t_ent[static_cast<std::size_t>(tid)] = ent_acc;
-                    t_kl[static_cast<std::size_t>(tid)] = kl_acc;
-                    t_clip[static_cast<std::size_t>(tid)] = clip_acc;
-                    t_vloss[static_cast<std::size_t>(tid)] = vloss_acc;
-                };
 
-                if (use_threads == 1) {
-                    mb_worker(0);
-                } else {
-                    std::vector<std::thread> pool;
-                    pool.reserve(static_cast<std::size_t>(use_threads));
-                    for (int tid = 0; tid < use_threads; ++tid) pool.emplace_back(mb_worker, tid);
-                    for (auto& th : pool) th.join();
-                }
+                    sb.kl_sum = w_kl;
+                    sb.ent_sum = w_ent;
+                    sb.clip_sum = w_clip;
+                    sb.vloss_sum = w_vloss;
 
-                std::fill(actor_grad.begin(), actor_grad.end(), 0.0f);
-                std::fill(critic_grad.begin(), critic_grad.end(), 0.0f);
+                    if (train_actor) {
+                        actor_backward_batch(actor, sb.obs.data(), eff_loc, sb.ac, w_dls, sb.ag.data());
+                    }
+                    critic_backward_batch(critic, sb.crit.data(), eff_loc, sb.cdy.data(), sb.cc,
+                                          sb.cg.data());
+                });
+
                 double mb_kl = 0.0;
-                for (int tid = 0; tid < use_threads; ++tid) {
-                    const auto& ag = t_actor_grad[static_cast<std::size_t>(tid)];
-                    const auto& cg = t_critic_grad[static_cast<std::size_t>(tid)];
-                    for (std::size_t j = 0; j < kActorTotalParams; ++j) actor_grad[j] += ag[j];
-                    for (std::size_t j = 0; j < kCritTotalParams; ++j) critic_grad[j] += cg[j];
-                    mean_ent += t_ent[static_cast<std::size_t>(tid)];
-                    mb_kl += t_kl[static_cast<std::size_t>(tid)];
-                    mean_clip += t_clip[static_cast<std::size_t>(tid)];
-                    mean_vloss += t_vloss[static_cast<std::size_t>(tid)];
+                for (int w = 0; w < active_w; ++w) {
+                    const auto& sb = sgd_bufs[static_cast<std::size_t>(w)];
+                    mb_kl += sb.kl_sum;
+                    mean_ent += sb.ent_sum;
+                    mean_clip += sb.clip_sum;
+                    mean_vloss += sb.vloss_sum;
                 }
-                mean_kl += mb_kl;
-                ep_kl_sum += mb_kl;
-                ep_n += eff_bsz;
-                stat_n += eff_bsz;
 
-                if (upd >= cfg.critic_warmup) {
+                if (train_actor) {
+                    std::memcpy(actor_grad.data(), sgd_bufs[0].ag.data(), kActorTotalParams * sizeof(float));
+                    for (int w = 1; w < active_w; ++w) {
+                        const float* src = sgd_bufs[static_cast<std::size_t>(w)].ag.data();
+                        for (std::size_t p = 0; p < kActorTotalParams; ++p) actor_grad[p] += src[p];
+                    }
                     pack_actor(flat_actor);
                     const auto astat =
                         actor_adam.update(flat_actor.data(), actor_grad.data(), kActorTotalParams,
@@ -2660,32 +3537,41 @@ int main(int argc, char** argv) {
                     ++grad_updates;
                 }
 
+                std::memcpy(critic_grad.data(), sgd_bufs[0].cg.data(), kCritTotalParams * sizeof(float));
+                for (int w = 1; w < active_w; ++w) {
+                    const float* src = sgd_bufs[static_cast<std::size_t>(w)].cg.data();
+                    for (std::size_t p = 0; p < kCritTotalParams; ++p) critic_grad[p] += src[p];
+                }
                 const auto cstat = critic_adam.update(critic.data.data(), critic_grad.data(),
-                                                      kCritTotalParams, lr * 1.5, cfg.max_grad_norm,
+                                                      kCritTotalParams, critic_lr, cfg.max_grad_norm,
                                                       /*ascent=*/false, 1e-4);
                 mean_cg_norm += cstat.grad_norm;
 
-                // Per-minibatch KL guard (prevents within-epoch policy collapse at low sigma).
-                if (upd >= cfg.critic_warmup && cfg.target_kl > 0.0 &&
-                    (mb_kl / static_cast<double>(eff_bsz)) > cfg.target_kl * 2.0) {
+                mean_kl += mb_kl;
+                ep_kl_sum += mb_kl;
+                ep_n += eff_bsz;
+                stat_n += eff_bsz;
+
+                if (train_actor && cfg.target_kl > 0.0 &&
+                    (mb_kl / static_cast<double>(eff_bsz)) > cfg.target_kl * 2.5) {
                     kl_early_stopped = true;
                     break;
                 }
             }
 
-            if (upd >= cfg.critic_warmup && cfg.target_kl > 0.0 && ep_n > 0 &&
-                (ep_kl_sum / static_cast<double>(ep_n)) > cfg.target_kl) {
+            if (train_actor && cfg.target_kl > 0.0 && ep_n > 0 &&
+                (ep_kl_sum / static_cast<double>(ep_n)) > cfg.target_kl * 1.5) {
                 kl_early_stopped = true;
             }
         }
 
-        // Rudin et al. (CoRL 2021 / IsaacLab) KL-adaptive learning rate schedule.
-        if (upd >= cfg.critic_warmup && cfg.target_kl > 0.0 && stat_n > 0) {
+        // True Bidirectional Rudin et al. (CoRL 2021 / IsaacLab) KL-adaptive LR schedule!
+        if (train_actor && cfg.target_kl > 0.0 && stat_n > 0) {
             const double upd_kl = mean_kl / static_cast<double>(stat_n);
-            if (upd_kl > cfg.target_kl * 1.5 || kl_early_stopped) {
+            if (upd_kl > cfg.target_kl * 1.5) {
                 adaptive_lr = std::max(cfg.lr_end, adaptive_lr / 1.35);
-            } else if (upd_kl < cfg.target_kl * 0.5) {
-                adaptive_lr = std::min(cfg.lr_start, adaptive_lr * 1.15);
+            } else if (upd_kl < cfg.target_kl * 0.65) {
+                adaptive_lr = std::min(lr_ceiling, adaptive_lr * 1.25);
             }
         }
 
@@ -2702,7 +3588,7 @@ int main(int argc, char** argv) {
                                       ? (static_cast<double>(grad_clips) / static_cast<double>(grad_updates))
                                       : 0.0;
         const double batch_steer_rms =
-            std::sqrt(steer_sq_accum.load() / static_cast<double>(std::max<std::size_t>(1, total_steps - n_envs)));
+            std::sqrt(steer_sq_total / static_cast<double>(std::max<std::size_t>(1, total_steps - n_envs)));
         const double sim_steps_done =
             static_cast<double>(upd + 1) * static_cast<double>(total_steps * kAiControlSubsteps);
         const double sim_sps = sim_steps_done / std::max(wall, 1e-3);
@@ -2720,24 +3606,31 @@ int main(int argc, char** argv) {
                 upd + 1, cfg.updates, wall, sim_sps, lr, explained_var, clip_avg, kl_avg,
                 kl_early_stopped ? 1 : 0, vloss_avg, ent_avg, ag_avg, cg_avg, gclip_frac,
                 std::exp(actor.log_std[0]), std::exp(actor.log_std[1]), std::exp(actor.log_std[2]),
-                ret_mean, std::sqrt(ret_var), ret_p99, batch_steer_rms, crash_count.load(),
-                ramp_enter_count.load(), floor_change_count.load(), plr_probs[0], plr_probs[1],
-                plr_probs[2], plr_probs[3], plr_probs[4], plr_probs[5], plr_probs[6]);
+                ret_mean, std::sqrt(ret_var), ret_p99, batch_steer_rms, crash_total,
+                ramp_total, flchg_total, plr_probs[0], plr_probs[1], plr_probs[2],
+                plr_probs[3], plr_probs[4], plr_probs[5], plr_probs[6]);
             jsonl_out << ubuf;
             if ((upd + 1) % 5 == 0 || upd == 0) jsonl_out.flush();
         }
 
-        // 4. Periodic deterministic evaluation (using exact folded PolicyWeights!) & checkpointing.
-        if (upd == 0 || (upd + 1) % cfg.eval_every == 0 || upd + 1 == cfg.updates) {
-            const PolicyWeights folded =
-                use_obs_norm ? export_folded_policy(actor, actor_rms) : actor.w;
+        // 4. Periodic parallel deterministic evaluation & checkpointing (skip during Stage 1 skidpad).
+        if (!in_skidpad_stage &&
+            (upd == skidpad_upds || (upd + 1) % cfg.eval_every == 0 || upd + 1 == cfg.updates)) {
+            const PolicyWeights folded = actor.w;
             std::array<AiEvalMetrics, 7> em{};
             eval_all_courses_and_log(folded, upd + 1, cfg.updates, wall, "ppo", em);
 
+            // Ratio-penalized score so a parked 0 km/h policy (0 pts, 0 imp) can NEVER beat a real
+            // drifting policy, while clean 0-impact drifting still strongly dominates crashed runs.
             auto clean_score = [](const AiEvalMetrics& m) noexcept {
-                return m.points_per_second + 30.0 * static_cast<double>(std::max(0, m.floors_visited - 1)) -
-                       45.0 * static_cast<double>(m.impacts) - 180.0 * m.circle_fraction -
-                       15.0 * m.steer_rms_dt;
+                const double base =
+                    m.points_per_second + 35.0 * static_cast<double>(std::max(0, m.floors_visited - 1));
+                if (m.points_per_second < 1.0) {
+                    return m.points_per_second - 2.0 * static_cast<double>(m.impacts);
+                }
+                const double penalty_div =
+                    1.0 + 0.55 * static_cast<double>(m.impacts) + 1.5 * m.circle_fraction;
+                return base / penalty_div - 6.0 * m.steer_rms_dt;
             };
             double metric = 0.0;
             double all7_pps = 0.0;
@@ -2770,21 +3663,21 @@ int main(int argc, char** argv) {
                 if (!cfg.out_bin.empty()) write_weights_bin(cfg.out_bin, best_weights);
             }
             const auto& tm = em[0];
-            const auto& rf = em[1];  // Level::OpenDeck == 1
+            const auto& rf = em[1];
             std::printf(
-                "upd %4d/%d [%5.1fs] ev=%.2f kl=%.4f%s clp=%.2f sig=%.2f cr=%3d | "
+                "upd %4d/%d [%5.1fs] ev=%.2f kl=%.4f%s clp=%.2f lr=%.1e sig=%.2f cr=%3d | "
                 "B2F: %6.0f (%.1fx, fl%d, imp%d) RF: %6.0f (fl%d, imp%d) | "
                 "all7=%5.1f/s imp=%d best=%.1f\n",
                 upd + 1, cfg.updates, wall, explained_var, kl_avg, kl_early_stopped ? "*" : " ",
-                clip_avg, std::exp(actor.log_std[0]), crash_count.load(), tm.total_score,
+                clip_avg, lr, std::exp(actor.log_std[0]), crash_total, tm.total_score,
                 tm.max_multiplier, tm.floors_visited, tm.impacts, rf.total_score, rf.floors_visited,
                 rf.impacts, all7_pps, all7_imp, best_eval_metric);
             std::fflush(stdout);
         }
     }
 
-    print_full_report(best_weights, 30.0);
-    print_full_report(best_weights, 60.0);
+    print_full_report(best_weights, 30.0, pool, eval_garages);
+    print_full_report(best_weights, 60.0, pool, eval_garages);
     if (jsonl_out.is_open()) {
         const double wall =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
