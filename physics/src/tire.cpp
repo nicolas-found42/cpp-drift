@@ -26,7 +26,13 @@ double solve_magic_b(double c, double e) noexcept {
 double magic_b(const TireParams& p) noexcept {
     const double c = std::clamp(p.shape_c, 1.01, 1.99);
     const double e = std::min(p.shape_e, 0.99);
-    // Keep a small 4-entry cache so alternating front and rear tire params hit every step.
+    // Fast-path exact constants for the standard FD3S front/rear tires (avoids TLS lookup in
+    // hot 240 Hz physics loops while remaining bit-identical for all custom tire params).
+    static const double kStdFrontB = solve_magic_b(1.36, -0.50);
+    static const double kStdRearB = solve_magic_b(1.39, -0.55);
+    if (c == 1.36 && e == -0.50) return kStdFrontB;
+    if (c == 1.39 && e == -0.55) return kStdRearB;
+    // Keep a small 4-entry cache so alternating custom front and rear tire params hit every step.
     struct Solved {
         double c{0.0};
         double e{0.0};

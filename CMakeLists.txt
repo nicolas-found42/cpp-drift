@@ -122,6 +122,10 @@ if(DRIFT_BUILD_TESTS)
     # Headless AI trainer and evaluator (zero SDL/audio dependencies).
     add_executable(drift_ai_train tools/drift_ai_train.cpp)
     target_link_libraries(drift_ai_train PRIVATE drift_physics)
+    if(APPLE)
+        target_link_libraries(drift_ai_train PRIVATE "-framework Accelerate")
+        target_compile_definitions(drift_ai_train PRIVATE DRIFT_HAS_ACCELERATE=1 ACCELERATE_NEW_LAPACK=1)
+    endif()
     drift_strict(drift_ai_train)
 
     add_executable(drift_ai_bench tools/drift_ai_bench.cpp)

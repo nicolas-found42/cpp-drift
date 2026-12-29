@@ -44,43 +44,62 @@ float sigmoid_f(float x) noexcept {
     return z / (1.0f + z);
 }
 
-// Fast exact ray intersection distance against one OBB (returns +inf on miss).
-double ray_obb_distance(Vec2 origin, Vec2 dir, const OBB& box) noexcept {
-    Vec2 ro = origin - box.center;
-    Vec2 rd = dir;
-    if (box.angle != 0.0) {
-        const double c = std::cos(box.angle);
-        const double s = std::sin(box.angle);
-        ro = {c * ro.x + s * ro.y, -s * ro.x + c * ro.y};
-        rd = {c * rd.x + s * rd.y, -s * rd.x + c * rd.y};
-    }
+// Precomputed relative obstacle record shared across all 21 lidar rays per observation.
+struct PrecompRayObs {
+    double to_x;
+    double to_y;
+    double r;
+    double ro_x;
+    double ro_y;
+    double hx;
+    double hy;
+    double c;
+    double s;
+    bool rotated;
+};
+
+double ray_precomp_obb(Vec2 dir, const PrecompRayObs& o) noexcept {
+    const double rdx = o.rotated ? (o.c * dir.x + o.s * dir.y) : dir.x;
+    const double rdy = o.rotated ? (-o.s * dir.x + o.c * dir.y) : dir.y;
 
     double tmin = -std::numeric_limits<double>::infinity();
     double tmax = std::numeric_limits<double>::infinity();
 
-    auto slab = [&](double o, double d, double h) noexcept -> bool {
-        if (std::abs(d) < 1e-12) {
-            return std::abs(o) <= h;
-        }
-        const double inv = 1.0 / d;
-        double t1 = (-h - o) * inv;
-        double t2 = (h - o) * inv;
+    if (std::abs(rdx) < 1e-12) {
+        if (std::abs(o.ro_x) > o.hx) return std::numeric_limits<double>::infinity();
+    } else {
+        const double inv = 1.0 / rdx;
+        double t1 = (-o.hx - o.ro_x) * inv;
+        double t2 = (o.hx - o.ro_x) * inv;
         if (t1 > t2) std::swap(t1, t2);
         tmin = std::max(tmin, t1);
         tmax = std::min(tmax, t2);
-        return tmax >= tmin;
-    };
+        if (tmax < tmin) return std::numeric_limits<double>::infinity();
+    }
 
-    if (!slab(ro.x, rd.x, box.half.x)) return std::numeric_limits<double>::infinity();
-    if (!slab(ro.y, rd.y, box.half.y)) return std::numeric_limits<double>::infinity();
+    if (std::abs(rdy) < 1e-12) {
+        if (std::abs(o.ro_y) > o.hy) return std::numeric_limits<double>::infinity();
+    } else {
+        const double inv = 1.0 / rdy;
+        double t1 = (-o.hy - o.ro_y) * inv;
+        double t2 = (o.hy - o.ro_y) * inv;
+        if (t1 > t2) std::swap(t1, t2);
+        tmin = std::max(tmin, t1);
+        tmax = std::min(tmax, t2);
+        if (tmax < tmin) return std::numeric_limits<double>::infinity();
+    }
+
     if (tmax < 0.0) return std::numeric_limits<double>::infinity();
     return std::max(tmin, 0.0);
 }
 
 // Minimum distance along ray (origin + t*dir, t >= 0) to any wall or obstacle in the active floor
 // (or the active ramp chute walls when currently driving on a vertical connecting ramp).
-double raycast_surface(const Garage& g, const Ramp* active_ramp, Vec2 origin, Vec2 dir,
-                       double max_dist = 90.0) noexcept {
+// Uses precomputed wall distances and relative obstacle geometry shared across all 21 rays.
+double raycast_surface_fast(const Garage& g, const Ramp* active_ramp, Vec2 origin, Vec2 dir,
+                            const double* wall_sd, std::size_t n_walls,
+                            const PrecompRayObs* obs_buf, std::size_t n_obs,
+                            double max_dist = 90.0) noexcept {
     double best = max_dist;
     if (active_ramp != nullptr) {
         const std::array<Wall, 4> chute_walls{{
@@ -100,23 +119,22 @@ double raycast_surface(const Garage& g, const Ramp* active_ramp, Vec2 origin, Ve
         }
         return best;
     }
-    for (const Wall& w : g.walls) {
-        const double signed_dist = dot(w.normal, origin) - w.offset;
+    for (std::size_t wi = 0; wi < n_walls; ++wi) {
+        const double signed_dist = wall_sd[wi];
         if (signed_dist <= 0.0) return 0.0;
-        const double denom = dot(w.normal, dir);
+        const double denom = dot(g.walls[wi].normal, dir);
         if (denom < -1e-9) {
             const double t = signed_dist / (-denom);
             if (t < best) best = t;
         }
     }
-    for (const Obstacle& o : g.obstacles) {
-        const Vec2 to_box = o.box.center - origin;
-        const double r = o.box.half.x + o.box.half.y;
-        const double proj = dot(to_box, dir);
-        if (proj < -r || proj - r > best) continue;
-        const double perp_d = std::abs(to_box.x * dir.y - to_box.y * dir.x);
-        if (perp_d > r) continue;
-        const double t = ray_obb_distance(origin, dir, o.box);
+    for (std::size_t i = 0; i < n_obs; ++i) {
+        const PrecompRayObs& o = obs_buf[i];
+        const double proj = o.to_x * dir.x + o.to_y * dir.y;
+        if (proj < -o.r || proj - o.r > best) continue;
+        const double perp_d = std::abs(o.to_x * dir.y - o.to_y * dir.x);
+        if (perp_d > o.r) continue;
+        const double t = ray_precomp_obb(dir, o);
         if (t < best) best = t;
     }
     return best;
@@ -320,10 +338,51 @@ void extract_observation(const Simulation& sim, const ControllerInput& prev_pad,
             ? &tower->ramps[static_cast<std::size_t>(s.ramp_index)]
             : nullptr;
 
+    // Precompute wall signed distances & relative obstacle data ONCE for all 21 lidar rays.
+    std::array<double, 16> wall_sd_buf{};
+    std::array<PrecompRayObs, 128> obs_buf{};
+    const std::size_t n_walls = std::min(g.walls.size(), wall_sd_buf.size());
+    std::size_t n_obs = 0;
+    if (active_ramp == nullptr) {
+        for (std::size_t wi = 0; wi < n_walls; ++wi) {
+            wall_sd_buf[wi] = dot(g.walls[wi].normal, origin) - g.walls[wi].offset;
+        }
+        const std::size_t obs_lim = std::min(g.obstacles.size(), obs_buf.size());
+        for (std::size_t oi = 0; oi < obs_lim; ++oi) {
+            const OBB& b = g.obstacles[oi].box;
+            const double to_x = b.center.x - origin.x;
+            const double to_y = b.center.y - origin.y;
+            const double r = b.half.x + b.half.y;
+            if (std::abs(to_x) > 90.0 + r && std::abs(to_y) > 90.0 + r) continue;
+            PrecompRayObs& dst = obs_buf[n_obs++];
+            dst.to_x = to_x;
+            dst.to_y = to_y;
+            dst.r = r;
+            dst.hx = b.half.x;
+            dst.hy = b.half.y;
+            if (b.angle != 0.0) {
+                dst.rotated = true;
+                dst.c = std::cos(b.angle);
+                dst.s = std::sin(b.angle);
+                const double ox = -to_x;
+                const double oy = -to_y;
+                dst.ro_x = dst.c * ox + dst.s * oy;
+                dst.ro_y = -dst.s * ox + dst.c * oy;
+            } else {
+                dst.rotated = false;
+                dst.c = 1.0;
+                dst.s = 0.0;
+                dst.ro_x = -to_x;
+                dst.ro_y = -to_y;
+            }
+        }
+    }
+
     const BodyRayTable& table = body_rays();
     for (std::size_t i = 0; i < 16; ++i) {
         const Vec2 dir{cy * table.cx[i] - sy * table.sy[i], sy * table.cx[i] + cy * table.sy[i]};
-        const double raw_d = raycast_surface(g, active_ramp, origin, dir, 90.0);
+        const double raw_d = raycast_surface_fast(g, active_ramp, origin, dir, wall_sd_buf.data(),
+                                                  n_walls, obs_buf.data(), n_obs, 90.0);
         const double rx = (std::abs(table.cx[i]) > 1e-6) ? (vp.half_length / std::abs(table.cx[i]))
                                                          : 1e6;
         const double ry = (std::abs(table.sy[i]) > 1e-6) ? (vp.half_width / std::abs(table.sy[i]))
@@ -334,12 +393,17 @@ void extract_observation(const Simulation& sim, const ControllerInput& prev_pad,
     }
 
     // [41..45] 5 velocity-aligned forward rays (-30, -15, 0, +15, +30 deg around travel vector).
-    const double travel_angle = (speed > 0.5) ? std::atan2(vy_w, vx_w) : yaw;
-    constexpr std::array<double, 5> kVelOffsetsDeg{-30.0, -15.0, 0.0, 15.0, 30.0};
+    const Vec2 vel_unit = (speed > 0.5) ? Vec2{vx_w / speed, vy_w / speed} : Vec2{cy, sy};
+    // Exact precomputed cos/sin(-30, -15, 0, +15, +30 deg) avoid 11 trig calls per observation.
+    constexpr std::array<double, 5> kVelCos{0.86602540378443865, 0.96592582628906831, 1.0,
+                                            0.96592582628906831, 0.86602540378443865};
+    constexpr std::array<double, 5> kVelSin{-0.5, -0.25881904510252074, 0.0,
+                                            0.25881904510252074, 0.5};
     for (std::size_t i = 0; i < 5; ++i) {
-        const double a = travel_angle + kVelOffsetsDeg[i] * (kPi / 180.0);
-        const Vec2 dir{std::cos(a), std::sin(a)};
-        const double raw_d = raycast_surface(g, active_ramp, origin, dir, 90.0);
+        const Vec2 dir{vel_unit.x * kVelCos[i] - vel_unit.y * kVelSin[i],
+                       vel_unit.y * kVelCos[i] + vel_unit.x * kVelSin[i]};
+        const double raw_d = raycast_surface_fast(g, active_ramp, origin, dir, wall_sd_buf.data(),
+                                                  n_walls, obs_buf.data(), n_obs, 90.0);
         const double lcx = cy * dir.x + sy * dir.y;
         const double lsy = -sy * dir.x + cy * dir.y;
         const double rx = (std::abs(lcx) > 1e-6) ? (vp.half_length / std::abs(lcx)) : 1e6;
@@ -375,15 +439,17 @@ void extract_observation(const Simulation& sim, const ControllerInput& prev_pad,
                 if (o.kind != ObstacleKind::Pillar) continue;
                 const int pid = g.floor_index * 1024 + static_cast<int>(i);
                 if (pass < 2 && pid == stale_pillar_id) continue;
-                if (pass == 0 && !pillar_orbitable(o)) continue;
                 const Vec2 diff = o.box.center - origin;
                 const double d2 = diff.x * diff.x + diff.y * diff.y;
+                // Skip expensive wall/barrier clearance test when farther than current 2nd nearest!
+                if (d2 >= best_d2[1]) continue;
+                if (pass == 0 && !pillar_orbitable(o)) continue;
                 if (d2 < best_d2[0]) {
                     best_d2[1] = best_d2[0];
                     best_idx[1] = best_idx[0];
                     best_d2[0] = d2;
                     best_idx[0] = static_cast<int>(i);
-                } else if (d2 < best_d2[1]) {
+                } else {
                     best_d2[1] = d2;
                     best_idx[1] = static_cast<int>(i);
                 }
@@ -391,7 +457,6 @@ void extract_observation(const Simulation& sim, const ControllerInput& prev_pad,
         }
     }
 
-    const Vec2 vel_unit = (speed > 0.5) ? Vec2{vx_w / speed, vy_w / speed} : Vec2{cy, sy};
     for (int k = 0; k < 2; ++k) {
         const std::size_t base = 46 + static_cast<std::size_t>(k) * 4;
         if (best_idx[k] < 0) {
