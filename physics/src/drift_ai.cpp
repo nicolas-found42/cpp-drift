@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <unordered_set>
 
 namespace drift {
 
@@ -76,9 +77,29 @@ double ray_obb_distance(Vec2 origin, Vec2 dir, const OBB& box) noexcept {
     return std::max(tmin, 0.0);
 }
 
-// Minimum distance along ray (origin + t*dir, t >= 0) to any wall or obstacle in the garage.
-double raycast_garage(const Garage& g, Vec2 origin, Vec2 dir, double max_dist = 60.0) noexcept {
+// Minimum distance along ray (origin + t*dir, t >= 0) to any wall or obstacle in the active floor
+// (or the active ramp chute walls when currently driving on a vertical connecting ramp).
+double raycast_surface(const Garage& g, const Ramp* active_ramp, Vec2 origin, Vec2 dir,
+                       double max_dist = 90.0) noexcept {
     double best = max_dist;
+    if (active_ramp != nullptr) {
+        const std::array<Wall, 4> chute_walls{{
+            {{1.0, 0.0}, active_ramp->min_x},
+            {{-1.0, 0.0}, -active_ramp->max_x},
+            {{0.0, 1.0}, -kTowerHalfY},
+            {{0.0, -1.0}, -kTowerHalfY},
+        }};
+        for (const Wall& w : chute_walls) {
+            const double signed_dist = dot(w.normal, origin) - w.offset;
+            if (signed_dist <= 0.0) return 0.0;
+            const double denom = dot(w.normal, dir);
+            if (denom < -1e-9) {
+                const double t = signed_dist / (-denom);
+                if (t < best) best = t;
+            }
+        }
+        return best;
+    }
     for (const Wall& w : g.walls) {
         const double signed_dist = dot(w.normal, origin) - w.offset;
         if (signed_dist <= 0.0) return 0.0;
@@ -93,7 +114,6 @@ double raycast_garage(const Garage& g, Vec2 origin, Vec2 dir, double max_dist = 
         const double r = o.box.half.x + o.box.half.y;
         const double proj = dot(to_box, dir);
         if (proj < -r || proj - r > best) continue;
-        // Quick perpendicular reject against bounding radius.
         const double perp_d = std::abs(to_box.x * dir.y - to_box.y * dir.x);
         if (perp_d > r) continue;
         const double t = ray_obb_distance(origin, dir, o.box);
@@ -137,7 +157,71 @@ const BodyRayTable& body_rays() noexcept {
     return kTable;
 }
 
+struct RampTargetChoice {
+    int ramp_index{-1};
+    bool ascending{true};
+    bool target_unvisited{false};
+};
+
+// Selects the next ramp target for multi-floor tower progression. Prefers climbing toward
+// unvisited upper stories until the Roof Deck is reached, then descending cleanly through all
+// unvisited lower stories so runs starting at any story traverse the full 7-story tower.
+RampTargetChoice choose_tower_ramp(const Simulation& sim) noexcept {
+    const ParkingTower* tower = sim.tower();
+    if (tower == nullptr) return {};
+    const CarState& s = sim.state();
+    const DriftScore& sc = sim.score();
+    const std::uint8_t mask = sc.visited_floors_mask;
+    auto is_unvisited = [&](int fl) noexcept {
+        return fl >= 0 && fl < ParkingTower::kFloorCount &&
+               (mask & static_cast<std::uint8_t>(1u << static_cast<unsigned>(fl))) == 0u &&
+               sc.floor_cooldown[static_cast<std::size_t>(fl)] <= 0.0;
+    };
+
+    if (s.ramp_index >= 0 && s.ramp_index < static_cast<int>(tower->ramps.size())) {
+        const Ramp& r = tower->ramps[static_cast<std::size_t>(s.ramp_index)];
+        const bool asc = (s.floor_index == r.lower_floor);
+        const int dest = asc ? r.upper_floor : r.lower_floor;
+        return {s.ramp_index, asc, is_unvisited(dest)};
+    }
+    const int up_r = tower->up_ramp_for_floor(s.floor_index);
+    const int dn_r = tower->down_ramp_for_floor(s.floor_index);
+    bool unvisited_above = false;
+    for (int f = s.floor_index + 1; f < ParkingTower::kFloorCount; ++f) {
+        if (is_unvisited(f)) {
+            unvisited_above = true;
+            break;
+        }
+    }
+    bool unvisited_below = false;
+    for (int f = 0; f < s.floor_index; ++f) {
+        if (is_unvisited(f)) {
+            unvisited_below = true;
+            break;
+        }
+    }
+    if (up_r >= 0 && unvisited_above) return {up_r, true, is_unvisited(s.floor_index + 1)};
+    if (dn_r >= 0 && unvisited_below) return {dn_r, false, is_unvisited(s.floor_index - 1)};
+    if (dn_r >= 0) return {dn_r, false, false};
+    if (up_r >= 0) return {up_r, true, false};
+    return {};
+}
+
 }  // namespace
+
+void mirror_observation(std::span<float, kAiObsDim> o) noexcept {
+    // Exact odd-parity channels under left-right body-frame reflection:
+    //  1: v_lat, 3: sin(beta), 6: yaw_rate, 7: steer_angle, 14: accel_lat, 22: prev_stick_x,
+    // 47: pillar0_by, 51: pillar1_by, 56: same_dir_turn_rad, 62: esc_by, 64: ramp_by,
+    // 70: front_minus_rear_slip_angle, 71: sat_nm, 72: rear_lat_load_diff, 73: accel_lat_rate,
+    // 76: road_roll, 77: sin(ramp_heading_delta).
+    constexpr std::array<std::size_t, 17> kFlipIdx{1,  3,  6,  7,  14, 22, 47, 51, 56,
+                                                   62, 64, 70, 71, 72, 73, 76, 77};
+    for (std::size_t idx : kFlipIdx) o[idx] = -o[idx];
+    for (std::size_t i = 1; i < 8; ++i) std::swap(o[25 + i], o[25 + (16 - i)]);
+    std::swap(o[41], o[45]);
+    std::swap(o[42], o[44]);
+}
 
 ControlInput ControllerAdapter::to_control_input(const ControllerInput& pad) noexcept {
     ControlInput in{};
@@ -187,8 +271,12 @@ void extract_observation(const Simulation& sim, const ControllerInput& prev_pad,
 
     const double rear_omega = 0.5 * (s.wheel_omega[RL] + s.wheel_omega[RR]);
     const double rear_v = rear_omega * vp.wheel_radius;
+    const double front_util = 0.5 * (s.utilization[FL] + s.utilization[FR]);
     const double rear_util = 0.5 * (s.utilization[RL] + s.utilization[RR]);
+    const double front_comb = 0.5 * (s.combined_slip[FL] + s.combined_slip[FR]);
     const double rear_comb = 0.5 * (s.combined_slip[RL] + s.combined_slip[RR]);
+    const double front_sa = 0.5 * (s.slip_angle[FL] + s.slip_angle[FR]);
+    const double rear_sa = 0.5 * (s.slip_angle[RL] + s.slip_angle[RR]);
 
     // [0..16] Car kinematics & drivetrain.
     out[0] = safe_clamp(v_long / 25.0, -2.0, 2.0);
@@ -213,7 +301,7 @@ void extract_observation(const Simulation& sim, const ControllerInput& prev_pad,
     out[17] = sc.drifting ? 1.0f : 0.0f;
     out[18] = sc.near_pillar ? 1.0f : 0.0f;
     out[19] = sc.scraping ? 1.0f : 0.0f;
-    out[20] = safe_clamp(sc.multiplier / 5.0, 0.0, 1.0);
+    out[20] = safe_clamp(sc.multiplier / 5.0, 0.0, 1.6);
     out[21] = safe_clamp(sc.idle_time / 1.2, 0.0, 1.0);
 
     // [22..24] Previous gamepad axes.
@@ -221,22 +309,28 @@ void extract_observation(const Simulation& sim, const ControllerInput& prev_pad,
     out[23] = safe_clamp(static_cast<double>(prev_pad.right_trigger) / kAxisMax, 0.0, 1.0);
     out[24] = safe_clamp(static_cast<double>(prev_pad.left_trigger) / kAxisMax, 0.0, 1.0);
 
-    // [25..40] 16 body-frame 360-degree bumper-clearance lidar rays.
+    // [25..40] 16 body-frame 360-degree bumper-clearance lidar rays (ramp-aware, 90 m range).
     const Vec2 pos = is_finite(s.pos) ? s.pos : Vec2{};
     const Vec2 origin{pos.x + cy * vp.box_center_x, pos.y + sy * vp.box_center_x};
     const OBB car_obb{origin, {vp.half_length, vp.half_width}, yaw};
+    const ParkingTower* tower = sim.tower();
+    const Ramp* active_ramp =
+        (tower != nullptr && s.ramp_index >= 0 &&
+         s.ramp_index < static_cast<int>(tower->ramps.size()))
+            ? &tower->ramps[static_cast<std::size_t>(s.ramp_index)]
+            : nullptr;
+
     const BodyRayTable& table = body_rays();
     for (std::size_t i = 0; i < 16; ++i) {
         const Vec2 dir{cy * table.cx[i] - sy * table.sy[i], sy * table.cx[i] + cy * table.sy[i]};
-        const double raw_d = raycast_garage(g, origin, dir, 60.0);
-        // Subtract car box extent along this local ray so 0 == bumper contact in every direction.
+        const double raw_d = raycast_surface(g, active_ramp, origin, dir, 90.0);
         const double rx = (std::abs(table.cx[i]) > 1e-6) ? (vp.half_length / std::abs(table.cx[i]))
                                                          : 1e6;
         const double ry = (std::abs(table.sy[i]) > 1e-6) ? (vp.half_width / std::abs(table.sy[i]))
                                                          : 1e6;
         const double car_extent = std::min(rx, ry);
         const double clearance = std::max(0.0, raw_d - car_extent);
-        out[25 + i] = static_cast<float>(1.0 / (1.0 + clearance / 4.5));
+        out[25 + i] = static_cast<float>(1.0 / (1.0 + clearance / 6.0));
     }
 
     // [41..45] 5 velocity-aligned forward rays (-30, -15, 0, +15, +30 deg around travel vector).
@@ -245,18 +339,18 @@ void extract_observation(const Simulation& sim, const ControllerInput& prev_pad,
     for (std::size_t i = 0; i < 5; ++i) {
         const double a = travel_angle + kVelOffsetsDeg[i] * (kPi / 180.0);
         const Vec2 dir{std::cos(a), std::sin(a)};
-        const double raw_d = raycast_garage(g, origin, dir, 60.0);
+        const double raw_d = raycast_surface(g, active_ramp, origin, dir, 90.0);
         const double lcx = cy * dir.x + sy * dir.y;
         const double lsy = -sy * dir.x + cy * dir.y;
         const double rx = (std::abs(lcx) > 1e-6) ? (vp.half_length / std::abs(lcx)) : 1e6;
         const double ry = (std::abs(lsy) > 1e-6) ? (vp.half_width / std::abs(lsy)) : 1e6;
         const double clearance = std::max(0.0, raw_d - std::min(rx, ry));
-        out[41 + i] = static_cast<float>(1.0 / (1.0 + clearance / 7.0));
+        out[41 + i] = static_cast<float>(1.0 / (1.0 + clearance / 9.0));
     }
 
-    // [46..53] Nearest 2 pillars in car body frame (exact OBB gap for 1.5 m PILLAR CLIP zone).
-    // Prefer pillars with enough clearance from walls and barriers to orbit cleanly; fall back to
-    // any pillar if none have full orbit clearance.
+    // [46..53] Nearest 2 FRESH pillars in car body frame (exact OBB gap for 1.5 m PILLAR CLIP).
+    // Match garage.cpp's floor-namespaced pillar ID (floor_index * 1024 + idx) so stale-pillar
+    // skipping works identically on every story B2F..RF (fixes D2).
     auto pillar_orbitable = [&](const Obstacle& pillar) noexcept -> bool {
         for (const Wall& w : g.walls) {
             if (dot(w.normal, pillar.box.center) - w.offset < 4.5) return false;
@@ -270,24 +364,29 @@ void extract_observation(const Simulation& sim, const ControllerInput& prev_pad,
         return true;
     };
 
+    const int stale_pillar_id = (sc.same_pillar_time > 1.2) ? sc.last_pillar_id : -1;
     int best_idx[2] = {-1, -1};
     double best_d2[2] = {std::numeric_limits<double>::infinity(),
                          std::numeric_limits<double>::infinity()};
-    for (int pass = 0; pass < 2 && best_idx[0] < 0; ++pass) {
-        for (std::size_t i = 0; i < g.obstacles.size(); ++i) {
-            const Obstacle& o = g.obstacles[i];
-            if (o.kind != ObstacleKind::Pillar) continue;
-            if (pass == 0 && !pillar_orbitable(o)) continue;
-            const Vec2 diff = o.box.center - origin;
-            const double d2 = diff.x * diff.x + diff.y * diff.y;
-            if (d2 < best_d2[0]) {
-                best_d2[1] = best_d2[0];
-                best_idx[1] = best_idx[0];
-                best_d2[0] = d2;
-                best_idx[0] = static_cast<int>(i);
-            } else if (d2 < best_d2[1]) {
-                best_d2[1] = d2;
-                best_idx[1] = static_cast<int>(i);
+    if (active_ramp == nullptr) {
+        for (int pass = 0; pass < 3 && best_idx[0] < 0; ++pass) {
+            for (std::size_t i = 0; i < g.obstacles.size(); ++i) {
+                const Obstacle& o = g.obstacles[i];
+                if (o.kind != ObstacleKind::Pillar) continue;
+                const int pid = g.floor_index * 1024 + static_cast<int>(i);
+                if (pass < 2 && pid == stale_pillar_id) continue;
+                if (pass == 0 && !pillar_orbitable(o)) continue;
+                const Vec2 diff = o.box.center - origin;
+                const double d2 = diff.x * diff.x + diff.y * diff.y;
+                if (d2 < best_d2[0]) {
+                    best_d2[1] = best_d2[0];
+                    best_idx[1] = best_idx[0];
+                    best_d2[0] = d2;
+                    best_idx[0] = static_cast<int>(i);
+                } else if (d2 < best_d2[1]) {
+                    best_d2[1] = d2;
+                    best_idx[1] = static_cast<int>(i);
+                }
             }
         }
     }
@@ -318,8 +417,124 @@ void extract_observation(const Simulation& sim, const ControllerInput& prev_pad,
     }
 
     // [54..55] Smooth multiplier-ramp progress & transmission mode.
-    out[54] = safe_clamp(sc.drift_time / 16.0, 0.0, 1.0);
+    out[54] = safe_clamp(sc.drift_time / 22.0, 0.0, 1.2);
     out[55] = s.manual ? 1.0f : 0.0f;
+
+    // [56..60] Anti-circle / freshness signals (signed revolution budget, heat, penalty, banner).
+    out[56] = safe_clamp(sc.same_dir_turn_rad / (1.5 * kPi), -1.5, 1.5);
+    out[57] = safe_clamp(sc.stale_heat, 0.0, 1.0);
+    out[58] = safe_clamp(sc.circle_penalty_rate, 0.0, 1.0);
+    out[59] = sc.circling ? 1.0f : 0.0f;
+    out[60] = safe_clamp(sc.same_pillar_time / 2.5, 0.0, 1.5);
+
+    // [61..62] Body-frame vector pointing away from recent spatial trail centroid (toward fresh ground).
+    double esc_bx = 0.0;
+    double esc_by = 0.0;
+    if (sc.trail_count > 0) {
+        Vec2 centroid{};
+        int same_fl = 0;
+        for (std::size_t age = 0; age < sc.trail_count; ++age) {
+            const std::size_t idx =
+                (static_cast<std::size_t>(sc.trail_head) + DriftScore::kTrailSize - 1u - age) %
+                DriftScore::kTrailSize;
+            if (sc.trail_floor[idx] == static_cast<std::int8_t>(s.floor_index)) {
+                centroid += sc.trail_pos[idx];
+                ++same_fl;
+            }
+        }
+        if (same_fl > 0) {
+            const Vec2 away = pos - (centroid / static_cast<double>(same_fl));
+            const double ad = length(away);
+            if (ad > 0.5) {
+                const double bx = cy * away.x + sy * away.y;
+                const double by = -sy * away.x + cy * away.y;
+                esc_bx = bx / (ad + 5.0);
+                esc_by = by / (ad + 5.0);
+            }
+        }
+    }
+    out[61] = safe_clamp(esc_bx, -1.0, 1.0);
+    out[62] = safe_clamp(esc_by, -1.0, 1.0);
+
+    // [63..67] Vertical ramp portal guidance & current ramp/grade state.
+    double ramp_bx = 0.0;
+    double ramp_by = 0.0;
+    double ramp_prox = 0.0;
+    double ramp_sin_psi = 0.0;
+    double ramp_cos_psi = 1.0;
+    bool ramp_unvisited = false;
+
+    const RampTargetChoice choice = choose_tower_ramp(sim);
+    ramp_unvisited = choice.target_unvisited;
+
+    if (active_ramp != nullptr) {
+        const bool asc = (s.floor_index == active_ramp->lower_floor);
+        const double target_y = asc ? active_ramp->high_y : active_ramp->low_y;
+        const Vec2 target{0.5 * (active_ramp->min_x + active_ramp->max_x), target_y};
+        const Vec2 diff = target - origin;
+        const double dist = length(diff);
+        ramp_bx = (cy * diff.x + sy * diff.y) / (dist + 2.0);
+        ramp_by = (-sy * diff.x + cy * diff.y) / (dist + 2.0);
+        ramp_prox = 1.0 / (1.0 + dist / 25.0);
+
+        const double chute_dir_y = asc ? (active_ramp->high_y > active_ramp->low_y ? 1.0 : -1.0)
+                                       : (active_ramp->low_y > active_ramp->high_y ? 1.0 : -1.0);
+        const double chute_yaw = (chute_dir_y > 0.0) ? (0.5 * kPi) : (-0.5 * kPi);
+        const double dpsi = wrap_angle(chute_yaw - yaw);
+        ramp_sin_psi = std::sin(dpsi);
+        ramp_cos_psi = std::cos(dpsi);
+    } else if (tower != nullptr && choice.ramp_index >= 0) {
+        const Ramp& r = tower->ramps[static_cast<std::size_t>(choice.ramp_index)];
+        const bool ascending = choice.ascending;
+        const double portal_y = ascending ? r.low_y : r.high_y;
+        const double ramp_dir = (r.high_y > r.low_y) ? 1.0 : -1.0;
+        const double entry_dir = ascending ? ramp_dir : -ramp_dir;
+        const double approach_sign = -entry_dir;
+        const bool behind_bulkhead =
+            (r.on_east ? (origin.x > 65.0) : (origin.x < -65.0)) &&
+            (origin.y - portal_y) * approach_sign < 0.0;
+        const bool aligned_for_mouth =
+            (origin.y - portal_y) * approach_sign >= 4.0 &&
+            (r.on_east ? (origin.x > 46.0) : (origin.x < -46.0));
+        Vec2 target{};
+        if (behind_bulkhead) {
+            target = {r.on_east ? 42.0 : -42.0, origin.y};
+        } else if (aligned_for_mouth) {
+            target = {0.5 * (r.min_x + r.max_x), portal_y};
+        } else {
+            target = {r.on_east ? 62.0 : -62.0, portal_y + approach_sign * 18.0};
+        }
+        const Vec2 diff = target - origin;
+        const double dist = length(diff);
+        ramp_bx = (cy * diff.x + sy * diff.y) / (dist + 4.0);
+        ramp_by = (-sy * diff.x + cy * diff.y) / (dist + 4.0);
+        ramp_prox = 1.0 / (1.0 + dist / 25.0);
+
+        const double chute_yaw = (entry_dir > 0.0) ? (0.5 * kPi) : (-0.5 * kPi);
+        const double dpsi = wrap_angle(chute_yaw - yaw);
+        ramp_sin_psi = std::sin(dpsi);
+        ramp_cos_psi = std::cos(dpsi);
+    }
+    out[63] = safe_clamp(ramp_bx, -1.0, 1.0);
+    out[64] = safe_clamp(ramp_by, -1.0, 1.0);
+    out[65] = safe_clamp(ramp_prox, 0.0, 1.0);
+    out[66] = (active_ramp != nullptr) ? 1.0f : 0.0f;
+    out[67] = safe_clamp(s.road_pitch / 0.25, -1.0, 1.0);
+
+    // [68..79] Vehicle-dynamics & ramp-chute alignment telemetry cues (already computed in CarState).
+    out[68] = safe_clamp(front_util, 0.0, 1.5);
+    out[69] = safe_clamp(front_comb / 3.0, 0.0, 2.0);
+    out[70] = safe_clamp((front_sa - rear_sa) / 0.8, -1.5, 1.5);
+    out[71] = safe_clamp(s.sat_nm / 60.0, -2.0, 2.0);
+    const double rear_load_sum = std::max(s.load[RL] + s.load[RR], 100.0);
+    out[72] = safe_clamp((s.load[RR] - s.load[RL]) / rear_load_sum, -1.0, 1.0);
+    out[73] = safe_clamp(s.accel_lat_rate / 40.0, -2.0, 2.0);
+    out[74] = prev_pad.button_a ? 1.0f : 0.0f;
+    out[75] = prev_pad.button_x ? 1.0f : 0.0f;
+    out[76] = safe_clamp(s.road_roll / 0.25, -1.0, 1.0);
+    out[77] = safe_clamp(ramp_sin_psi, -1.0, 1.0);
+    out[78] = safe_clamp(ramp_cos_psi, -1.0, 1.0);
+    out[79] = ramp_unvisited ? 1.0f : 0.0f;
 }
 
 void evaluate_policy(const PolicyWeights& weights, std::span<const float, kAiObsDim> obs,
@@ -421,13 +636,40 @@ AiEvalMetrics evaluate_policy_headless(const PolicyWeights& weights, const Garag
         std::max(1, static_cast<int>(std::llround(std::max(duration_s, 0.0) * Simulation::kHz)));
     int drift_ticks = 0;
     int clip_ticks = 0;
+    int circle_ticks = 0;
     int scrape_ticks = 0;
     double speed_sum = 0.0;
     double drift_beta_sum = 0.0;
+    double prev_steer = 0.0;
+    double steer_sq_sum = 0.0;
+    int steer_samples = 0;
+    double min_x = sim.state().pos.x, max_x = sim.state().pos.x;
+    double min_y = sim.state().pos.y, max_y = sim.state().pos.y;
+    std::uint32_t floor_mask = 1u << static_cast<unsigned>(std::clamp(sim.state().floor_index, 0, 15));
+    int prev_floor = sim.state().floor_index;
+    std::unordered_set<std::int64_t> cells;
+    cells.reserve(256);
+
+    auto cell_key = [](int fl, Vec2 p) noexcept -> std::int64_t {
+        const auto cx = static_cast<std::int64_t>(std::floor(p.x / 10.0));
+        const auto cy = static_cast<std::int64_t>(std::floor(p.y / 10.0));
+        return (static_cast<std::int64_t>(fl) << 40) ^ ((cx & 0xFFFFFLL) << 20) ^ (cy & 0xFFFFFLL);
+    };
+    cells.insert(cell_key(sim.state().floor_index, sim.state().pos));
 
     for (int t = 0; t < total_ticks; ++t) {
         const double prev_combo = sim.score().combo;
         const ControlInput in = driver.next_control(sim);
+        if (t % kAiControlSubsteps == 0) {
+            const double cur_steer =
+                static_cast<double>(driver.last_controller().left_stick_x) / kAxisMax;
+            if (steer_samples > 0) {
+                const double ds = cur_steer - prev_steer;
+                steer_sq_sum += ds * ds;
+            }
+            prev_steer = cur_steer;
+            ++steer_samples;
+        }
         if (in.shift != 0) ++m.shifts;
         sim.step(in);
 
@@ -435,6 +677,19 @@ AiEvalMetrics evaluate_policy_headless(const PolicyWeights& weights, const Garag
         const CarState& st = sim.state();
         const double spd = length(st.vel);
         speed_sum += spd;
+        min_x = std::min(min_x, st.pos.x);
+        max_x = std::max(max_x, st.pos.x);
+        min_y = std::min(min_y, st.pos.y);
+        max_y = std::max(max_y, st.pos.y);
+        if (st.floor_index != prev_floor) {
+            ++m.floor_changes;
+            prev_floor = st.floor_index;
+        }
+        floor_mask |= 1u << static_cast<unsigned>(std::clamp(st.floor_index, 0, 15));
+        if ((t & 31) == 0) {
+            cells.insert(cell_key(st.floor_index, st.pos));
+        }
+
         if (st.gear > m.max_gear) m.max_gear = st.gear;
         if (sc.multiplier > m.max_multiplier) m.max_multiplier = sc.multiplier;
         if (sc.links > m.links) m.links = sc.links;
@@ -445,13 +700,12 @@ AiEvalMetrics evaluate_policy_headless(const PolicyWeights& weights, const Garag
             drift_beta_sum += sc.angle_deg;
         }
         if (sc.near_pillar) ++clip_ticks;
+        if (sc.circling) ++circle_ticks;
         if (sc.scraping) ++scrape_ticks;
-        // Detect combo-wiping impact (either combo dropped to 0 without banking, or impact speed
-        // exceeded crash speed — detected via impulse when combo wasn't active too).
         if (prev_combo > 0.0 && sc.combo == 0.0 && sc.total <= m.banked_score + 1e-9) {
             ++m.impacts;
         } else if (prev_combo == 0.0 && sim.last_impact_impulse() > 0.0 &&
-                   sim.last_impact_impulse() > params.mass * garage.combo_crash_speed * 0.5) {
+                   sim.last_impact_impulse() > params.mass * sim.garage().combo_crash_speed * 0.5) {
             ++m.impacts;
         }
         m.banked_score = sc.total;
@@ -466,9 +720,20 @@ AiEvalMetrics evaluate_policy_headless(const PolicyWeights& weights, const Garag
     m.points_per_second = (actual_s > 0.0) ? (m.total_score / actual_s) : 0.0;
     m.drift_fraction = static_cast<double>(drift_ticks) / static_cast<double>(total_ticks);
     m.clip_fraction = static_cast<double>(clip_ticks) / static_cast<double>(total_ticks);
+    m.circle_fraction = static_cast<double>(circle_ticks) / static_cast<double>(total_ticks);
     m.scrape_fraction = static_cast<double>(scrape_ticks) / static_cast<double>(total_ticks);
     m.mean_speed_ms = speed_sum / static_cast<double>(total_ticks);
     m.mean_beta_deg = (drift_ticks > 0) ? (drift_beta_sum / static_cast<double>(drift_ticks)) : 0.0;
+    m.steer_rms_dt = (steer_samples > 1)
+                         ? std::sqrt(steer_sq_sum / static_cast<double>(steer_samples - 1))
+                         : 0.0;
+    m.spatial_span_m = std::hypot(max_x - min_x, max_y - min_y);
+    m.unique_cells = static_cast<int>(cells.size());
+    int fl_cnt = 0;
+    for (unsigned b = 0; b < 16; ++b) {
+        if ((floor_mask & (1u << b)) != 0u) ++fl_cnt;
+    }
+    m.floors_visited = std::max(1, fl_cnt);
     return m;
 }
 

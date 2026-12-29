@@ -144,7 +144,17 @@ std::vector<StatusLine> static_status_lines(const HudState& s, bool compact) {
     std::vector<StatusLine> out;
     out.reserve(8);
     const std::string_view cam = safe_sv(s.camera_name);
-    const std::string_view lvl = safe_sv(s.level_name);
+    const std::string_view lvl_raw = safe_sv(s.level_name);
+    const std::string_view fcode = safe_sv(s.floor_code);
+    std::string lvl_owned;
+    if (!lvl_raw.empty()) {
+        if (!fcode.empty()) {
+            lvl_owned.append(fcode).append(" ").append(lvl_raw);
+        } else {
+            lvl_owned.assign(lvl_raw);
+        }
+    }
+    const std::string_view lvl = lvl_owned;
     if (compact && !lvl.empty()) {
         std::string line;
         line.reserve(4 + cam.size() + 2 + lvl.size());
@@ -157,6 +167,7 @@ std::vector<StatusLine> static_status_lines(const HudState& s, bool compact) {
         out.push_back({std::move(line), kDim});
     }
     if (!lvl.empty() && !compact) out.push_back({std::string(lvl), kDim});
+    if (s.on_ramp && !compact) out.push_back({"ON RAMP", kCyan});
     for (const char* name : {s.paint_name, s.diff_name, s.engine_map_name}) {
         if (name != nullptr && name[0] != '\0') out.push_back({name, kDim});
     }
@@ -331,8 +342,10 @@ void update_banner_layout(HudLayout& L, const HudState& s, std::uint32_t w, std:
         title_sv = "CRASH!";
         colour = kRed;
     } else if (s.drifting) {
-        title_sv = s.near_pillar ? "PILLAR CLIP!" : (s.scraping ? "SCRAPING" : "DRIFT!");
-        colour = s.near_pillar ? kCyan : (s.scraping ? kRed : kAmber);
+        title_sv = s.circling ? "CIRCLING!"
+                              : (s.near_pillar ? "PILLAR CLIP!"
+                                               : (s.scraping ? "SCRAPING" : "DRIFT!"));
+        colour = s.circling ? kRed : (s.near_pillar ? kCyan : (s.scraping ? kRed : kAmber));
     } else if (s.combo > 0.0) {
         title_sv = "LINK IT";
         colour = kDim;
@@ -355,6 +368,11 @@ void update_banner_layout(HudLayout& L, const HudState& s, std::uint32_t w, std:
             p = append_ull(p, static_cast<unsigned long long>(s.links));
             p = append_sv(p, " LINKED");
         }
+        if (s.floor_changes > 0) {
+            p = append_sv(p, " +");
+            p = append_ull(p, static_cast<unsigned long long>(s.floor_changes));
+            p = append_sv(p, "F");
+        }
         line_sv = {line_buf, static_cast<std::size_t>(p - line_buf)};
     }
 
@@ -376,13 +394,33 @@ void update_banner_layout(HudLayout& L, const HudState& s, std::uint32_t w, std:
     if (L.telemetry.visible()) left_right = std::max(left_right, L.telemetry.x + L.telemetry.w);
     const float gap_l = left_right + 4.0f * u;
     const float gap_r = L.status.x - 4.0f * u;
-    const float line_w = HudBatch::text_width(line_sv, u);
+    float line_w = HudBatch::text_width(line_sv, u);
+    // On tight windows with telemetry open, compact "LINKED" to "L" before hiding the banner.
+    if (s.impact_flash <= 0.5 && s.combo > 0.0 && s.links > 0 && s.floor_changes > 0 &&
+        line_w + 6.0f * u > gap_r - gap_l) {
+        char* p = line_buf;
+        *p++ = '+';
+        p = append_with_commas(p, s.combo);
+        p = append_sv(p, " X");
+        p = append_fixed1(p, static_cast<std::size_t>(line_buf + sizeof(line_buf) - p), s.multiplier);
+        p = append_sv(p, " ");
+        p = append_ull(p, static_cast<unsigned long long>(s.links));
+        p = append_sv(p, "L +");
+        p = append_ull(p, static_cast<unsigned long long>(s.floor_changes));
+        p = append_sv(p, "F");
+        line_sv = {line_buf, static_cast<std::size_t>(p - line_buf)};
+        L.banner_line.assign(line_sv.data(), line_sv.size());
+        line_w = HudBatch::text_width(line_sv, u);
+    }
     const float line_extra = line_sv.empty() ? 0.0f : 3.0f * u + line_h(u);
     for (const float k : {3.0f, 2.0f, 1.0f}) {
         const float sc = k * u;
         const float tw = std::max(HudBatch::text_width(title_sv, sc), line_w);
+        const float bw = tw + 6.0f * u;
         const float bh = line_h(sc) + line_extra + 4.0f * u;
-        const HudRect r{std::floor(0.5f * (W - tw)) - 3.0f * u, std::floor(0.22f * H), tw + 6.0f * u, bh};
+        const float centered_x = std::floor(0.5f * (W - tw)) - 3.0f * u;
+        const float rx = (gap_r - gap_l >= bw) ? std::clamp(centered_x, gap_l, gap_r - bw) : centered_x;
+        const HudRect r{rx, std::floor(0.22f * H), bw, bh};
         bool ok = r.x >= gap_l && r.x + r.w <= gap_r && r.y + r.h <= H - m;
         for (const HudRect& o : {L.help, L.chassis, L.tach}) ok = ok && !r.overlaps(o);
         if (ok) {
@@ -567,6 +605,7 @@ const HudLayout& build_hud_cached(HudBatch& b, const HudState& s, std::uint32_t 
 
     const std::string_view cam_sv = safe_sv(s.camera_name);
     const std::string_view lvl_sv = safe_sv(s.level_name);
+    const std::string_view fcode_sv = safe_sv(s.floor_code);
     const std::string_view paint_sv = safe_sv(s.paint_name);
     const std::string_view diff_sv = safe_sv(s.diff_name);
     const std::string_view map_sv = safe_sv(s.engine_map_name);
@@ -580,6 +619,7 @@ const HudLayout& build_hud_cached(HudBatch& b, const HudState& s, std::uint32_t 
         k.handbrake == s.handbrake && k.physics_hz == s.physics_hz &&
         k.fps_width_px == fps_width_px && k.fps_split == fps_split &&
         k.camera_name == cam_sv && k.level_name == lvl_sv &&
+        k.floor_code == fcode_sv && k.on_ramp == s.on_ramp &&
         k.paint_name == paint_sv && k.diff_name == diff_sv && k.engine_map_name == map_sv;
 
     const float W = static_cast<float>(w);
@@ -605,6 +645,8 @@ const HudLayout& build_hud_cached(HudBatch& b, const HudState& s, std::uint32_t 
         b.static_key_.fps_split = fps_split;
         b.static_key_.camera_name.assign(cam_sv.data(), cam_sv.size());
         b.static_key_.level_name.assign(lvl_sv.data(), lvl_sv.size());
+        b.static_key_.floor_code.assign(fcode_sv.data(), fcode_sv.size());
+        b.static_key_.on_ramp = s.on_ramp;
         b.static_key_.paint_name.assign(paint_sv.data(), paint_sv.size());
         b.static_key_.diff_name.assign(diff_sv.data(), diff_sv.size());
         b.static_key_.engine_map_name.assign(map_sv.data(), map_sv.size());

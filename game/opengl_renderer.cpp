@@ -130,6 +130,7 @@ struct Renderer::Context {
     GLsizei width{}, height{}, max_size{}, samples{1};
     std::uint64_t errors{};
     Mesh garage{}, body{}, glass{}, shadow{};
+    const drift::ParkingTower* uploaded_tower{};
     std::array<Mesh, 2> pods{};
     std::array<Mesh, 4> wheels{}, calipers{};
 
@@ -250,6 +251,7 @@ struct Renderer::Context {
 #endif
 
         garage = upload(build_garage(layout));
+        uploaded_tower = layout.tower.get();
         body = upload_indexed(build_car_body_indexed(car));
         glass = upload_indexed(build_car_glass_indexed(car));
         shadow = upload(build_shadow_quad(2.50f, 1.30f));
@@ -650,6 +652,10 @@ void Renderer::shutdown() {
 }
 
 bool Renderer::set_garage(const drift::Garage& garage) {
+    if (garage.tower != nullptr && garage.tower.get() == context_->uploaded_tower &&
+        context_->garage.buffer != 0) {
+        return true;
+    }
     const Mesh mesh = context_->upload(build_garage(garage));
     if (!context_->check_error()) {
         context_->gl.DeleteVertexArrays(1, &mesh.vao);
@@ -659,6 +665,7 @@ bool Renderer::set_garage(const drift::Garage& garage) {
     context_->gl.DeleteVertexArrays(1, &context_->garage.vao);
     context_->gl.DeleteBuffers(1, &context_->garage.buffer);
     context_->garage = mesh;
+    context_->uploaded_tower = garage.tower.get();
     return true;
 }
 

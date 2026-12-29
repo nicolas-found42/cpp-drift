@@ -291,7 +291,7 @@ double body_slip_angle(const CarState& s) noexcept {
 }
 
 void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, double dt,
-                  const std::array<double, kWheelCount>& surface_grip) noexcept {
+                  const std::array<double, kWheelCount>& surface_grip, Vec2 grade_accel) noexcept {
     if (!(dt > 0.0) || !std::isfinite(dt)) return;
     const EngineParams& e = p.engine;
 
@@ -741,7 +741,8 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
 
     const Vec2 force_world{cy * force_body.x - sy * force_body.y + drag_world.x,
                            sy * force_body.x + cy * force_body.y + drag_world.y};
-    const Vec2 accel = force_world / p.mass;
+    const Vec2 safe_grade = is_finite(grade_accel) ? grade_accel : Vec2{};
+    const Vec2 accel = force_world / p.mass + safe_grade;
     const Vec2 accel_body{cy * accel.x + sy * accel.y, -sy * accel.x + cy * accel.y};
 
     // Opt-in arcade stability assist: a restoring torque once body slip passes 0.62 rad and yaw
@@ -797,6 +798,9 @@ CarState interpolate(const CarState& a, const CarState& b, double alpha) noexcep
     if (t >= 1.0) return b;
     CarState out = b;
     out.pos = lerp(a.pos, b.pos, t);
+    out.pos_z = lerp(a.pos_z, b.pos_z, t);
+    out.road_pitch = lerp(a.road_pitch, b.road_pitch, t);
+    out.road_roll = lerp(a.road_roll, b.road_roll, t);
     out.yaw = lerp_angle(a.yaw, b.yaw, t);
     out.vel = lerp(a.vel, b.vel, t);
     out.yaw_rate = lerp(a.yaw_rate, b.yaw_rate, t);

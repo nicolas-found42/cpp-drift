@@ -48,9 +48,10 @@ struct ControllerAdapter {
 /// Controller sampling interval in 240 Hz physics ticks (8 ticks == 30 Hz gamepad control).
 inline constexpr int kAiControlSubsteps = 8;
 
-/// Compact ego-centric MLP dimensions (fits in L1 data cache; ~1.5 us per 30 Hz decision).
-inline constexpr std::size_t kAiObsDim = 56;
-inline constexpr std::size_t kAiHidden1 = 96;
+/// Compact ego-centric MLP dimensions (74.5 KB weights — comfortably L1D-resident on Apple Silicon,
+/// ~5 us per 30 Hz decision).
+inline constexpr std::size_t kAiObsDim = 80;
+inline constexpr std::size_t kAiHidden1 = 128;
 inline constexpr std::size_t kAiHidden2 = 64;
 inline constexpr std::size_t kAiActDim = 7;
 
@@ -69,13 +70,17 @@ struct PolicyWeights {
     std::array<float, kAiParamCount> data{};
 };
 
-/// Extracts purely ego-centric car kinematics, drift HUD state, previous gamepad axes,
-/// 360-degree + velocity-aligned lidar clearances, and the two nearest pillars in car body frame.
-/// Deterministic, heap-free, and NaN-safe.
+/// Extracts purely ego-centric car kinematics, front/rear tire saturation, SAT feedback, drift HUD
+/// state, previous gamepad axes/buttons, 360-degree + velocity-aligned lidar clearances, fresh
+/// pillars, and ramp-portal alignment in car body frame. Deterministic, heap-free, and NaN-safe.
 void extract_observation(const Simulation& sim, const ControllerInput& prev_pad,
                          std::span<float, kAiObsDim> out) noexcept;
 
-/// Evaluates the MLP policy on a normalized observation vector. Outputs raw logits y[0..5].
+/// Exact left-right physics reflection of an ego-centric observation vector (involution).
+/// Used for PPO minibatch symmetry data augmentation (Mittal et al., ICRA 2024).
+void mirror_observation(std::span<float, kAiObsDim> obs) noexcept;
+
+/// Evaluates the MLP policy on a normalized observation vector. Outputs raw logits y[0..6].
 void evaluate_policy(const PolicyWeights& weights, std::span<const float, kAiObsDim> obs,
                      std::span<float, kAiActDim> out) noexcept;
 
@@ -88,7 +93,7 @@ ControllerInput decode_controller_action(std::span<const float, kAiActDim> logit
 /// legal controller inputs.
 const PolicyWeights& pretrained_drift_policy() noexcept;
 
-/// Stateful 60 Hz AI driver that emits legal ControlInput ticks for a 240 Hz Simulation.
+/// Stateful 30 Hz AI driver that emits legal ControlInput ticks for a 240 Hz Simulation.
 class DriftAiDriver {
 public:
     explicit DriftAiDriver(const PolicyWeights& weights = pretrained_drift_policy()) noexcept
@@ -106,11 +111,11 @@ public:
     }
 
     /// Produces the legal ControlInput for the next 240 Hz physics step.
-    /// Queries the neural network once every kAiControlSubsteps (60 Hz) and holds the resulting
+    /// Queries the neural network once every kAiControlSubsteps (30 Hz) and holds the resulting
     /// controller axes across the remaining substeps (firing shift on substep 0 only).
     ControlInput next_control(const Simulation& sim) noexcept;
 
-    /// Evaluates one fresh 60 Hz controller decision directly (for live variable-fps loops like
+    /// Evaluates one fresh 30 Hz controller decision directly (for live variable-fps loops like
     /// game/main.cpp where one controller frame is sampled per rendered frame).
     ControllerInput sample_controller(const Simulation& sim) noexcept;
 
@@ -135,9 +140,15 @@ struct AiEvalMetrics {
     double max_multiplier{1.0};
     double drift_fraction{0.0};     ///< fraction of ticks spent actively drifting
     double clip_fraction{0.0};      ///< fraction of ticks earning the 1.65x pillar-clip bonus
+    double circle_fraction{0.0};    ///< fraction of ticks flagged as circling / donutting
     double scrape_fraction{0.0};    ///< fraction of ticks in wall/obstacle contact
     double mean_speed_ms{0.0};
     double mean_beta_deg{0.0};      ///< mean |beta| while drifting
+    double steer_rms_dt{0.0};       ///< RMS 30 Hz steering delta (lower = smoother driving)
+    double spatial_span_m{0.0};     ///< bounding-box diagonal of ground covered (m)
+    int unique_cells{0};            ///< distinct 10 m x 10 m floor cells traversed
+    int floors_visited{1};          ///< distinct tower stories visited during episode
+    int floor_changes{0};           ///< vertical floor transitions made via ramps
     int impacts{0};                 ///< combo-wiping impacts (normal speed > combo_crash_speed)
     int links{0};                   ///< max drift links in a combo
     int shifts{0};                  ///< total manual LB/RB shifts executed
@@ -145,7 +156,7 @@ struct AiEvalMetrics {
 };
 
 /// Runs a headless, muted evaluation of `weights` on `garage` for `duration_s` seconds starting
-/// from `Simulation::reset()`, strictly through the legal 60 Hz ControllerInput pipeline.
+/// from `Simulation::reset()`, strictly through the legal 30 Hz ControllerInput pipeline.
 AiEvalMetrics evaluate_policy_headless(const PolicyWeights& weights, const Garage& garage,
                                        double duration_s,
                                        const VehicleParams& params = VehicleParams{}) noexcept;

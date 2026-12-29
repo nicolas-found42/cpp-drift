@@ -134,8 +134,13 @@ IndexedMesh build_car_body_indexed(const drift::VehicleParams& p);
 IndexedMesh build_car_glass_indexed(const drift::VehicleParams& p);
 IndexedMesh build_headlight_pod_indexed(bool right_side);
 
-/// The level's static world; dispatches to build_open_deck for an open-air level.
+/// The level's static world; builds the entire 7-story connected tower when `g.tower != nullptr`,
+/// or a single flat floor when `g.tower == nullptr`.
 std::vector<Vertex> build_garage(const drift::Garage& g);
+/// Builds a single floor's geometry at its `g.base_z` elevation (used by build_tower and tests).
+std::vector<Vertex> build_single_floor(const drift::Garage& g);
+/// Builds the entire 7-story vertically connected parking tower, ramps, portals, and skyline.
+std::vector<Vertex> build_tower(const drift::ParkingTower& tower);
 /// The open roof deck: parapets, lamp posts, median planters, paint, skyline and night sky.
 std::vector<Vertex> build_open_deck(const drift::Garage& g);
 /// The baked RX-7 wireframe (car_mesh_data.hpp): shell, lamps, bumpers,

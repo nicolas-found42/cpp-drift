@@ -139,6 +139,7 @@ bool Renderer::init_device_and_resources(const drift::Garage& garage,
 
     // ---- geometry ----------------------------------------------------------------------------
     garage_buf_ = upload_static(build_garage(garage), garage_count_);
+    uploaded_tower_ = garage.tower.get();
     body_buf_ = upload_indexed(build_car_body_indexed(car), body_idx_, body_count_);
     glass_buf_ = upload_indexed(build_car_glass_indexed(car), glass_idx_, glass_count_);
     pod_buf_[0] = upload_indexed(build_headlight_pod_indexed(false), pod_idx_[0], pod_count_[0]);
@@ -203,6 +204,7 @@ void Renderer::shutdown() {
     hud_static_capacity_.fill(0);
     hud_static_rev_.fill(0);
     release(garage_buf_);
+    uploaded_tower_ = nullptr;
     release(body_buf_);
     release(body_idx_);
     release(glass_buf_);
@@ -235,6 +237,9 @@ void Renderer::shutdown() {
 
 bool Renderer::set_garage(const drift::Garage& garage) {
     if (device_ == nullptr) return false;
+    if (garage.tower != nullptr && garage.tower.get() == uploaded_tower_ && garage_buf_ != nullptr) {
+        return true;
+    }
     NS::UInteger count = 0;
     MTL::Buffer* buf = upload_static(build_garage(garage), count);
     if (buf == nullptr) return false;
@@ -242,6 +247,7 @@ bool Renderer::set_garage(const drift::Garage& garage) {
     release(garage_buf_);
     garage_buf_ = buf;
     garage_count_ = count;
+    uploaded_tower_ = garage.tower.get();
     return true;
 }
 

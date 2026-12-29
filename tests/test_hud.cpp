@@ -173,6 +173,7 @@ gfx::HudState busiest_state() {
     s.combo = 123456.0;
     s.multiplier = 4.5;
     s.links = 12;
+    s.floor_changes = 3;
     s.total = 9876543.0;
     s.best = 123456.0;
     s.slip_deg = -47.0;
@@ -186,6 +187,8 @@ gfx::HudState busiest_state() {
     s.accel_lat_g = 2.0;
     s.accel_long_g = -2.0;
     s.paint_name = "COMPETITION YELLOW";
+    s.floor_code = "B2F";
+    s.on_ramp = true;
     return s;
 }
 
@@ -272,6 +275,14 @@ TEST_CASE(hud, banner_says_what_the_drift_is_doing) {
     L = gfx::hud_layout(s, 1280, 720);
     CHECK(L.banner_title == "PILLAR CLIP!");
     CHECK(L.banner_line == "+1,500 X2.0  3 LINKED");
+    s.floor_changes = 2;
+    L = gfx::hud_layout(s, 1280, 720);
+    CHECK(L.banner_line == "+1,500 X2.0  3 LINKED +2F");
+    s.circling = true;
+    L = gfx::hud_layout(s, 1280, 720);
+    CHECK(L.banner_title == "CIRCLING!");
+    s.circling = false;
+    s.floor_changes = 0;
     s.near_pillar = false;
     s.scraping = true;
     CHECK(gfx::hud_layout(s, 1280, 720).banner_title == "SCRAPING");

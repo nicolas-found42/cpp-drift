@@ -173,6 +173,11 @@ struct CarState {
     int gear{1};                 ///< -1 reverse, 1..5
     bool manual{false};
     double shift_timer{0.0};
+    double pos_z{0.0};           ///< road elevation in connected tower (m)
+    double road_pitch{0.0};      ///< road slope along heading (+ = climbing, rad)
+    double road_roll{0.0};       ///< road cross-slope along car left (+ = left higher, rad)
+    int floor_index{0};          ///< active floor index (0 = B2F .. 6 = RF)
+    int ramp_index{-1};          ///< active ramp index (0..5), or -1 on a flat floor
     bool operator==(const CarState&) const noexcept = default;
 };
 
@@ -204,9 +209,10 @@ double body_slip_angle(const CarState& s) noexcept;
 
 /// One fixed step of vehicle dynamics (no collision). Deterministic: identical inputs give
 /// bit-identical outputs. `surface_grip` scales per-wheel road friction (1.0 on uniform concrete).
+/// `grade_accel` is world-plan gravitational acceleration on a sloped ramp ({0, 0} on flat floors).
 void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& in, double dt,
-                  const std::array<double, kWheelCount>& surface_grip = {1.0, 1.0, 1.0,
-                                                                         1.0}) noexcept;
+                  const std::array<double, kWheelCount>& surface_grip = {1.0, 1.0, 1.0, 1.0},
+                  Vec2 grade_accel = {}) noexcept;
 
 /// Interpolate render-relevant fields between two physics states (alpha in [0,1]).
 CarState interpolate(const CarState& a, const CarState& b, double alpha) noexcept;
