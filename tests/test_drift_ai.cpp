@@ -214,6 +214,82 @@ TEST_CASE(ai, stale_pillar_skip_works_on_upper_floors) {
     }
 }
 
+TEST_CASE(ai, lidar_covers_obstacles_and_walls_beyond_stack_cache) {
+    const VehicleParams vp{};
+    auto make_empty_garage = []() {
+        Garage g = make_tokyo_garage();
+        g.walls.clear();
+        g.obstacles.clear();
+        g.tower.reset();
+        g.connected_tower = false;
+        g.spawn_pos = {0.0, 0.0};
+        g.spawn_yaw = 0.0;
+        return g;
+    };
+
+    const double origin_x = vp.box_center_x;
+    const double front_face_x = 10.0;
+    const double expected_clearance = std::max(0.0, (front_face_x - origin_x) - vp.half_length);
+    const float expected_body0 = static_cast<float>(1.0 / (1.0 + expected_clearance / 6.0));
+    const float expected_vel2 = static_cast<float>(1.0 / (1.0 + expected_clearance / 9.0));
+
+    // Case 1: 128 distant barriers followed by a nearby barrier 10 m ahead (culled prefix).
+    {
+        Garage g = make_empty_garage();
+        for (int i = 0; i < 128; ++i) {
+            g.obstacles.push_back(
+                Obstacle{{Vec2{300.0 + static_cast<double>(i) * 4.0, 0.0}, {1.0, 1.0}, 0.0},
+                         ObstacleKind::Barrier});
+        }
+        g.obstacles.push_back(Obstacle{{Vec2{front_face_x + 1.0, 0.0}, {1.0, 2.0}, 0.0},
+                                       ObstacleKind::Barrier});
+        Simulation sim(vp, g);
+        std::array<float, kAiObsDim> obs{};
+        extract_observation(sim, ControllerInput{}, obs);
+        CHECK_NEAR(obs[25], expected_body0, 1e-4f);
+        CHECK_NEAR(obs[43], expected_vel2, 1e-4f);
+    }
+
+    // Case 2: >128 in-range obstacles filling the stack cache, followed by axis-aligned and
+    // rotated barriers in the overflow range (ahead on +x and left on +y).
+    {
+        Garage g = make_empty_garage();
+        for (int i = 0; i < 132; ++i) {
+            const double x = -20.0 - static_cast<double>(i % 16) * 2.5;
+            const double y = -35.0 + static_cast<double>(i / 16) * 8.0;
+            g.obstacles.push_back(Obstacle{{Vec2{x, y}, {0.5, 0.5}, 0.0}, ObstacleKind::Barrier});
+        }
+        g.obstacles.push_back(Obstacle{{Vec2{front_face_x + 1.0, 0.0}, {1.0, 2.0}, 0.0},
+                                       ObstacleKind::Barrier});
+        const double left_face_y = 8.0;
+        const double diag = std::sqrt(2.0);
+        g.obstacles.push_back(Obstacle{{Vec2{origin_x, left_face_y + diag}, {1.0, 1.0}, kPi * 0.25},
+                                       ObstacleKind::Barrier});
+        Simulation sim(vp, g);
+        std::array<float, kAiObsDim> obs{};
+        extract_observation(sim, ControllerInput{}, obs);
+        CHECK_NEAR(obs[25], expected_body0, 1e-4f);
+        CHECK_NEAR(obs[43], expected_vel2, 1e-4f);
+        const double left_clearance = std::max(0.0, left_face_y - vp.half_width);
+        const float expected_left = static_cast<float>(1.0 / (1.0 + left_clearance / 6.0));
+        CHECK_NEAR(obs[29], expected_left, 1e-4f);
+    }
+
+    // Case 3: >16 walls overflowing the stack wall cache, with the 17th wall 10 m ahead.
+    {
+        Garage g = make_empty_garage();
+        for (int i = 0; i < 16; ++i) {
+            g.walls.push_back(Wall{{-1.0, 0.0}, -75.0 - static_cast<double>(i)});
+        }
+        g.walls.push_back(Wall{{-1.0, 0.0}, -front_face_x});
+        Simulation sim(vp, g);
+        std::array<float, kAiObsDim> obs{};
+        extract_observation(sim, ControllerInput{}, obs);
+        CHECK_NEAR(obs[25], expected_body0, 1e-4f);
+        CHECK_NEAR(obs[43], expected_vel2, 1e-4f);
+    }
+}
+
 TEST_CASE(ai, pretrained_policy_racks_up_drift_points_with_zero_impacts_on_tokyo_b2) {
     // Default VehicleParams (StreetTune, 2-Way LSD, stability_assist = 0), genuine Simulation::reset().
     const VehicleParams vp{};

@@ -93,12 +93,39 @@ double ray_precomp_obb(Vec2 dir, const PrecompRayObs& o) noexcept {
     return std::max(tmin, 0.0);
 }
 
+PrecompRayObs make_precomp_ray_obs(const OBB& b, Vec2 origin) noexcept {
+    PrecompRayObs dst{};
+    dst.to_x = b.center.x - origin.x;
+    dst.to_y = b.center.y - origin.y;
+    dst.r = b.half.x + b.half.y;
+    dst.hx = b.half.x;
+    dst.hy = b.half.y;
+    if (b.angle != 0.0) {
+        dst.rotated = true;
+        dst.c = std::cos(b.angle);
+        dst.s = std::sin(b.angle);
+        const double ox = -dst.to_x;
+        const double oy = -dst.to_y;
+        dst.ro_x = dst.c * ox + dst.s * oy;
+        dst.ro_y = -dst.s * ox + dst.c * oy;
+    } else {
+        dst.rotated = false;
+        dst.c = 1.0;
+        dst.s = 0.0;
+        dst.ro_x = -dst.to_x;
+        dst.ro_y = -dst.to_y;
+    }
+    return dst;
+}
+
 // Minimum distance along ray (origin + t*dir, t >= 0) to any wall or obstacle in the active floor
 // (or the active ramp chute walls when currently driving on a vertical connecting ramp).
-// Uses precomputed wall distances and relative obstacle geometry shared across all 21 rays.
+// Uses precomputed wall distances and relative obstacle geometry shared across all 21 rays,
+// falling through to the full Garage lists when a custom garage exceeds the stack buffers.
 double raycast_surface_fast(const Garage& g, const Ramp* active_ramp, Vec2 origin, Vec2 dir,
                             const double* wall_sd, std::size_t n_walls,
                             const PrecompRayObs* obs_buf, std::size_t n_obs,
+                            std::size_t obs_overflow_start,
                             double max_dist = 90.0) noexcept {
     double best = max_dist;
     if (active_ramp != nullptr) {
@@ -128,6 +155,15 @@ double raycast_surface_fast(const Garage& g, const Ramp* active_ramp, Vec2 origi
             if (t < best) best = t;
         }
     }
+    for (std::size_t wi = n_walls; wi < g.walls.size(); ++wi) {
+        const double signed_dist = dot(g.walls[wi].normal, origin) - g.walls[wi].offset;
+        if (signed_dist <= 0.0) return 0.0;
+        const double denom = dot(g.walls[wi].normal, dir);
+        if (denom < -1e-9) {
+            const double t = signed_dist / (-denom);
+            if (t < best) best = t;
+        }
+    }
     for (std::size_t i = 0; i < n_obs; ++i) {
         const PrecompRayObs& o = obs_buf[i];
         const double proj = o.to_x * dir.x + o.to_y * dir.y;
@@ -135,6 +171,19 @@ double raycast_surface_fast(const Garage& g, const Ramp* active_ramp, Vec2 origi
         const double perp_d = std::abs(o.to_x * dir.y - o.to_y * dir.x);
         if (perp_d > o.r) continue;
         const double t = ray_precomp_obb(dir, o);
+        if (t < best) best = t;
+    }
+    for (std::size_t oi = obs_overflow_start; oi < g.obstacles.size(); ++oi) {
+        const OBB& b = g.obstacles[oi].box;
+        const double to_x = b.center.x - origin.x;
+        const double to_y = b.center.y - origin.y;
+        const double r = b.half.x + b.half.y;
+        if (std::abs(to_x) > best + r || std::abs(to_y) > best + r) continue;
+        const double proj = to_x * dir.x + to_y * dir.y;
+        if (proj < -r || proj - r > best) continue;
+        const double perp_d = std::abs(to_x * dir.y - to_y * dir.x);
+        if (perp_d > r) continue;
+        const double t = ray_precomp_obb(dir, make_precomp_ray_obs(b, origin));
         if (t < best) best = t;
     }
     return best;
@@ -339,42 +388,28 @@ void extract_observation(const Simulation& sim, const ControllerInput& prev_pad,
             : nullptr;
 
     // Precompute wall signed distances & relative obstacle data ONCE for all 21 lidar rays.
+    // Built-in floors stay well inside the stack caches; custom garages exceeding them fall
+    // through cleanly in raycast_surface_fast with zero truncation or heap allocation.
     std::array<double, 16> wall_sd_buf{};
     std::array<PrecompRayObs, 128> obs_buf{};
     const std::size_t n_walls = std::min(g.walls.size(), wall_sd_buf.size());
     std::size_t n_obs = 0;
+    std::size_t obs_overflow_start = g.obstacles.size();
     if (active_ramp == nullptr) {
         for (std::size_t wi = 0; wi < n_walls; ++wi) {
             wall_sd_buf[wi] = dot(g.walls[wi].normal, origin) - g.walls[wi].offset;
         }
-        const std::size_t obs_lim = std::min(g.obstacles.size(), obs_buf.size());
-        for (std::size_t oi = 0; oi < obs_lim; ++oi) {
+        for (std::size_t oi = 0; oi < g.obstacles.size(); ++oi) {
             const OBB& b = g.obstacles[oi].box;
             const double to_x = b.center.x - origin.x;
             const double to_y = b.center.y - origin.y;
             const double r = b.half.x + b.half.y;
-            if (std::abs(to_x) > 90.0 + r && std::abs(to_y) > 90.0 + r) continue;
-            PrecompRayObs& dst = obs_buf[n_obs++];
-            dst.to_x = to_x;
-            dst.to_y = to_y;
-            dst.r = r;
-            dst.hx = b.half.x;
-            dst.hy = b.half.y;
-            if (b.angle != 0.0) {
-                dst.rotated = true;
-                dst.c = std::cos(b.angle);
-                dst.s = std::sin(b.angle);
-                const double ox = -to_x;
-                const double oy = -to_y;
-                dst.ro_x = dst.c * ox + dst.s * oy;
-                dst.ro_y = -dst.s * ox + dst.c * oy;
-            } else {
-                dst.rotated = false;
-                dst.c = 1.0;
-                dst.s = 0.0;
-                dst.ro_x = -to_x;
-                dst.ro_y = -to_y;
+            if (std::abs(to_x) > 90.0 + r || std::abs(to_y) > 90.0 + r) continue;
+            if (n_obs == obs_buf.size()) {
+                obs_overflow_start = oi;
+                break;
             }
+            obs_buf[n_obs++] = make_precomp_ray_obs(b, origin);
         }
     }
 
@@ -382,7 +417,8 @@ void extract_observation(const Simulation& sim, const ControllerInput& prev_pad,
     for (std::size_t i = 0; i < 16; ++i) {
         const Vec2 dir{cy * table.cx[i] - sy * table.sy[i], sy * table.cx[i] + cy * table.sy[i]};
         const double raw_d = raycast_surface_fast(g, active_ramp, origin, dir, wall_sd_buf.data(),
-                                                  n_walls, obs_buf.data(), n_obs, 90.0);
+                                                  n_walls, obs_buf.data(), n_obs,
+                                                  obs_overflow_start, 90.0);
         const double rx = (std::abs(table.cx[i]) > 1e-6) ? (vp.half_length / std::abs(table.cx[i]))
                                                          : 1e6;
         const double ry = (std::abs(table.sy[i]) > 1e-6) ? (vp.half_width / std::abs(table.sy[i]))
@@ -403,7 +439,8 @@ void extract_observation(const Simulation& sim, const ControllerInput& prev_pad,
         const Vec2 dir{vel_unit.x * kVelCos[i] - vel_unit.y * kVelSin[i],
                        vel_unit.y * kVelCos[i] + vel_unit.x * kVelSin[i]};
         const double raw_d = raycast_surface_fast(g, active_ramp, origin, dir, wall_sd_buf.data(),
-                                                  n_walls, obs_buf.data(), n_obs, 90.0);
+                                                  n_walls, obs_buf.data(), n_obs,
+                                                  obs_overflow_start, 90.0);
         const double lcx = cy * dir.x + sy * dir.y;
         const double lsy = -sy * dir.x + cy * dir.y;
         const double rx = (std::abs(lcx) > 1e-6) ? (vp.half_length / std::abs(lcx)) : 1e6;
