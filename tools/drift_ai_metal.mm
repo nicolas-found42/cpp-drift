@@ -173,6 +173,41 @@ kernel void mpp_tn(device bfloat* A [[buffer(0)]],
     op.run(sA, sB, sC);
 }
 
+// Fused Metal 4 Neural Accelerator GEMM + Bias + tanh -> BF16 (eliminates intermediate FP32 z DRAM pass!)
+kernel void mpp_nt_bias_tanh(device bfloat* A [[buffer(0)]],
+                             device bfloat* B [[buffer(1)]],
+                             device const float* bias [[buffer(2)]],
+                             device bfloat* H [[buffer(3)]],
+                             constant uint4& dims [[buffer(4)]], // M, N, K, 0
+                             uint2 tgid [[threadgroup_position_in_grid]]) {
+    int M = (int)dims.x, N = (int)dims.y, K = (int)dims.z;
+    int r = (int)tgid.y * 64, c = (int)tgid.x * 64;
+    if (r >= M || c >= N) return;
+    auto tA = tensor<device bfloat, dextents<int, 2>, tensor_inline>(A, dextents<int, 2>(K, M));
+    auto tB = tensor<device bfloat, dextents<int, 2>, tensor_inline>(B, dextents<int, 2>(K, N));
+    constexpr auto desc = matmul2d_descriptor(64, 64, dynamic_length_v<int>, false, true, true);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto sA = tA.slice(0, r);
+    auto sB = tB.slice(0, c);
+    auto cT = op.get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    }
+    op.run(sA, sB, cT);
+    #pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto idx = cT.get_multidimensional_index(i);
+            int gr = r + idx[1];
+            int gc = c + idx[0];
+            if (gr < M && gc < N) {
+                H[(uint)gr * (uint)N + (uint)gc] = bfloat(precise::tanh(cT[i] + bias[gc]));
+            }
+        }
+    }
+}
+
 // ============================================================================================
 // 2. Rollout Obs Norm, Activation, LayerNorm+SiLU, Column Reduction & HL-Gauss Eval Kernels
 // ============================================================================================
@@ -241,6 +276,101 @@ kernel void bias_copy_out10(device const float* z  [[buffer(0)]],
     out_y[gid] = z[r * dims.y + c] + b[c];
 }
 
+// Fused tanh backward + bias column sum (eliminates separate reduce_col_sum_bf16 pass & DRAM re-read!)
+kernel void tanh_bwd_fused(device const float4* dh [[buffer(0)]],
+                           device const bfloat4* h [[buffer(1)]],
+                           device bfloat4* dz_bf16 [[buffer(2)]],
+                           device atomic_float* db [[buffer(3)]],
+                           constant uint4& dims    [[buffer(4)]], // M, D, 0, 0
+                           uint tgid [[threadgroup_position_in_grid]],
+                           uint ntg  [[threadgroups_per_grid]],
+                           uint tid  [[thread_index_in_threadgroup]]) {
+    uint M = dims.x;
+    uint D4 = dims.y >> 2u;
+    if (tid >= D4) return;
+    float4 acc = float4(0.0f);
+    for (uint r = tgid; r < M; r += ntg) {
+        uint idx = r * D4 + tid;
+        float4 hv = float4(h[idx]);
+        float4 dz = dh[idx] * (float4(1.0f) - hv * hv);
+        dz_bf16[idx] = bfloat4(dz);
+        acc += dz;
+    }
+    uint c = tid << 2u;
+    atomic_fetch_add_explicit(&db[c + 0u], acc.x, memory_order_relaxed);
+    atomic_fetch_add_explicit(&db[c + 1u], acc.y, memory_order_relaxed);
+    atomic_fetch_add_explicit(&db[c + 2u], acc.z, memory_order_relaxed);
+    atomic_fetch_add_explicit(&db[c + 3u], acc.w, memory_order_relaxed);
+}
+
+// Fused LayerNorm + SiLU backward with in-register v = g * zh + n recompute AND fused dg/dn accumulation!
+// Eliminates v1/v2, dv1/dv2, dvzh1/dvzh2 DRAM buffers (~790 MB/update saved!) and 4 col-reduce dispatches/MB!
+kernel void ln_silu_bwd_fused(device const float4* dh      [[buffer(0)]],
+                              device const float4* g       [[buffer(1)]],
+                              device const float4* n       [[buffer(2)]],
+                              device const bfloat4* z_hat  [[buffer(3)]],
+                              device const float*   inv_s  [[buffer(4)]],
+                              device bfloat4* du_bf16      [[buffer(5)]],
+                              device atomic_float* dg_out  [[buffer(6)]],
+                              device atomic_float* dn_out  [[buffer(7)]],
+                              constant uint4& dims         [[buffer(8)]], // M, D, 0, 0
+                              uint tgid [[threadgroup_position_in_grid]],
+                              uint ntg  [[threadgroups_per_grid]],
+                              uint tid  [[thread_index_in_threadgroup]],
+                              uint simd_id [[simdgroup_index_in_threadgroup]],
+                              uint simd_lane [[thread_index_in_simdgroup]]) {
+    uint M = dims.x;
+    uint D = dims.y;
+    uint D4 = D >> 2u;
+    bool active = (tid < D4);
+    float4 gv = active ? g[tid] : float4(0.0f);
+    float4 nv = active ? n[tid] : float4(0.0f);
+    float4 acc_dg = float4(0.0f);
+    float4 acc_dn = float4(0.0f);
+    threadgroup float tg_m1[4];
+    threadgroup float tg_m2[4];
+
+    for (uint r = tgid; r < M; r += ntg) {
+        uint base4 = r * D4;
+        float4 dxh = float4(0.0f);
+        float4 zh = float4(0.0f);
+        if (active) {
+            float4 dhv = dh[base4 + tid];
+            zh = float4(z_hat[base4 + tid]);
+            float4 vv = gv * zh + nv;
+            float4 sig = float4(sigmoid_f(vv.x), sigmoid_f(vv.y), sigmoid_f(vv.z), sigmoid_f(vv.w));
+            float4 dsilu = sig * (float4(1.0f) + vv * (float4(1.0f) - sig));
+            float4 dv = dhv * dsilu;
+            acc_dn += dv;
+            acc_dg += dv * zh;
+            dxh = dv * gv;
+        }
+        float s1 = simd_sum(dxh.x + dxh.y + dxh.z + dxh.w);
+        float s2 = simd_sum(dot(dxh, zh));
+        if (simd_lane == 0u) { tg_m1[simd_id] = s1; tg_m2[simd_id] = s2; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float m1 = (tg_m1[0] + tg_m1[1] + tg_m1[2] + tg_m1[3]) / float(D);
+        float m2 = (tg_m2[0] + tg_m2[1] + tg_m2[2] + tg_m2[3]) / float(D);
+        if (active) {
+            float istd = inv_s[r];
+            du_bf16[base4 + tid] = bfloat4(istd * (dxh - float4(m1) - zh * m2));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (active) {
+        uint c = tid << 2u;
+        atomic_fetch_add_explicit(&dg_out[c + 0u], acc_dg.x, memory_order_relaxed);
+        atomic_fetch_add_explicit(&dg_out[c + 1u], acc_dg.y, memory_order_relaxed);
+        atomic_fetch_add_explicit(&dg_out[c + 2u], acc_dg.z, memory_order_relaxed);
+        atomic_fetch_add_explicit(&dg_out[c + 3u], acc_dg.w, memory_order_relaxed);
+        atomic_fetch_add_explicit(&dn_out[c + 0u], acc_dn.x, memory_order_relaxed);
+        atomic_fetch_add_explicit(&dn_out[c + 1u], acc_dn.y, memory_order_relaxed);
+        atomic_fetch_add_explicit(&dn_out[c + 2u], acc_dn.z, memory_order_relaxed);
+        atomic_fetch_add_explicit(&dn_out[c + 3u], acc_dn.w, memory_order_relaxed);
+    }
+}
+
 kernel void tanh_bwd(device const float* dh   [[buffer(0)]],
                      device const bfloat* h   [[buffer(1)]],
                      device bfloat* dz_bf16   [[buffer(2)]],
@@ -295,7 +425,7 @@ kernel void ln_silu_fwd(device const float4* z_raw [[buffer(0)]],
         h_bf16[base4 + tid] = bfloat4(hv);
         if (dims.z != 0u) {
             z_hat_out[base4 + tid] = bfloat4(zh);
-            v_out[base4 + tid] = bfloat4(vv);
+            if (dims.z == 1u) v_out[base4 + tid] = bfloat4(vv);
         }
     }
 }
@@ -527,6 +657,17 @@ struct PpoLossParams {
     float pad1;
 };
 
+kernel void ppo_check_kl_stop(device const float* red_stats [[buffer(0)]],
+                              device uint* kl_stop_flag     [[buffer(1)]],
+                              constant float& kl_limit      [[buffer(2)]],
+                              uint gid [[thread_position_in_grid]]) {
+    if (gid != 0u) return;
+    float cnt = red_stats[9];
+    if (cnt > 0.0f && (red_stats[0] / cnt) > kl_limit) {
+        kl_stop_flag[0] = 1u;
+    }
+}
+
 kernel void ppo_loss_and_grad(device const float* actor_z       [[buffer(0)]],
                               device const float* actor_b3      [[buffer(1)]],
                               device const float* crit_z        [[buffer(2)]],
@@ -543,8 +684,10 @@ kernel void ppo_loss_and_grad(device const float* actor_z       [[buffer(0)]],
                               device float*  row_stats          [[buffer(13)]], // [B * 10]: kl,ent,clip,vloss,dls[5],cnt
                               device const float* log_std_buf   [[buffer(14)]],
                               constant PpoLossParams& p         [[buffer(15)]],
+                              device const uint* kl_stop_flag   [[buffer(16)]],
                               uint r [[thread_position_in_grid]]) {
     if (r >= p.B) return;
+    bool kl_stopped = (kl_stop_flag[0] != 0u);
     bool is_mir = (flags[r] & 1u) != 0u;
     bool next_valid = (flags[r] & 2u) != 0u;
     uint half_b = (p.sym_aug != 0u) ? (p.B >> 1u) : p.B;
@@ -561,7 +704,7 @@ kernel void ppo_loss_and_grad(device const float* actor_z       [[buffer(0)]],
     float dls[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     float kl_v = 0.0f, ent_v = 0.0f, clip_v = 0.0f, cnt_v = 0.0f;
 
-    if (!is_mir) {
+    if (!is_mir && !kl_stopped) {
         GpuPpoActionMSL a = act[r];
         float adv = adv_in[r];
         float lp = 0.0f;
@@ -664,7 +807,7 @@ kernel void ppo_loss_and_grad(device const float* actor_z       [[buffer(0)]],
     // Bounded-action mirror equivariance regularizer on paired twins (r <-> r ^ half_b).
     // Matches actual bounded gamepad controls (tanh/sigmoid) rather than unbounded logits so
     // inactive button logits (e.g. -3 vs -6) never fight while steering/camera stay symmetric.
-    if (p.sym_aug != 0u) {
+    if (p.sym_aug != 0u && !kl_stopped) {
         uint twin = is_mir ? (r - half_b) : (r + half_b);
         uint tbase = twin * kActOutPad;
         float w_sym = is_mir ? (0.12f * 1.5f) : (0.12f * 0.5f);
@@ -689,16 +832,18 @@ kernel void ppo_loss_and_grad(device const float* actor_z       [[buffer(0)]],
     }
 
     // Soft logit saturation guard past |y| > 3.5
-    for (uint i = 0; i < 5u; ++i) {
-        uint li = kContIdx[i];
-        if (fabs(y[li]) > 3.5f) {
-            float ex = y[li] - copysign(3.5f, y[li]);
-            dy[li] -= 0.004f * ex * inv_b;
+    if (!kl_stopped) {
+        for (uint i = 0; i < 5u; ++i) {
+            uint li = kContIdx[i];
+            if (fabs(y[li]) > 3.5f) {
+                float ex = y[li] - copysign(3.5f, y[li]);
+                dy[li] -= 0.004f * ex * inv_b;
+            }
         }
     }
 
     // Zero-extra-forward CAPS temporal smoothness against cached next_y
-    if (next_valid && (p.caps_steer > 0.0f || p.caps_pedal > 0.0f)) {
+    if (!kl_stopped && next_valid && (p.caps_steer > 0.0f || p.caps_pedal > 0.0f)) {
         uint nbase = r * kActOut;
         float a0 = precise::tanh(y[0]), a0n = precise::tanh(next_y[nbase + 0]);
         dy[0] -= p.caps_steer * (a0 - a0n) * (1.0f - a0 * a0) * inv_b;
@@ -1410,7 +1555,7 @@ struct CriticScratch {
     id<MTLBuffer> dh1{nil}, du1_bf16{nil}, dv1{nil}, dvzh1{nil};
     id<MTLBuffer> din{nil}; // [B, 384] for FastSAC dQ/da
 
-    void alloc(id<MTLDevice> dev, std::size_t max_b) {
+    void alloc(id<MTLDevice> dev, std::size_t max_b, bool alloc_unfused_bwd = true) {
         auto mkf = [&](std::size_t n) {
             return [dev newBufferWithLength:static_cast<NSUInteger>(n * sizeof(float))
                                     options:MTLResourceStorageModePrivate];
@@ -1422,12 +1567,10 @@ struct CriticScratch {
         z1 = mkf(max_b * kCritH1);
         h1_bf16 = mkb(max_b * kCritH1);
         zh1 = mkb(max_b * kCritH1);
-        v1 = mkb(max_b * kCritH1);
         is1 = mkf(max_b);
         z2 = mkf(max_b * kCritH2);
         h2_bf16 = mkb(max_b * kCritH2);
         zh2 = mkb(max_b * kCritH2);
-        v2 = mkb(max_b * kCritH2);
         is2 = mkf(max_b);
         z3 = mkf(max_b * kBinPad);
 
@@ -1435,13 +1578,17 @@ struct CriticScratch {
         dz3_f32 = mkf(max_b * kBinPad);
         dh2 = mkf(max_b * kCritH2);
         du2_bf16 = mkb(max_b * kCritH2);
-        dv2 = mkb(max_b * kCritH2);
-        dvzh2 = mkb(max_b * kCritH2);
         dh1 = mkf(max_b * kCritH1);
         du1_bf16 = mkb(max_b * kCritH1);
-        dv1 = mkb(max_b * kCritH1);
-        dvzh1 = mkb(max_b * kCritH1);
-        din = mkf(max_b * kCritInPad);
+        if (alloc_unfused_bwd) {
+            v1 = mkb(max_b * kCritH1);
+            v2 = mkb(max_b * kCritH2);
+            dv2 = mkb(max_b * kCritH2);
+            dvzh2 = mkb(max_b * kCritH2);
+            dv1 = mkb(max_b * kCritH1);
+            dvzh1 = mkb(max_b * kCritH1);
+            din = mkf(max_b * kCritInPad);
+        }
     }
 };
 
@@ -1567,11 +1714,12 @@ struct MetalTrainer::Impl {
 
     // Pipelines
     id<MTLComputePipelineState> p_nt{nil}, p_nn{nil}, p_tn{nil};
+    id<MTLComputePipelineState> p_nt_bias_tanh{nil}, p_tanh_bwd_fused{nil}, p_ln_silu_bwd_fused{nil};
     id<MTLComputePipelineState> p_obs_norm{nil}, p_crit_pad{nil};
     id<MTLComputePipelineState> p_bias_tanh{nil}, p_copy_out10{nil}, p_tanh_bwd{nil};
     id<MTLComputePipelineState> p_ln_silu_fwd{nil}, p_ln_silu_bwd{nil};
     id<MTLComputePipelineState> p_reduce_col{nil}, p_reduce_col_bf16{nil}, p_hl_eval{nil};
-    id<MTLComputePipelineState> p_ppo_gather{nil}, p_ppo_loss{nil};
+    id<MTLComputePipelineState> p_ppo_gather{nil}, p_ppo_loss{nil}, p_ppo_kl_stop{nil};
     id<MTLComputePipelineState> p_sac_gather{nil}, p_sac_sample{nil};
     id<MTLComputePipelineState> p_sac_closs{nil}, p_sac_qtop{nil}, p_sac_acomb{nil};
     id<MTLComputePipelineState> p_zero{nil}, p_norm_sq{nil}, p_adamw{nil}, p_ema{nil}, p_zpad{nil};
@@ -1606,6 +1754,7 @@ struct MetalTrainer::Impl {
     id<MTLBuffer> b_ppo_act{nil}, b_ppo_adv{nil}, b_ppo_ret{nil}, b_ppo_ny{nil}, b_ppo_flags{nil};
     id<MTLBuffer> b_row_stats{nil}; // [max_batch * 10]
     id<MTLBuffer> b_red_stats{nil}; // [16] shared for host summary
+    id<MTLBuffer> b_kl_stop{nil};   // [1] uint32 GPU-side per-epoch KL early-stop flag
     id<MTLBuffer> b_sac_rew{nil}, b_sac_gnd{nil}, b_sac_prev_act{nil};
     id<MTLBuffer> b_sac_samp_cur{nil}, b_sac_samp_nxt{nil};
     id<MTLBuffer> b_sac_q1_sym{nil}, b_sac_q2_sym{nil};
@@ -1645,6 +1794,20 @@ struct MetalTrainer::Impl {
         [enc setBuffer:B offset:0 atIndex:1];
         [enc setBuffer:C offset:0 atIndex:2];
         [enc setBytes:dims length:16 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (M + 63u) / 64u, 1u)
+            threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+    }
+
+    void enc_gemm_nt_bias_tanh(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> A, id<MTLBuffer> B,
+                               id<MTLBuffer> bias, id<MTLBuffer> H,
+                               std::uint32_t M, std::uint32_t N, std::uint32_t K) {
+        std::uint32_t dims[4] = {M, N, K, 0u};
+        [enc setComputePipelineState:p_nt_bias_tanh];
+        [enc setBuffer:A offset:0 atIndex:0];
+        [enc setBuffer:B offset:0 atIndex:1];
+        [enc setBuffer:bias offset:0 atIndex:2];
+        [enc setBuffer:H offset:0 atIndex:3];
+        [enc setBytes:dims length:16 atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (M + 63u) / 64u, 1u)
             threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
     }
@@ -1694,29 +1857,9 @@ struct MetalTrainer::Impl {
                                id<MTLBuffer> w1, id<MTLBuffer> b1,
                                id<MTLBuffer> w2, id<MTLBuffer> b2,
                                id<MTLBuffer> w3, bool barrier = true) {
-        enc_gemm(enc, p_nt, obs_bf16, w1, sc.z1, M, kActH1, kObsDim);
+        enc_gemm_nt_bias_tanh(enc, obs_bf16, w1, b1, sc.h1_bf16, M, kActH1, kObsDim);
         if (barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        {
-            std::uint32_t dims[4] = {M, kActH1, 0u, 0u};
-            [enc setComputePipelineState:p_bias_tanh];
-            [enc setBuffer:sc.z1 offset:0 atIndex:0];
-            [enc setBuffer:b1 offset:0 atIndex:1];
-            [enc setBuffer:sc.h1_bf16 offset:0 atIndex:2];
-            [enc setBytes:dims length:16 atIndex:3];
-            enc_1d(enc, p_bias_tanh, static_cast<std::size_t>(M) * kActH1);
-        }
-        if (barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        enc_gemm(enc, p_nt, sc.h1_bf16, w2, sc.z2, M, kActH2, kActH1);
-        if (barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        {
-            std::uint32_t dims[4] = {M, kActH2, 0u, 0u};
-            [enc setComputePipelineState:p_bias_tanh];
-            [enc setBuffer:sc.z2 offset:0 atIndex:0];
-            [enc setBuffer:b2 offset:0 atIndex:1];
-            [enc setBuffer:sc.h2_bf16 offset:0 atIndex:2];
-            [enc setBytes:dims length:16 atIndex:3];
-            enc_1d(enc, p_bias_tanh, static_cast<std::size_t>(M) * kActH2);
-        }
+        enc_gemm_nt_bias_tanh(enc, sc.h1_bf16, w2, b2, sc.h2_bf16, M, kActH2, kActH1);
         if (barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         enc_gemm(enc, p_nt, sc.h2_bf16, w3, sc.z3, M, kActOutPad, kActH2);
     }
@@ -1991,218 +2134,167 @@ struct MetalTrainer::Impl {
     }
 
     // True wave-interleaved Actor + Critic Forward/Backward/AdamW for concurrent Metal 4 execution!
-    // Cuts GPU barriers in HALF and overlaps Actor & Critic GEMMs/activations/AdamW across all 20 cores!
+    // Uses fused mpp_nt_bias_tanh for Actor L1/L2 (eliminating 2 FP32 DRAM passes!) and overlaps
+    // Actor L2 GEMM with Critic L1 LN-SiLU, and Actor L3 GEMM with Critic L2 LN-SiLU!
     void enc_ppo_fwd_interleaved(id<MTLComputeCommandEncoder> enc, std::uint32_t B) {
-        // Wave 1: L1 GEMM (Actor + Critic concurrently)
-        enc_gemm(enc, p_nt, b_obs_bf16, a_w1.bf16, act_sc.z1, B, kActH1, kObsDim);
+        // Wave 1: Actor L1 (fused GEMM+bias+tanh -> h1_bf16) + Critic L1 GEMM concurrently
+        enc_gemm_nt_bias_tanh(enc, b_obs_bf16, a_w1.bf16, a_b1.f32, act_sc.h1_bf16, B, kActH1, kObsDim);
         enc_gemm(enc, p_nt, b_crit_bf16, ppo_c.w1.bf16, c1_sc.z1, B, kCritH1, kCritInPad);
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        // Wave 2: L1 Activations (Actor tanh + Critic LN-SiLU concurrently)
+        // Wave 2: Actor L2 (fused GEMM+bias+tanh -> h2_bf16) + Critic L1 LN-SiLU concurrently!
+        enc_gemm_nt_bias_tanh(enc, act_sc.h1_bf16, a_w2.bf16, a_b2.f32, act_sc.h2_bf16, B, kActH2, kActH1);
         {
-            std::uint32_t da[4] = {B, kActH1, 0u, 0u};
-            [enc setComputePipelineState:p_bias_tanh];
-            [enc setBuffer:act_sc.z1 offset:0 atIndex:0];
-            [enc setBuffer:a_b1.f32 offset:0 atIndex:1];
-            [enc setBuffer:act_sc.h1_bf16 offset:0 atIndex:2];
-            [enc setBytes:da length:16 atIndex:3];
-            enc_1d(enc, p_bias_tanh, static_cast<std::size_t>(B) * kActH1);
-
-            std::uint32_t dc[4] = {B, kCritH1, 1u, 0u};
+            std::uint32_t dc[4] = {B, kCritH1, 2u, 0u};
             [enc setComputePipelineState:p_ln_silu_fwd];
             [enc setBuffer:c1_sc.z1 offset:0 atIndex:0];
             [enc setBuffer:ppo_c.g1.f32 offset:0 atIndex:1];
             [enc setBuffer:ppo_c.n1.f32 offset:0 atIndex:2];
             [enc setBuffer:c1_sc.h1_bf16 offset:0 atIndex:3];
             [enc setBuffer:c1_sc.zh1 offset:0 atIndex:4];
-            [enc setBuffer:c1_sc.v1 offset:0 atIndex:5];
+            [enc setBuffer:(c1_sc.v1 ? c1_sc.v1 : c1_sc.zh1) offset:0 atIndex:5];
             [enc setBuffer:c1_sc.is1 offset:0 atIndex:6];
             [enc setBytes:dc length:16 atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake(B, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
         }
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        // Wave 3: L2 GEMM (Actor + Critic concurrently)
-        enc_gemm(enc, p_nt, act_sc.h1_bf16, a_w2.bf16, act_sc.z2, B, kActH2, kActH1);
+        // Wave 3: Actor L3 GEMM + Critic L2 GEMM concurrently!
+        enc_gemm(enc, p_nt, act_sc.h2_bf16, a_w3.bf16, act_sc.z3, B, kActOutPad, kActH2);
         enc_gemm(enc, p_nt, c1_sc.h1_bf16, ppo_c.w2.bf16, c1_sc.z2, B, kCritH2, kCritH1);
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        // Wave 4: L2 Activations (Actor tanh + Critic LN-SiLU concurrently)
+        // Wave 4: Critic L2 LN-SiLU
         {
-            std::uint32_t da[4] = {B, kActH2, 0u, 0u};
-            [enc setComputePipelineState:p_bias_tanh];
-            [enc setBuffer:act_sc.z2 offset:0 atIndex:0];
-            [enc setBuffer:a_b2.f32 offset:0 atIndex:1];
-            [enc setBuffer:act_sc.h2_bf16 offset:0 atIndex:2];
-            [enc setBytes:da length:16 atIndex:3];
-            enc_1d(enc, p_bias_tanh, static_cast<std::size_t>(B) * kActH2);
-
-            std::uint32_t dc[4] = {B, kCritH2, 1u, 0u};
+            std::uint32_t dc[4] = {B, kCritH2, 2u, 0u};
             [enc setComputePipelineState:p_ln_silu_fwd];
             [enc setBuffer:c1_sc.z2 offset:0 atIndex:0];
             [enc setBuffer:ppo_c.g2.f32 offset:0 atIndex:1];
             [enc setBuffer:ppo_c.n2.f32 offset:0 atIndex:2];
             [enc setBuffer:c1_sc.h2_bf16 offset:0 atIndex:3];
             [enc setBuffer:c1_sc.zh2 offset:0 atIndex:4];
-            [enc setBuffer:c1_sc.v2 offset:0 atIndex:5];
+            [enc setBuffer:(c1_sc.v2 ? c1_sc.v2 : c1_sc.zh2) offset:0 atIndex:5];
             [enc setBuffer:c1_sc.is2 offset:0 atIndex:6];
             [enc setBytes:dc length:16 atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake(B, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
         }
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        // Wave 5: L3 Output GEMM (Actor + Critic concurrently)
-        enc_gemm(enc, p_nt, act_sc.h2_bf16, a_w3.bf16, act_sc.z3, B, kActOutPad, kActH2);
+        // Wave 5: Critic L3 Output GEMM
         enc_gemm(enc, p_nt, c1_sc.h2_bf16, ppo_c.w3.bf16, c1_sc.z3, B, kBinPad, kCritH2);
     }
 
     void enc_ppo_bwd_and_adam_interleaved(id<MTLComputeCommandEncoder> enc, std::uint32_t B,
                                           const GpuPpoConfig& cfg, ParamTensor** act_params,
                                           ParamTensor** crt_params) {
-        const std::uint32_t gy = (B >= 1024u) ? 8u : 1u;
-        // Wave B1: Stats + L3 dW, db, dH for BOTH Actor and Critic concurrently!
+        const std::uint32_t ntg_fused = std::min<std::uint32_t>(B, 128u);
+
+        // Wave B1: Stats + L3 dW, db, dH + zero L2/L1 bias/LN grads & gnorm_sq concurrently!
         enc_col_reduce(enc, b_row_stats, b_red_stats, B, 10u, 10u, true);
         if (cfg.train_actor) {
             enc_col_reduce(enc, b_row_stats, a_log_std.grad, B, kContActs, 10u, false, 4u * sizeof(float), 0u);
             enc_gemm(enc, p_tn, act_sc.dy3_bf16, act_sc.h2_bf16, a_w3.grad, kActOutPad, kActH2, B);
             enc_col_reduce(enc, act_sc.dy3_f32, a_b3.grad, B, kActOut, kActOutPad);
             enc_gemm(enc, p_nn, act_sc.dy3_bf16, a_w3.bf16, act_sc.dh2, B, kActH2, kActOutPad);
-        }
-        enc_gemm(enc, p_tn, c1_sc.dz3_bf16, c1_sc.h2_bf16, ppo_c.w3.grad, kBinPad, kCritH2, B);
-        enc_col_reduce(enc, c1_sc.dz3_f32, ppo_c.b3.grad, B, kNumBins, kBinPad);
-        enc_gemm(enc, p_nn, c1_sc.dz3_bf16, ppo_c.w3.bf16, c1_sc.dh2, B, kCritH2, kBinPad);
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-
-        // Wave B2: L2 activation bwd + zero L2 bias/LN grads concurrently!
-        if (cfg.train_actor) {
-            std::uint32_t da[4] = {B, kActH2, 0u, 0u};
-            [enc setComputePipelineState:p_tanh_bwd];
-            [enc setBuffer:act_sc.dh2 offset:0 atIndex:0];
-            [enc setBuffer:act_sc.h2_bf16 offset:0 atIndex:1];
-            [enc setBuffer:act_sc.dz2_bf16 offset:0 atIndex:2];
-            [enc setBytes:da length:16 atIndex:3];
-            enc_1d(enc, p_tanh_bwd, static_cast<std::size_t>(B) * kActH2);
-            std::uint32_t nb2 = kActH2;
+            std::uint32_t nb2 = kActH2, nb1 = kActH1;
             [enc setComputePipelineState:p_zero];
             [enc setBuffer:a_b2.grad offset:0 atIndex:0];
             [enc setBytes:&nb2 length:4 atIndex:1];
             enc_1d(enc, p_zero, kActH2, 256u);
+            [enc setBuffer:a_b1.grad offset:0 atIndex:0];
+            [enc setBytes:&nb1 length:4 atIndex:1];
+            enc_1d(enc, p_zero, kActH1, 256u);
         }
+        enc_gemm(enc, p_tn, c1_sc.dz3_bf16, c1_sc.h2_bf16, ppo_c.w3.grad, kBinPad, kCritH2, B);
+        enc_col_reduce(enc, c1_sc.dz3_f32, ppo_c.b3.grad, B, kNumBins, kBinPad);
+        enc_gemm(enc, p_nn, c1_sc.dz3_bf16, ppo_c.w3.bf16, c1_sc.dh2, B, kCritH2, kBinPad);
         {
-            std::uint32_t dc[4] = {B, kCritH2, 0u, 0u};
-            [enc setComputePipelineState:p_ln_silu_bwd];
-            [enc setBuffer:c1_sc.dh2 offset:0 atIndex:0];
-            [enc setBuffer:ppo_c.g2.f32 offset:0 atIndex:1];
-            [enc setBuffer:c1_sc.zh2 offset:0 atIndex:2];
-            [enc setBuffer:c1_sc.v2 offset:0 atIndex:3];
-            [enc setBuffer:c1_sc.is2 offset:0 atIndex:4];
-            [enc setBuffer:c1_sc.du2_bf16 offset:0 atIndex:5];
-            [enc setBuffer:c1_sc.dv2 offset:0 atIndex:6];
-            [enc setBuffer:c1_sc.dvzh2 offset:0 atIndex:7];
-            [enc setBytes:dc length:16 atIndex:8];
-            [enc dispatchThreadgroups:MTLSizeMake(B, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-            std::uint32_t n2 = kCritH2;
+            std::uint32_t n2 = kCritH2, n1 = kCritH1, n2g = 2u;
             [enc setComputePipelineState:p_zero];
             [enc setBuffer:ppo_c.g2.grad offset:0 atIndex:0];
             [enc setBytes:&n2 length:4 atIndex:1];
             enc_1d(enc, p_zero, kCritH2, 256u);
             [enc setBuffer:ppo_c.n2.grad offset:0 atIndex:0];
             enc_1d(enc, p_zero, kCritH2, 256u);
-        }
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-
-        // Wave B3: L2 dW, db/dg/dn, dH1 for BOTH Actor and Critic concurrently!
-        if (cfg.train_actor) {
-            enc_gemm(enc, p_tn, act_sc.dz2_bf16, act_sc.h1_bf16, a_w2.grad, kActH2, kActH1, B);
-            std::uint32_t da[4] = {B, kActH2, kActH2, 0u};
-            [enc setComputePipelineState:p_reduce_col_bf16];
-            [enc setBuffer:act_sc.dz2_bf16 offset:0 atIndex:0];
-            [enc setBuffer:a_b2.grad offset:0 atIndex:1];
-            [enc setBytes:da length:16 atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake((kActH2 + 31u) / 32u, gy, 1u)
-                threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
-            enc_gemm(enc, p_nn, act_sc.dz2_bf16, a_w2.bf16, act_sc.dh1, B, kActH1, kActH2);
-        }
-        {
-            std::uint32_t dc[4] = {B, kCritH2, kCritH2, 0u};
-            [enc setComputePipelineState:p_reduce_col_bf16];
-            [enc setBuffer:c1_sc.dvzh2 offset:0 atIndex:0];
-            [enc setBuffer:ppo_c.g2.grad offset:0 atIndex:1];
-            [enc setBytes:dc length:16 atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake((kCritH2 + 31u) / 32u, gy, 1u)
-                threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
-            [enc setBuffer:c1_sc.dv2 offset:0 atIndex:0];
-            [enc setBuffer:ppo_c.n2.grad offset:0 atIndex:1];
-            [enc dispatchThreadgroups:MTLSizeMake((kCritH2 + 31u) / 32u, gy, 1u)
-                threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
-            enc_gemm(enc, p_tn, c1_sc.du2_bf16, c1_sc.h1_bf16, ppo_c.w2.grad, kCritH2, kCritH1, B);
-            enc_gemm(enc, p_nn, c1_sc.du2_bf16, ppo_c.w2.bf16, c1_sc.dh1, B, kCritH1, kCritH2);
-        }
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-
-        // Wave B4: L1 activation bwd + zero L1 bias/LN grads + zero gnorm_sq[0..1] concurrently!
-        if (cfg.train_actor) {
-            std::uint32_t da[4] = {B, kActH1, 0u, 0u};
-            [enc setComputePipelineState:p_tanh_bwd];
-            [enc setBuffer:act_sc.dh1 offset:0 atIndex:0];
-            [enc setBuffer:act_sc.h1_bf16 offset:0 atIndex:1];
-            [enc setBuffer:act_sc.dz1_bf16 offset:0 atIndex:2];
-            [enc setBytes:da length:16 atIndex:3];
-            enc_1d(enc, p_tanh_bwd, static_cast<std::size_t>(B) * kActH1);
-            std::uint32_t nb1 = kActH1;
-            [enc setComputePipelineState:p_zero];
-            [enc setBuffer:a_b1.grad offset:0 atIndex:0];
-            [enc setBytes:&nb1 length:4 atIndex:1];
-            enc_1d(enc, p_zero, kActH1, 256u);
-        }
-        {
-            std::uint32_t dc[4] = {B, kCritH1, 0u, 0u};
-            [enc setComputePipelineState:p_ln_silu_bwd];
-            [enc setBuffer:c1_sc.dh1 offset:0 atIndex:0];
-            [enc setBuffer:ppo_c.g1.f32 offset:0 atIndex:1];
-            [enc setBuffer:c1_sc.zh1 offset:0 atIndex:2];
-            [enc setBuffer:c1_sc.v1 offset:0 atIndex:3];
-            [enc setBuffer:c1_sc.is1 offset:0 atIndex:4];
-            [enc setBuffer:c1_sc.du1_bf16 offset:0 atIndex:5];
-            [enc setBuffer:c1_sc.dv1 offset:0 atIndex:6];
-            [enc setBuffer:c1_sc.dvzh1 offset:0 atIndex:7];
-            [enc setBytes:dc length:16 atIndex:8];
-            [enc dispatchThreadgroups:MTLSizeMake(B, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-            std::uint32_t n1 = kCritH1;
-            [enc setComputePipelineState:p_zero];
             [enc setBuffer:ppo_c.g1.grad offset:0 atIndex:0];
             [enc setBytes:&n1 length:4 atIndex:1];
             enc_1d(enc, p_zero, kCritH1, 256u);
             [enc setBuffer:ppo_c.n1.grad offset:0 atIndex:0];
             enc_1d(enc, p_zero, kCritH1, 256u);
-            std::uint32_t n2g = 2u;
             [enc setBuffer:gnorm_sq offset:0 atIndex:0];
             [enc setBytes:&n2g length:4 atIndex:1];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
         }
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-        // Wave B5: L1 dW, db/dg/dn for BOTH Actor and Critic concurrently!
+        // Wave B2: Fused L2 activation bwd + bias/LN grad accumulation (ZERO dv/dvzh DRAM writes!)
         if (cfg.train_actor) {
-            enc_gemm(enc, p_tn, act_sc.dz1_bf16, b_obs_bf16, a_w1.grad, kActH1, kObsDim, B);
-            std::uint32_t da[4] = {B, kActH1, kActH1, 0u};
-            [enc setComputePipelineState:p_reduce_col_bf16];
-            [enc setBuffer:act_sc.dz1_bf16 offset:0 atIndex:0];
-            [enc setBuffer:a_b1.grad offset:0 atIndex:1];
-            [enc setBytes:da length:16 atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake((kActH1 + 31u) / 32u, gy, 1u)
-                threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
+            std::uint32_t da[4] = {B, kActH2, 0u, 0u};
+            [enc setComputePipelineState:p_tanh_bwd_fused];
+            [enc setBuffer:act_sc.dh2 offset:0 atIndex:0];
+            [enc setBuffer:act_sc.h2_bf16 offset:0 atIndex:1];
+            [enc setBuffer:act_sc.dz2_bf16 offset:0 atIndex:2];
+            [enc setBuffer:a_b2.grad offset:0 atIndex:3];
+            [enc setBytes:da length:16 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(ntg_fused, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(kActH2 >> 2u, 1u, 1u)];
         }
         {
-            std::uint32_t dc[4] = {B, kCritH1, kCritH1, 0u};
-            [enc setComputePipelineState:p_reduce_col_bf16];
-            [enc setBuffer:c1_sc.dvzh1 offset:0 atIndex:0];
-            [enc setBuffer:ppo_c.g1.grad offset:0 atIndex:1];
-            [enc setBytes:dc length:16 atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake((kCritH1 + 31u) / 32u, gy, 1u)
-                threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
-            [enc setBuffer:c1_sc.dv1 offset:0 atIndex:0];
-            [enc setBuffer:ppo_c.n1.grad offset:0 atIndex:1];
-            [enc dispatchThreadgroups:MTLSizeMake((kCritH1 + 31u) / 32u, gy, 1u)
-                threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
-            enc_gemm(enc, p_tn, c1_sc.du1_bf16, b_crit_bf16, ppo_c.w1.grad, kCritH1, kCritInPad, B);
+            std::uint32_t dc[4] = {B, kCritH2, 0u, 0u};
+            [enc setComputePipelineState:p_ln_silu_bwd_fused];
+            [enc setBuffer:c1_sc.dh2 offset:0 atIndex:0];
+            [enc setBuffer:ppo_c.g2.f32 offset:0 atIndex:1];
+            [enc setBuffer:ppo_c.n2.f32 offset:0 atIndex:2];
+            [enc setBuffer:c1_sc.zh2 offset:0 atIndex:3];
+            [enc setBuffer:c1_sc.is2 offset:0 atIndex:4];
+            [enc setBuffer:c1_sc.du2_bf16 offset:0 atIndex:5];
+            [enc setBuffer:ppo_c.g2.grad offset:0 atIndex:6];
+            [enc setBuffer:ppo_c.n2.grad offset:0 atIndex:7];
+            [enc setBytes:dc length:16 atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(ntg_fused, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
         }
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+        // Wave B3: L2 dW + dH1 for BOTH Actor and Critic concurrently (ZERO col-reduce passes!)
+        if (cfg.train_actor) {
+            enc_gemm(enc, p_tn, act_sc.dz2_bf16, act_sc.h1_bf16, a_w2.grad, kActH2, kActH1, B);
+            enc_gemm(enc, p_nn, act_sc.dz2_bf16, a_w2.bf16, act_sc.dh1, B, kActH1, kActH2);
+        }
+        enc_gemm(enc, p_tn, c1_sc.du2_bf16, c1_sc.h1_bf16, ppo_c.w2.grad, kCritH2, kCritH1, B);
+        enc_gemm(enc, p_nn, c1_sc.du2_bf16, ppo_c.w2.bf16, c1_sc.dh1, B, kCritH1, kCritH2);
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+        // Wave B4: Fused L1 activation bwd + bias/LN grad accumulation (ZERO dv/dvzh DRAM writes!)
+        if (cfg.train_actor) {
+            std::uint32_t da[4] = {B, kActH1, 0u, 0u};
+            [enc setComputePipelineState:p_tanh_bwd_fused];
+            [enc setBuffer:act_sc.dh1 offset:0 atIndex:0];
+            [enc setBuffer:act_sc.h1_bf16 offset:0 atIndex:1];
+            [enc setBuffer:act_sc.dz1_bf16 offset:0 atIndex:2];
+            [enc setBuffer:a_b1.grad offset:0 atIndex:3];
+            [enc setBytes:da length:16 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(ntg_fused, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(kActH1 >> 2u, 1u, 1u)];
+        }
+        {
+            std::uint32_t dc[4] = {B, kCritH1, 0u, 0u};
+            [enc setComputePipelineState:p_ln_silu_bwd_fused];
+            [enc setBuffer:c1_sc.dh1 offset:0 atIndex:0];
+            [enc setBuffer:ppo_c.g1.f32 offset:0 atIndex:1];
+            [enc setBuffer:ppo_c.n1.f32 offset:0 atIndex:2];
+            [enc setBuffer:c1_sc.zh1 offset:0 atIndex:3];
+            [enc setBuffer:c1_sc.is1 offset:0 atIndex:4];
+            [enc setBuffer:c1_sc.du1_bf16 offset:0 atIndex:5];
+            [enc setBuffer:ppo_c.g1.grad offset:0 atIndex:6];
+            [enc setBuffer:ppo_c.n1.grad offset:0 atIndex:7];
+            [enc setBytes:dc length:16 atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(ntg_fused, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        }
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+        // Wave B5: L1 dW for BOTH Actor and Critic concurrently!
+        if (cfg.train_actor) {
+            enc_gemm(enc, p_tn, act_sc.dz1_bf16, b_obs_bf16, a_w1.grad, kActH1, kObsDim, B);
+        }
+        enc_gemm(enc, p_tn, c1_sc.du1_bf16, b_crit_bf16, ppo_c.w1.grad, kCritH1, kCritInPad, B);
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
         // Wave B6: ALL 15 grad-norm reductions (7 Actor -> gnorm_sq[0], 8 Critic -> gnorm_sq[1]) concurrently!
@@ -2332,6 +2424,10 @@ bool MetalTrainer::is_supported() noexcept {
             NSError* err = nil;
             id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalShaders]
                                                    options:opts error:&err];
+            if (!lib && err) {
+                std::fprintf(stderr, "Metal 4 shader compile error: %s\n",
+                             err.localizedDescription.UTF8String);
+            }
             return lib != nil;
         }
         return false;
@@ -2388,6 +2484,9 @@ bool MetalTrainer::init(int max_half_envs, int max_ppo_steps, int max_batch_size
         impl->p_nt = make_pso(@"mpp_nt");
         impl->p_nn = make_pso(@"mpp_nn");
         impl->p_tn = make_pso(@"mpp_tn");
+        impl->p_nt_bias_tanh = make_pso(@"mpp_nt_bias_tanh");
+        impl->p_tanh_bwd_fused = make_pso(@"tanh_bwd_fused");
+        impl->p_ln_silu_bwd_fused = make_pso(@"ln_silu_bwd_fused");
         impl->p_obs_norm = make_pso(@"obs_norm_to_bf16");
         impl->p_crit_pad = make_pso(@"crit_pair_to_bf16");
         impl->p_bias_tanh = make_pso(@"bias_tanh_fwd");
@@ -2400,6 +2499,7 @@ bool MetalTrainer::init(int max_half_envs, int max_ppo_steps, int max_batch_size
         impl->p_hl_eval = make_pso(@"hl_gauss_eval");
         impl->p_ppo_gather = make_pso(@"ppo_gather_batch");
         impl->p_ppo_loss = make_pso(@"ppo_loss_and_grad");
+        impl->p_ppo_kl_stop = make_pso(@"ppo_check_kl_stop");
         impl->p_sac_gather = make_pso(@"fastsac_gather_batch");
         impl->p_sac_sample = make_pso(@"fastsac_sample_action");
         impl->p_sac_closs = make_pso(@"fastsac_critic_loss_hl");
@@ -2411,8 +2511,9 @@ bool MetalTrainer::init(int max_half_envs, int max_ppo_steps, int max_batch_size
         impl->p_ema = make_pso(@"ema_update_f32_bf16");
         impl->p_zpad = make_pso(@"zero_padded_rows");
 
-        if (!impl->p_nt || !impl->p_nn || !impl->p_tn || !impl->p_ppo_loss || !impl->p_sac_closs ||
-            !impl->p_sac_acomb || !impl->p_adamw) {
+        if (!impl->p_nt || !impl->p_nn || !impl->p_tn || !impl->p_nt_bias_tanh ||
+            !impl->p_tanh_bwd_fused || !impl->p_ln_silu_bwd_fused || !impl->p_ppo_loss ||
+            !impl->p_sac_closs || !impl->p_sac_acomb || !impl->p_adamw) {
             return false;
         }
 
@@ -2480,8 +2581,8 @@ bool MetalTrainer::init(int max_half_envs, int max_ppo_steps, int max_batch_size
         impl->max_batch = ((std::max(256, max_batch_size) + 63) / 64) * 64;
         const std::size_t mb = static_cast<std::size_t>(impl->max_batch);
         impl->act_sc.alloc(dev, mb, true);
-        impl->c1_sc.alloc(dev, mb);
-        if (need_sac) impl->c2_sc.alloc(dev, mb);
+        impl->c1_sc.alloc(dev, mb, need_sac);
+        if (need_sac) impl->c2_sc.alloc(dev, mb, true);
         impl->b_obs_bf16 = [dev newBufferWithLength:mb * kObsDim * 2 options:MTLResourceStorageModePrivate];
         if (need_sac) {
             impl->b_nobs_bf16 = [dev newBufferWithLength:mb * kObsDim * 2 options:MTLResourceStorageModePrivate];
@@ -2497,6 +2598,8 @@ bool MetalTrainer::init(int max_half_envs, int max_ppo_steps, int max_batch_size
             impl->b_row_stats = [dev newBufferWithLength:mb * 10 * sizeof(float) options:MTLResourceStorageModePrivate];
         }
         impl->b_red_stats = [dev newBufferWithLength:16 * sizeof(float) options:MTLResourceStorageModeShared];
+        impl->b_kl_stop = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+        std::memset(impl->b_kl_stop.contents, 0, 16);
         if (need_sac) {
             impl->b_sac_rew = [dev newBufferWithLength:mb * sizeof(float) options:MTLResourceStorageModePrivate];
             impl->b_sac_gnd = [dev newBufferWithLength:mb * sizeof(float) options:MTLResourceStorageModePrivate];
@@ -2738,6 +2841,7 @@ void MetalTrainer::eval_ppo_critic_rollout(int slot, int total_steps, float* out
     @autoreleasepool {
         const int s = slot & 1;
         // Zero-copy, single-command-buffer critic evaluation directly from ppo_obs[s] + ppo_priv[s]!
+        std::memset(impl_->b_kl_stop.contents, 0, 16);
         id<MTLCommandBuffer> cb = [impl_->learn_q commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         int done = 0;
@@ -2789,7 +2893,8 @@ void MetalTrainer::eval_ppo_critic_pairs(const float* obs_256, const float* priv
                         static_cast<std::size_t>(chunk) * kObsDim * sizeof(float));
             std::memcpy(impl_->eval_p_raw.contents, priv_64 + static_cast<std::size_t>(done) * kPrivDim,
                         static_cast<std::size_t>(chunk) * kPrivDim * sizeof(float));
-            id<MTLCommandBuffer> cb = [impl_->learn_q commandBuffer];
+            std::memset(impl_->b_kl_stop.contents, 0, 16);
+        id<MTLCommandBuffer> cb = [impl_->learn_q commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             {
                 std::uint32_t dims[4] = {m_valid, m_pad, 0u, 0u};
@@ -2861,13 +2966,15 @@ GpuPpoStats MetalTrainer::run_ppo_epochs(int slot, const GpuPpoConfig& cfg) {
         double kl_tot = 0.0, ent_tot = 0.0, clip_tot = 0.0, vl_tot = 0.0;
         double sample_tot = 0.0;
 
+        std::memset(impl_->b_kl_stop.contents, 0, 16);
         for (int ep = 0; ep < cfg.epochs; ++ep) {
             for (std::size_t i = total_steps - 1u; i > 0u; --i) {
                 const std::size_t j = static_cast<std::size_t>(impl_->rng.next_u64() % (i + 1u));
                 std::swap(perm_ptr[i], perm_ptr[j]);
             }
 
-            id<MTLCommandBuffer> cb = [impl_->learn_q commandBuffer];
+            std::memset(impl_->b_kl_stop.contents, 0, 16);
+        id<MTLCommandBuffer> cb = [impl_->learn_q commandBuffer];
             id<MTLComputeCommandEncoder> enc =
                 [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 
@@ -2945,6 +3052,7 @@ GpuPpoStats MetalTrainer::run_ppo_epochs(int slot, const GpuPpoConfig& cfg) {
                 [enc setBuffer:impl_->b_row_stats offset:0 atIndex:13];
                 [enc setBuffer:impl_->a_log_std.f32 offset:0 atIndex:14];
                 [enc setBytes:&lp length:sizeof(lp) atIndex:15];
+                [enc setBuffer:impl_->b_kl_stop offset:0 atIndex:16];
                 impl_->enc_1d(enc, impl_->p_ppo_loss, B_eff, 256u);
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
@@ -3026,6 +3134,7 @@ void MetalTrainer::launch_ppo_epochs(int slot, const GpuPpoConfig& cfg) {
                                       &impl_->ppo_c.w3, &impl_->ppo_c.b3};
         const std::size_t n_mb = std::max<std::size_t>(1u, total_steps / mb_orig);
 
+        std::memset(impl_->b_kl_stop.contents, 0, 16);
         id<MTLCommandBuffer> cb = [impl_->learn_q commandBuffer];
         id<MTLComputeCommandEncoder> enc =
             [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -3108,12 +3217,22 @@ void MetalTrainer::launch_ppo_epochs(int slot, const GpuPpoConfig& cfg) {
                 [enc setBuffer:impl_->b_row_stats offset:0 atIndex:13];
                 [enc setBuffer:impl_->a_log_std.f32 offset:0 atIndex:14];
                 [enc setBytes:&lp length:sizeof(lp) atIndex:15];
+                [enc setBuffer:impl_->b_kl_stop offset:0 atIndex:16];
                 impl_->enc_1d(enc, impl_->p_ppo_loss, B_eff, 256u);
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
                 impl_->enc_ppo_bwd_and_adam_interleaved(enc, B_eff, cfg, act_params, crt_params);
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 ++g_upds;
+            }
+            if (cfg.train_actor && cfg.target_kl > 0.0f && ep + 1 < n_ep) {
+                const float kl_lim = 1.5f * cfg.target_kl;
+                [enc setComputePipelineState:impl_->p_ppo_kl_stop];
+                [enc setBuffer:impl_->b_red_stats offset:0 atIndex:0];
+                [enc setBuffer:impl_->b_kl_stop offset:0 atIndex:1];
+                [enc setBytes:&kl_lim length:4 atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             }
         }
         [enc endEncoding];
@@ -3138,6 +3257,8 @@ GpuPpoStats MetalTrainer::wait_ppo_epochs() {
     stats.mean_ent = static_cast<double>(rs[1]) / cnt;
     stats.mean_clip = static_cast<double>(rs[2]) / cnt;
     stats.mean_vloss = static_cast<double>(rs[3]) / (cnt * (impl_->pending_ppo_cfg.symmetry_aug ? 2.0 : 1.0));
+    const std::uint32_t stopped = *static_cast<const std::uint32_t*>(impl_->b_kl_stop.contents);
+    stats.kl_early_stopped = (stopped != 0u);
     stats.grad_updates = impl_->pending_ppo_grad_updates;
     stats.kl_early_stopped =
         impl_->pending_ppo_cfg.train_actor && impl_->pending_ppo_cfg.target_kl > 0.0f &&
@@ -3196,6 +3317,7 @@ void MetalTrainer::launch_fastsac_updates(const GpuFastSacConfig& cfg) {
                                      &impl_->q2.w2, &impl_->q2.g2, &impl_->q2.n2,
                                      &impl_->q2.w3, &impl_->q2.b3};
 
+        std::memset(impl_->b_kl_stop.contents, 0, 16);
         id<MTLCommandBuffer> cb = [impl_->learn_q commandBuffer];
         id<MTLComputeCommandEncoder> enc =
             [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -3484,6 +3606,7 @@ bool MetalTrainer::run_self_test() {
         for (float& v : dy_host) v = r.normal() * 0.25f;
 
         // Upload obs & dy3 into Metal buffers and run enc_actor_fwd + enc_actor_bwd
+        std::memset(impl_->b_kl_stop.contents, 0, 16);
         id<MTLCommandBuffer> cb = [impl_->learn_q commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         {

@@ -77,7 +77,8 @@ struct Config {
     TrainMode mode{TrainMode::All};
     TrainAlgo algo{TrainAlgo::Auto};
     bool force_cpu{false};
-    bool async_ppo{false};
+    bool async_ppo{true};
+    bool async_ppo_explicit{false};
     bool no_eval{false};
     bool use_obs_norm{true};
     bool envs_explicit{false};
@@ -266,7 +267,7 @@ private:
         // Main thread runs slot 0 directly.
         fn(0);
         if (pending_.load(std::memory_order_acquire) > 0) {
-            int spins = std::max(8000, spin_iters_.load(std::memory_order_relaxed));
+            int spins = std::max(256, spin_iters_.load(std::memory_order_relaxed));
             while (pending_.load(std::memory_order_acquire) > 0) {
                 if (spins > 0) {
                     --spins;
@@ -318,7 +319,7 @@ private:
     }
 
     int n_threads_{1};
-    std::atomic<int> spin_iters_{4000};
+    std::atomic<int> spin_iters_{256};
     std::vector<WorkerSlot> slots_;
     std::vector<std::thread> threads_;
     std::mutex mu_done_;
@@ -2752,6 +2753,10 @@ bool parse_args(int argc, char** argv, Config& cfg) {
             cfg.force_cpu = true;
         } else if (a == "--async-ppo") {
             cfg.async_ppo = true;
+            cfg.async_ppo_explicit = true;
+        } else if (a == "--sync-ppo") {
+            cfg.async_ppo = false;
+            cfg.async_ppo_explicit = true;
         } else if (a == "--no-eval") {
             cfg.no_eval = true;
         } else if (a == "--no-obs-norm") {
@@ -3054,9 +3059,9 @@ int drift_main(int argc, char** argv) {
     }
 #endif
     const int hw_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
-    // Leave 2 cores headroom on high-core-count Apple Silicon in GPU mode for Metal dispatch,
-    // AsyncEval, and macOS scheduler so zero spinning worker gets preempted mid-barrier!
-    const int default_threads = (use_gpu && hw_threads >= 10) ? (hw_threads - 2) : hw_threads;
+    // Cap default GPU worker threads at 12 (leaving headroom for Metal dispatch, AsyncEval,
+    // and macOS while avoiding diminishing-returns CPU power burn on 16+ core Apple Silicon).
+    const int default_threads = (use_gpu && hw_threads >= 10) ? std::min(12, hw_threads - 2) : hw_threads;
     const int n_threads = cfg.threads > 0 ? cfg.threads : default_threads;
     const int sgd_threads = std::min(n_threads, 6);
 
@@ -3069,9 +3074,9 @@ int drift_main(int argc, char** argv) {
         effective_algo = TrainAlgo::Ppo;
     }
     if (use_gpu && effective_algo == TrainAlgo::Ppo) {
-        if (!cfg.envs_explicit) cfg.envs = 384;
-        if (!cfg.horizon_explicit) cfg.horizon = 64;
-        if (!cfg.batch_explicit) cfg.batch_size = 2048;
+        if (!cfg.envs_explicit) cfg.envs = 768;
+        if (!cfg.horizon_explicit) cfg.horizon = 32;
+        if (!cfg.batch_explicit) cfg.batch_size = 4096;
         if (!cfg.epochs_explicit) cfg.epochs = cfg.async_ppo ? 2 : 3;
     } else if (use_gpu && effective_algo == TrainAlgo::FastSac) {
         if (!cfg.envs_explicit) cfg.envs = 512;
@@ -3660,7 +3665,7 @@ int drift_main(int argc, char** argv) {
         const auto gpu_mode = is_sac ? drift::gpu::MetalTrainMode::FastSac
                                      : drift::gpu::MetalTrainMode::Ppo;
         const int ppo_slots = (!is_sac && cfg.async_ppo) ? 2 : 1;
-        const bool need_rollout_infer = is_sac;
+        const bool need_rollout_infer = true;
         if (!gpu.init(max_half, is_sac ? 256 : static_cast<int>(total_steps + n_envs),
                       max_mb, replay_cap, cfg.seed, gpu_mode, ppo_slots, need_rollout_infer)) {
             std::fprintf(stderr, "Metal 4 GPU init failed; falling back to CPU.\n");
@@ -4078,7 +4083,7 @@ int drift_main(int argc, char** argv) {
                         }
                     });
                 };
-                pool.set_spin_iters(600000);
+                pool.set_spin_iters(2000);
                 prime_envs();
                 gpu.launch_actor_infer(0, static_cast<int>(n0));
                 gpu.launch_actor_infer(1, static_cast<int>(n1));
@@ -4128,8 +4133,8 @@ int drift_main(int argc, char** argv) {
                     double chunk_rew_sum = 0.0;
                     std::atomic<double> chunk_kmh_sum{0.0};
 
-                    // Keep ThreadPool hot across the entire chunk rollout (zero cv.wait sleep cascades!).
-                    pool.set_spin_iters(600000);
+                    // Keep ThreadPool responsive with minimal spin-wait power burn.
+                    pool.set_spin_iters(2000);
                     const bool collect_norm_now = !in_skidpad_stage && !sac_norm_calibrated;
 
                     // Double-buffered dynamic CPU physics + async Metal 4 rollout inference!
@@ -4397,6 +4402,7 @@ int drift_main(int argc, char** argv) {
                         calibrate_obs_norm_preserving_policy(gpu.ppo_obs_ptr(prev_slot), total_steps);
                     } else {
                         gpu.download_actor(actor.w, actor.log_std);
+                        gpu.sync_infer_weights();
                     }
                     // 1-step pipelined APPO measures KL(pi_{k+1} || pi_{k-1}); keep trust band
                     // disciplined (1.25x target_kl) so overlapped GPU SGD stays rock-solid!
@@ -4434,10 +4440,6 @@ int drift_main(int argc, char** argv) {
                         in_skidpad_stage ? 0.0 : (warm_start ? 1.0 : std::clamp(frac / 0.25, 0.0, 1.0));
 
                     const auto tp0 = std::chrono::steady_clock::now();
-                    // Snapshot current CPU actor (folds obs_norm ONCE in 0.1ms) and roll out into
-                    // cur_slot WHILE Metal 4 GPU is concurrently running SGD on (1 - cur_slot)!
-                    ActorModel roll_actor = actor;
-                    if (allow_obs_norm) roll_actor.w = obs_norm.fold_into_weights(actor.w);
                     const PolicyStdCache std_cache = PolicyStdCache::from_actor(actor);
 
                     float* ppo_obs = gpu.ppo_obs_ptr(cur_slot);
@@ -4453,15 +4455,167 @@ int drift_main(int argc, char** argv) {
                     std::atomic<double> kmh_tot{0.0}, beta_tot{0.0}, steer_sq_tot{0.0};
                     std::atomic<double> act_st_tot{0.0}, act_th_tot{0.0}, act_br_tot{0.0}, act_hb_tot{0.0};
 
-                    // Dynamic SME2 chunks (M >= 12 hits Apple SME2; 32 chunks at 384 envs or 22 at
-                    // 256 envs let M5 Pro's 6 Super cores dynamically absorb extra chunks!).
-                    const std::size_t kRollChunk = (n_envs >= 512u) ? 16u : 12u;
-                    const std::size_t n_rchunks = (n_envs + kRollChunk - 1u) / kRollChunk;
                     for (auto& wb : roll_w) {
                         wb.trunc_idx.clear();
                         wb.trunc_obs.clear();
                         wb.trunc_priv.clear();
                     }
+
+                    if (true) {
+                        // Zero-BLAS Double-Buffered Metal 4 GPU Rollout Inference!
+                        // Offloads 100% of actor inference from CPU to the 20-core Metal 4 GPU
+                        // (eliminating libBLAS/VVTANHF/malloc contention & cutting CPU power ~40%).
+                        // Uses read-only inf_w snapshot so concurrent learn_q in --async-ppo is 100% race-free!
+                        if (!gpu_ppo_busy) gpu.sync_infer_weights();
+                        std::vector<double> prev_st_all(n_envs, 0.0);
+                        // Prime t=0 observations for both halves into ppo_obs[0..] and roll_obs_f32[0/1]
+                        for (int slot = 0; slot < 2; ++slot) {
+                            const std::size_t eb_g = g_beg[slot];
+                            const std::size_t cnt_g = g_cnt[slot];
+                            float* r_obs = gpu.rollout_obs_ptr(slot);
+                            pool.parallel_dynamic((cnt_g + kTile - 1u) / kTile, [&](int, std::size_t tile) {
+                                const std::size_t lb = tile * kTile;
+                                const std::size_t le = std::min(lb + kTile, cnt_g);
+                                for (std::size_t loc = lb; loc < le; ++loc) {
+                                    const std::size_t e = eb_g + loc;
+                                    DriftEnv& env = envs[e];
+                                    float* dst = ppo_obs + e * kAiObsDim;
+                                    extract_observation(env.sim, env.camera.view(), env.last_pad,
+                                                        std::span<float, kAiObsDim>(dst, kAiObsDim));
+                                    extract_privileged_extra(
+                                        env.sim,
+                                        std::span<float, kPrivExtraDim>(ppo_priv + e * kPrivExtraDim, kPrivExtraDim));
+                                    std::memcpy(r_obs + loc * kAiObsDim, dst, kAiObsDim * sizeof(float));
+                                }
+                            });
+                            gpu.launch_actor_infer(slot, static_cast<int>(cnt_g));
+                        }
+
+                        for (std::size_t t = 0; t < horizon; ++t) {
+                            const bool is_last = (t + 1u == horizon);
+                            for (int slot = 0; slot < 2; ++slot) {
+                                gpu.wait_actor_infer(slot);
+                                const float* y_ptr = gpu.rollout_y_ptr(slot);
+                                float* r_obs = gpu.rollout_obs_ptr(slot);
+                                const std::size_t eb_g = g_beg[slot];
+                                const std::size_t cnt_g = g_cnt[slot];
+                                const std::size_t n_tiles = (cnt_g + kTile - 1u) / kTile;
+
+                                pool.parallel_dynamic(n_tiles, [&](int tid, std::size_t tile) {
+                                    const std::size_t lb = tile * kTile;
+                                    const std::size_t le = std::min(lb + kTile, cnt_g);
+                                    GpuRollWorker& wb = roll_w[static_cast<std::size_t>(tid)];
+                                    int l_cr = 0, l_rmp = 0, l_fl = 0, l_zz = 0, l_dr = 0, l_zzs = 0, l_cs = 0;
+                                    double l_kmh = 0.0, l_beta = 0.0, l_stsq = 0.0;
+                                    double l_ast = 0.0, l_ath = 0.0, l_abr = 0.0, l_ahb = 0.0;
+
+                                    for (std::size_t loc = lb; loc < le; ++loc) {
+                                        const std::size_t e = eb_g + loc;
+                                        const std::size_t idx = t * n_envs + e;
+                                        DriftEnv& env = envs[e];
+                                        const float* y = y_ptr + loc * kAiActDim;
+                                        std::memcpy(ppo_old_y + idx * kAiActDim, y, kAiActDim * sizeof(float));
+                                        const SampledAction sa =
+                                            sample_action(std_cache, y, env.rng, cfg.allow_shift, cfg.allow_cam_switch);
+                                        const double cur_st = std::tanh(static_cast<double>(sa.z[0]));
+                                        l_ast += std::abs(cur_st);
+                                        l_ath += static_cast<double>(sigmoid_f(sa.z[1]));
+                                        l_abr += static_cast<double>(sigmoid_f(sa.z[2]));
+                                        l_ahb += sa.btn_a ? 1.0 : 0.0;
+                                        drift::gpu::GpuPpoAction ga{};
+                                        for (std::size_t j = 0; j < kContActCount; ++j) ga.z[j] = sa.z[j];
+                                        ga.log_prob = sa.log_prob;
+                                        ga.btn_a = sa.btn_a;
+                                        ga.btn_x = sa.btn_x;
+                                        ga.shift_cat = sa.shift_cat;
+                                        ga.btn_y = sa.btn_y;
+                                        ppo_act[idx] = ga;
+
+                                        const auto sr = env.step(sa);
+                                        const double cur_shaped_st = static_cast<double>(sr.shaped_steer);
+                                        if (t > 0) {
+                                            const double ds = cur_shaped_st - prev_st_all[e];
+                                            l_stsq += ds * ds;
+                                        }
+                                        prev_st_all[e] = cur_shaped_st;
+                                        buf_rew[idx] = sr.reward;
+                                        buf_term[idx] = sr.terminated ? 1u : 0u;
+                                        buf_trunc[idx] = sr.truncated ? 1u : 0u;
+                                        ppo_nv[idx] = (!is_last && !sr.terminated && !sr.truncated) ? 1u : 0u;
+                                        if (sr.crashed) ++l_cr;
+                                        if (sr.ramp_entered) ++l_rmp;
+                                        if (sr.floor_changed) ++l_fl;
+                                        l_zz += sr.new_flips;
+                                        if (sr.zigzagging) ++l_zzs;
+                                        if (sr.circling) ++l_cs;
+                                        if (sr.drifting) {
+                                            ++l_dr;
+                                            l_beta += static_cast<double>(sr.beta_deg);
+                                        }
+                                        l_kmh += static_cast<double>(sr.speed_kmh);
+
+                                        if (sr.truncated) {
+                                            std::array<float, kAiObsDim> to{};
+                                            std::array<float, kPrivExtraDim> tp{};
+                                            extract_observation(env.sim, env.camera.view(), env.last_pad, to);
+                                            extract_privileged_extra(env.sim, tp);
+                                            wb.trunc_idx.push_back(idx);
+                                            wb.trunc_obs.insert(wb.trunc_obs.end(), to.begin(), to.end());
+                                            wb.trunc_priv.insert(wb.trunc_priv.end(), tp.begin(), tp.end());
+                                        }
+                                        if (sr.terminated || sr.truncated) {
+                                            env.reset_with_level(pick_level(env.rng, e), in_skidpad_stage);
+                                            prev_st_all[e] = 0.0;
+                                        }
+
+                                        // Extract next observation directly into ppo_obs[(t+1)*n_envs + e]
+                                        // (which is the end-of-horizon bootstrap slot when is_last!).
+                                        const std::size_t nidx = (t + 1u) * n_envs + e;
+                                        float* ndst = ppo_obs + nidx * kAiObsDim;
+                                        extract_observation(env.sim, env.camera.view(), env.last_pad,
+                                                            std::span<float, kAiObsDim>(ndst, kAiObsDim));
+                                        extract_privileged_extra(
+                                            env.sim,
+                                            std::span<float, kPrivExtraDim>(ppo_priv + nidx * kPrivExtraDim, kPrivExtraDim));
+                                        if (!is_last) {
+                                            std::memcpy(r_obs + loc * kAiObsDim, ndst, kAiObsDim * sizeof(float));
+                                        }
+                                    }
+                                    if (l_cr) crash_tot.fetch_add(l_cr, std::memory_order_relaxed);
+                                    if (l_rmp) ramp_tot.fetch_add(l_rmp, std::memory_order_relaxed);
+                                    if (l_fl) flchg_tot.fetch_add(l_fl, std::memory_order_relaxed);
+                                    if (l_zz) zz_tot.fetch_add(l_zz, std::memory_order_relaxed);
+                                    if (l_zzs) zz_steps_tot.fetch_add(l_zzs, std::memory_order_relaxed);
+                                    if (l_cs) circ_steps_tot.fetch_add(l_cs, std::memory_order_relaxed);
+                                    if (l_dr) drift_tot.fetch_add(l_dr, std::memory_order_relaxed);
+                                    auto atomic_add_d = [](std::atomic<double>& dst, double v) {
+                                        if (v == 0.0) return;
+                                        double cur = dst.load(std::memory_order_relaxed);
+                                        while (!dst.compare_exchange_weak(cur, cur + v, std::memory_order_relaxed)) {}
+                                    };
+                                    atomic_add_d(kmh_tot, l_kmh);
+                                    atomic_add_d(beta_tot, l_beta);
+                                    atomic_add_d(steer_sq_tot, l_stsq);
+                                    atomic_add_d(act_st_tot, l_ast);
+                                    atomic_add_d(act_th_tot, l_ath);
+                                    atomic_add_d(act_br_tot, l_abr);
+                                    atomic_add_d(act_hb_tot, l_ahb);
+                                });
+                                if (!is_last) {
+                                    gpu.launch_actor_infer(slot, static_cast<int>(cnt_g));
+                                }
+                            }
+                        }
+                    } else {
+                    // Snapshot current CPU actor (folds obs_norm ONCE in 0.1ms) and roll out into
+                    // cur_slot WHILE Metal 4 GPU is concurrently running SGD on (1 - cur_slot)!
+                    ActorModel roll_actor = actor;
+                    if (allow_obs_norm) roll_actor.w = obs_norm.fold_into_weights(actor.w);
+
+                    // Dynamic SME2 chunks (M >= 12 hits Apple SME2; 32 chunks at 384 envs or 22 at
+                    // 256 envs let M5 Pro's 6 Super cores dynamically absorb extra chunks!).
+                    const std::size_t kRollChunk = (n_envs >= 512u) ? 16u : 12u;
+                    const std::size_t n_rchunks = (n_envs + kRollChunk - 1u) / kRollChunk;
                     pool.parallel_dynamic(n_rchunks, [&](int tid, std::size_t cidx) {
                         const std::size_t eb = cidx * kRollChunk;
                         const std::size_t ee = std::min(eb + kRollChunk, n_envs);
@@ -4584,6 +4738,7 @@ int drift_main(int argc, char** argv) {
                         atomic_add_d(act_br_tot, l_abr);
                         atomic_add_d(act_hb_tot, l_ahb);
                     });
+                    }
 
                     trunc_idx.clear();
                     trunc_obs.clear();

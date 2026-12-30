@@ -89,4 +89,84 @@ PreparedTireWheel prepare_tire_wheel(double fz, const TireParams& p, double grip
 double compute_tire_kx_secant_prepared(const Slip& slip, const PreparedTireWheel& w) noexcept;
 TireForce compute_tire_force_prepared(const Slip& slip, const PreparedTireWheel& w) noexcept;
 
+/// Exact IEEE-754 double constants for standard FD3S front/rear Pacejka B (avoids cross-TU calls
+/// and static initialization guards in hot 240 Hz loops).
+inline constexpr double kStdFrontMagicB = 0x1.dea7bf740fe7cp+0;
+inline constexpr double kStdRearMagicB = 0x1.bd78ee30cbe1ap+0;
+
+inline double magic_b_fast(const TireParams& p) noexcept {
+    if (p.shape_c == 1.36 && p.shape_e == -0.50) return kStdFrontMagicB;
+    if (p.shape_c == 1.39 && p.shape_e == -0.55) return kStdRearMagicB;
+    return magic_b(p);
+}
+
+inline PreparedTireWheel prepare_tire_wheel_inline(double fz, const TireParams& p,
+                                                   double grip_scale = 1.0) noexcept {
+    PreparedTireWheel w{};
+    if (!(fz > 0.0) || !std::isfinite(fz) || !std::isfinite(grip_scale)) return w;
+    const double fz0 = std::max(p.nominal_load, 1.0);
+    const double dfz = (fz - fz0) / fz0;
+    const double mu_mult =
+        std::clamp(1.0 - p.load_sensitivity * dfz, p.mu_load_floor, p.mu_load_ceil);
+    const double mu_lat = std::max(0.0, p.mu * mu_mult) * std::max(0.0, grip_scale);
+    const double mu_long = mu_lat * std::max(p.mu_long_scale, 0.1);
+    const double ta_mult = std::clamp(1.0 + p.peak_slip_load_gain * dfz, 0.75, 1.50);
+    w.valid = true;
+    w.max_fy = mu_lat * fz;
+    w.max_fx = mu_long * fz;
+    w.ta_peak = std::max(p.tan_alpha_peak * ta_mult, 1e-3);
+    w.kappa_peak = p.kappa_peak;
+    w.pneumatic_trail = p.pneumatic_trail;
+    w.c = std::clamp(p.shape_c, 1.01, 1.99);
+    w.e = std::min(p.shape_e, 0.99);
+    w.b = magic_b_fast(p);
+    return w;
+}
+
+inline double compute_tire_kx_secant_prepared_inline(const Slip& slip,
+                                                     const PreparedTireWheel& w) noexcept {
+    if (!w.valid || !std::isfinite(slip.kappa) || !std::isfinite(slip.tan_alpha)) return 0.0;
+    const double sx = slip.kappa / w.kappa_peak;
+    const double sy = slip.tan_alpha / w.ta_peak;
+    const double s = std::sqrt(sx * sx + sy * sy);
+    double mf_over_s = w.c * w.b;
+    if (s >= 1e-6) {
+        const double bs = w.b * s;
+        const double shaped = bs - w.e * (bs - std::atan(bs));
+        mf_over_s = std::sin(w.c * std::atan(shaped)) / s;
+    }
+    return std::max(w.max_fx * mf_over_s / w.kappa_peak, 1e-6);
+}
+
+inline TireForce compute_tire_force_prepared_inline(const Slip& slip,
+                                                    const PreparedTireWheel& w) noexcept {
+    TireForce f{};
+    if (!w.valid || !std::isfinite(slip.kappa) || !std::isfinite(slip.tan_alpha)) return f;
+    const double sx = slip.kappa / w.kappa_peak;
+    const double sy = slip.tan_alpha / w.ta_peak;
+    const double s = std::sqrt(sx * sx + sy * sy);
+    const double slope0 = w.c * w.b;
+    double mf_over_s = 0.0;
+    double mf = 0.0;
+    if (s < 1e-6) {
+        mf_over_s = slope0;
+        mf = slope0 * s;
+    } else {
+        const double bs = w.b * s;
+        const double shaped = bs - w.e * (bs - std::atan(bs));
+        mf = std::sin(w.c * std::atan(shaped));
+        mf_over_s = mf / s;
+    }
+    f.fx = w.max_fx * mf_over_s * sx;
+    f.fy = -w.max_fy * mf_over_s * sy;
+    const double u_t = std::abs(slip.tan_alpha) / w.ta_peak;
+    f.pneumatic_trail_m =
+        w.pneumatic_trail * std::cos(1.75 * std::atan(1.15 * u_t)) * std::exp(-0.75 * u_t);
+    f.mz = -f.pneumatic_trail_m * f.fy;
+    f.combined_slip = s;
+    f.utilization = std::clamp(mf, 0.0, 1.0);
+    f.kx_secant = std::max(w.max_fx * mf_over_s / w.kappa_peak, 1e-6);
+    return f;
+}
+
 }  // namespace drift
