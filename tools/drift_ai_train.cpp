@@ -78,6 +78,7 @@ struct Config {
     TrainAlgo algo{TrainAlgo::Auto};
     bool force_cpu{false};
     bool async_ppo{false};
+    bool no_eval{false};
     bool use_obs_norm{true};
     bool envs_explicit{false};
     bool horizon_explicit{false};
@@ -2751,6 +2752,8 @@ bool parse_args(int argc, char** argv, Config& cfg) {
             cfg.force_cpu = true;
         } else if (a == "--async-ppo") {
             cfg.async_ppo = true;
+        } else if (a == "--no-eval") {
+            cfg.no_eval = true;
         } else if (a == "--no-obs-norm") {
             cfg.use_obs_norm = false;
         } else if (a == "--replay-size") {
@@ -2957,6 +2960,7 @@ bool parse_args(int argc, char** argv, Config& cfg) {
         } else if (a == "--help" || a == "-h") {
             std::printf(
                 "usage: drift_ai_train [--mode tokyo|all|hybrid|skidpad] [--updates N] [--envs N]\n"
+                "  [--no-eval]  (benchmark control; disables evaluations and final reports)\n"
                 "  [--horizon N] [--epochs N] [--batch N] [--threads N] [--eval-every N]\n"
                 "  [--pretrain-skidpad N] [--lr F] [--lr-end F] [--lr-max F] [--gamma F] [--ent F]\n"
                 "  [--ent-end F] [--target-kl F] [--caps-steer F] [--caps-pedal F] [--ep-seconds S] [--eval-seconds S]\n"
@@ -2983,6 +2987,10 @@ int drift_main(int argc, char** argv) {
 #endif
     Config cfg{};
     if (!parse_args(argc, argv, cfg)) return 1;
+    if (cfg.no_eval && (cfg.es_polish || cfg.sym_distill)) {
+        std::fprintf(stderr, "--no-eval is only supported for PPO/FastSAC benchmarking\n");
+        return 1;
+    }
     if (cfg.self_test) {
         bool ok = run_gradient_self_test() && run_weight_literal_self_test() &&
                   run_obs_norm_self_test();
@@ -3011,9 +3019,31 @@ int drift_main(int argc, char** argv) {
                 static_cast<double>(both_b - std::min(both_b, sac_b)) / (1024.0 * 1024.0),
                 alloc_ok ? "PASS" : "FAIL");
             if (!alloc_ok) ok = false;
+
+            drift::gpu::MetalTrainer mt_compact;
+            const bool compact_ok = mt_compact.init(64, 256, 256, 0, 42,
+                                                    drift::gpu::MetalTrainMode::Ppo, 1, false);
+            const std::size_t compact_b = mt_compact.allocated_bytes();
+            // currentAllocatedSize is device-wide, so byte reduction is benchmarked in fresh
+            // processes; here we verify the compact layout and disabled-buffer guards.
+            const bool compact_layout_ok =
+                compact_ok && compact_b > 0u &&
+                mt_compact.ppo_obs_ptr(0) != nullptr && mt_compact.ppo_obs_ptr(1) == nullptr &&
+                mt_compact.rollout_obs_ptr(0) == nullptr && mt_compact.rollout_y_ptr(0) == nullptr;
+            mt_compact.launch_actor_infer(0, 64);  // Disabled inference must be a safe no-op.
+            mt_compact.wait_actor_infer(0);
+            std::printf("Metal compact PPO allocation: %.2f MiB, layout/guards -> %s\n",
+                        static_cast<double>(compact_b) / (1024.0 * 1024.0),
+                        compact_layout_ok ? "PASS" : "FAIL");
+            if (!compact_layout_ok) ok = false;
         }
 #endif
         return ok ? 0 : 1;
+    }
+    if (cfg.no_eval) {
+        std::fprintf(stderr,
+                     "Note: --no-eval disables eval-driven PLR updates and best-checkpoint selection; "
+                     "output uses final weights.\n");
     }
 
     bool use_gpu = false;
@@ -3621,8 +3651,10 @@ int drift_main(int argc, char** argv) {
         drift::gpu::MetalTrainer gpu;
         const auto gpu_mode = is_sac ? drift::gpu::MetalTrainMode::FastSac
                                      : drift::gpu::MetalTrainMode::Ppo;
+        const int ppo_slots = (!is_sac && cfg.async_ppo) ? 2 : 1;
+        const bool need_rollout_infer = is_sac;
         if (!gpu.init(max_half, is_sac ? 256 : static_cast<int>(total_steps + n_envs),
-                      std::max(max_mb, 4096), replay_cap, cfg.seed, gpu_mode)) {
+                      max_mb, replay_cap, cfg.seed, gpu_mode, ppo_slots, need_rollout_infer)) {
             std::fprintf(stderr, "Metal 4 GPU init failed; falling back to CPU.\n");
             use_gpu = false;
         } else {
@@ -3678,7 +3710,7 @@ int drift_main(int argc, char** argv) {
             *aeval.best_w = actor.w;
             std::mutex jsonl_mu;
 
-            aeval.worker = std::thread([&]() {
+            auto eval_worker = [&]() {
                 auto w_snap = std::make_unique<PolicyWeights>();
                 while (true) {
                     int step_i = 0;
@@ -3781,10 +3813,16 @@ int drift_main(int argc, char** argv) {
                         em[1].floors_visited, em[1].impacts, all7_pps, all7_imp, best_show);
                     std::fflush(stdout);
                 }
-            });
+            };
+            if (!cfg.no_eval) aeval.worker = std::thread(eval_worker);
 
             auto submit_async_eval = [&](const PolicyWeights& w_snap, int step_i, double wall_s,
                                          const char* tag, const std::string& prefix, bool force_wait) {
+                if (cfg.no_eval) {
+                    std::printf("%s\n", prefix.c_str());
+                    std::fflush(stdout);
+                    return;
+                }
                 std::unique_lock<std::mutex> lk(aeval.mu);
                 if (!force_wait && (aeval.busy || aeval.has_job)) return;
                 if (force_wait) {
@@ -3911,13 +3949,15 @@ int drift_main(int argc, char** argv) {
                                          : static_cast<Level>(e % n_levels);
                     envs[e].reset_with_level(lv, false);
                 }
-                const double wall_tr =
-                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                const AiEvalMetrics sm =
-                    evaluate_policy_headless(actor.w, open_bay_garage, 30.0, VehicleParams{}, cfg.setup);
-                std::printf("  [Stage 1 -> Stage 2 transfer at upd %d (%.2fs): skidpad=%.0f (%.1f/s, %.1fx) -> entering 7-story tower]\n",
-                            upd_i, wall_tr, sm.total_score, sm.points_per_second, sm.max_multiplier);
-                std::fflush(stdout);
+                if (!cfg.no_eval) {
+                    const double wall_tr =
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    const AiEvalMetrics sm =
+                        evaluate_policy_headless(actor.w, open_bay_garage, 30.0, VehicleParams{}, cfg.setup);
+                    std::printf("  [Stage 1 -> Stage 2 transfer at upd %d (%.2fs): skidpad=%.0f (%.1f/s, %.1fx) -> entering 7-story tower]\n",
+                                upd_i, wall_tr, sm.total_score, sm.points_per_second, sm.max_multiplier);
+                    std::fflush(stdout);
+                }
             };
 
             // =================================================================================
@@ -4757,13 +4797,15 @@ int drift_main(int argc, char** argv) {
                 write_weights_bin(cfg.out_bin + ".last", final_last);
             }
             PolicyWeights final_best = aeval.has_eval ? *aeval.best_w : final_last;
-            print_full_report(final_best, cfg.setup, 30.0, pool, eval_garages);
-            print_full_report(final_best, cfg.setup, 60.0, pool, eval_garages);
-            if (jsonl_out.is_open()) {
-                const double wall =
-                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                std::array<AiEvalMetrics, 7> final_em{};
-                eval_all_courses_and_log(final_best, cfg.updates, cfg.updates, wall, "final", final_em);
+            if (!cfg.no_eval) {
+                print_full_report(final_best, cfg.setup, 30.0, pool, eval_garages);
+                print_full_report(final_best, cfg.setup, 60.0, pool, eval_garages);
+                if (jsonl_out.is_open()) {
+                    const double wall =
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    std::array<AiEvalMetrics, 7> final_em{};
+                    eval_all_courses_and_log(final_best, cfg.updates, cfg.updates, wall, "final", final_em);
+                }
             }
             return save_outputs(final_best) ? 0 : 1;
         }
@@ -4994,13 +5036,15 @@ int drift_main(int argc, char** argv) {
                                                                 : static_cast<Level>(e % n_levels);
                 envs[e].reset_with_level(lv, /*skidpad_stage=*/false);
             }
-            const double wall_tr =
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            const AiEvalMetrics sm =
-                evaluate_policy_headless(actor.w, open_bay_garage, 30.0, VehicleParams{}, cfg.setup);
-            std::printf("  [Stage 1 -> Stage 2 transfer at upd %d (%.1fs): skidpad=%.0f (%.1f/s, %.1fx) -> entering 7-story tower]\n",
-                        upd, wall_tr, sm.total_score, sm.points_per_second, sm.max_multiplier);
-            std::fflush(stdout);
+            if (!cfg.no_eval) {
+                const double wall_tr =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                const AiEvalMetrics sm =
+                    evaluate_policy_headless(actor.w, open_bay_garage, 30.0, VehicleParams{}, cfg.setup);
+                std::printf("  [Stage 1 -> Stage 2 transfer at upd %d (%.1fs): skidpad=%.0f (%.1f/s, %.1fx) -> entering 7-story tower]\n",
+                            upd, wall_tr, sm.total_score, sm.points_per_second, sm.max_multiplier);
+                std::fflush(stdout);
+            }
         }
 
         const bool in_skidpad_stage = (upd < skidpad_upds);
@@ -5711,7 +5755,7 @@ int drift_main(int argc, char** argv) {
         }
 
         // 4. Periodic parallel deterministic evaluation & checkpointing (skip during Stage 1 skidpad).
-        if (!in_skidpad_stage &&
+        if (!cfg.no_eval && !in_skidpad_stage &&
             (upd == skidpad_upds || (upd + 1) % cfg.eval_every == 0 || upd + 1 == cfg.updates)) {
             const PolicyWeights folded = actor.w;
             std::array<AiEvalMetrics, 7> em{};
@@ -5774,13 +5818,16 @@ int drift_main(int argc, char** argv) {
         }
     }
 
-    print_full_report(best_weights, cfg.setup, 30.0, pool, eval_garages);
-    print_full_report(best_weights, cfg.setup, 60.0, pool, eval_garages);
-    if (jsonl_out.is_open()) {
-        const double wall =
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        std::array<AiEvalMetrics, 7> final_em{};
-        eval_all_courses_and_log(best_weights, cfg.updates, cfg.updates, wall, "final", final_em);
+    if (cfg.no_eval) best_weights = actor.w;
+    if (!cfg.no_eval) {
+        print_full_report(best_weights, cfg.setup, 30.0, pool, eval_garages);
+        print_full_report(best_weights, cfg.setup, 60.0, pool, eval_garages);
+        if (jsonl_out.is_open()) {
+            const double wall =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::array<AiEvalMetrics, 7> final_em{};
+            eval_all_courses_and_log(best_weights, cfg.updates, cfg.updates, wall, "final", final_em);
+        }
     }
     return save_outputs(best_weights) ? 0 : 1;
 }

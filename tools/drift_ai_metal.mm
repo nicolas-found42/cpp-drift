@@ -1611,8 +1611,9 @@ struct MetalTrainer::Impl {
     id<MTLBuffer> b_sac_q1_sym{nil}, b_sac_q2_sym{nil};
     id<MTLBuffer> b_sac_closs{nil}, b_sac_astats{nil};
 
-    // Track A double-buffered shared PPO rollout buffers (Slot 0 & Slot 1 for CPU<->GPU APPO overlap!)
+    // Track A shared PPO rollout buffers (one slot for sync, two for CPU<->GPU APPO overlap).
     int max_ppo_steps{16384};
+    int ppo_slots{2};
     id<MTLBuffer> ppo_obs[2]{nil, nil}, ppo_priv[2]{nil, nil}, ppo_old_y[2]{nil, nil};
     id<MTLBuffer> ppo_act[2]{nil, nil}, ppo_adv[2]{nil, nil}, ppo_ret[2]{nil, nil}, ppo_next_valid[2]{nil, nil};
     id<MTLBuffer> ppo_perm{nil}; // [max_ppo_steps * 4] holds up to 4 epoch shuffles for async single-CB PPO!
@@ -2338,8 +2339,10 @@ bool MetalTrainer::is_supported() noexcept {
 }
 
 bool MetalTrainer::init(int max_half_envs, int max_ppo_steps, int max_batch_size,
-                        int replay_capacity, std::uint64_t seed, MetalTrainMode mode) {
+                        int replay_capacity, std::uint64_t seed, MetalTrainMode mode,
+                        int ppo_slots, bool allocate_rollout_infer) {
     @autoreleasepool {
+        if (ppo_slots < 1 || ppo_slots > 2) return false;
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) return false;
         const NSUInteger bytes_before = dev.currentAllocatedSize;
@@ -2360,6 +2363,7 @@ bool MetalTrainer::init(int max_half_envs, int max_ppo_steps, int max_batch_size
 
         auto impl = std::make_unique<Impl>();
         impl->mode = mode;
+        impl->ppo_slots = ppo_slots;
         impl->dev = dev;
         impl->dev_name = dev.name ? std::string(dev.name.UTF8String) : "Apple GPU";
         impl->infer_q = [dev newCommandQueue];
@@ -2455,17 +2459,21 @@ bool MetalTrainer::init(int max_half_envs, int max_ppo_steps, int max_batch_size
             impl->qt2.copy_from(impl->q2);
         }
 
-        // Double-buffered rollout inference slots
-        impl->max_half_envs_pad = ((std::max(64, max_half_envs) + 63) / 64) * 64;
-        const std::size_t nh = static_cast<std::size_t>(impl->max_half_envs_pad);
-        for (int s = 0; s < 2; ++s) {
-            impl->roll_obs_f32[s] = [dev newBufferWithLength:nh * kObsDim * sizeof(float)
-                                                     options:MTLResourceStorageModeShared];
-            impl->roll_obs_bf16[s] = [dev newBufferWithLength:nh * kObsDim * sizeof(std::uint16_t)
-                                                      options:MTLResourceStorageModePrivate];
-            impl->roll_y_f32[s] = [dev newBufferWithLength:nh * kActOut * sizeof(float)
-                                                   options:MTLResourceStorageModeShared];
-            impl->roll_sc[s].alloc(dev, nh, false);
+        // Double-buffered rollout inference slots, allocated only for paths that use them.
+        if (allocate_rollout_infer) {
+            impl->max_half_envs_pad = ((std::max(64, max_half_envs) + 63) / 64) * 64;
+            const std::size_t nh = static_cast<std::size_t>(impl->max_half_envs_pad);
+            for (int s = 0; s < 2; ++s) {
+                impl->roll_obs_f32[s] = [dev newBufferWithLength:nh * kObsDim * sizeof(float)
+                                                         options:MTLResourceStorageModeShared];
+                impl->roll_obs_bf16[s] = [dev newBufferWithLength:nh * kObsDim * sizeof(std::uint16_t)
+                                                          options:MTLResourceStorageModePrivate];
+                impl->roll_y_f32[s] = [dev newBufferWithLength:nh * kActOut * sizeof(float)
+                                                       options:MTLResourceStorageModeShared];
+                impl->roll_sc[s].alloc(dev, nh, false);
+            }
+        } else {
+            impl->max_half_envs_pad = 0;
         }
 
         // Training scratch buffers
@@ -2501,11 +2509,11 @@ bool MetalTrainer::init(int max_half_envs, int max_ppo_steps, int max_batch_size
             impl->b_sac_astats = [dev newBufferWithLength:mb * 7 * sizeof(float) options:MTLResourceStorageModePrivate];
         }
 
-        // Track A double-buffered shared PPO rollout buffers (Slot 0 & Slot 1, compact 64-dim priv!)
+        // Track A shared PPO rollout buffers (compact 64-dim priv; slot count matches sync/async use).
         impl->max_ppo_steps = std::max(256, max_ppo_steps);
         const std::size_t ps_n = static_cast<std::size_t>(impl->max_ppo_steps);
         if (need_ppo) {
-            for (int s = 0; s < 2; ++s) {
+            for (int s = 0; s < ppo_slots; ++s) {
                 impl->ppo_obs[s] = [dev newBufferWithLength:ps_n * kObsDim * sizeof(float) options:MTLResourceStorageModeShared];
                 impl->ppo_priv[s] = [dev newBufferWithLength:ps_n * kPrivDim * sizeof(float) options:MTLResourceStorageModeShared];
                 impl->ppo_old_y[s] = [dev newBufferWithLength:ps_n * kActOut * sizeof(float) options:MTLResourceStorageModeShared];
@@ -2636,15 +2644,20 @@ void MetalTrainer::upload_obs_norm(const float* mean_256, const float* inv_std_2
 }
 
 float* MetalTrainer::rollout_obs_ptr(int slot) noexcept {
-    return impl_ ? static_cast<float*>(impl_->roll_obs_f32[slot & 1].contents) : nullptr;
+    if (!impl_ || !impl_->roll_obs_f32[slot & 1]) return nullptr;
+    return static_cast<float*>(impl_->roll_obs_f32[slot & 1].contents);
 }
 
 float* MetalTrainer::rollout_y_ptr(int slot) noexcept {
-    return impl_ ? static_cast<float*>(impl_->roll_y_f32[slot & 1].contents) : nullptr;
+    if (!impl_ || !impl_->roll_y_f32[slot & 1]) return nullptr;
+    return static_cast<float*>(impl_->roll_y_f32[slot & 1].contents);
 }
 
 void MetalTrainer::launch_actor_infer(int slot, int n_envs) {
-    if (!impl_ || n_envs <= 0) return;
+    if (!impl_ || n_envs <= 0 || !impl_->roll_obs_f32[slot & 1] ||
+        !impl_->roll_obs_bf16[slot & 1] || !impl_->roll_y_f32[slot & 1]) {
+        return;
+    }
     @autoreleasepool {
         const int s = slot & 1;
         const std::uint32_t m_valid = static_cast<std::uint32_t>(n_envs);
@@ -2689,29 +2702,39 @@ void MetalTrainer::wait_actor_infer(int slot) {
 }
 
 float* MetalTrainer::ppo_obs_ptr(int slot) noexcept {
-    return impl_ ? static_cast<float*>(impl_->ppo_obs[slot & 1].contents) : nullptr;
+    if (!impl_ || (slot & 1) >= impl_->ppo_slots || !impl_->ppo_obs[slot & 1]) return nullptr;
+    return static_cast<float*>(impl_->ppo_obs[slot & 1].contents);
 }
 float* MetalTrainer::ppo_priv_ptr(int slot) noexcept {
-    return impl_ ? static_cast<float*>(impl_->ppo_priv[slot & 1].contents) : nullptr;
+    if (!impl_ || (slot & 1) >= impl_->ppo_slots || !impl_->ppo_priv[slot & 1]) return nullptr;
+    return static_cast<float*>(impl_->ppo_priv[slot & 1].contents);
 }
 float* MetalTrainer::ppo_old_y_ptr(int slot) noexcept {
-    return impl_ ? static_cast<float*>(impl_->ppo_old_y[slot & 1].contents) : nullptr;
+    if (!impl_ || (slot & 1) >= impl_->ppo_slots || !impl_->ppo_old_y[slot & 1]) return nullptr;
+    return static_cast<float*>(impl_->ppo_old_y[slot & 1].contents);
 }
 GpuPpoAction* MetalTrainer::ppo_act_ptr(int slot) noexcept {
-    return impl_ ? static_cast<GpuPpoAction*>(impl_->ppo_act[slot & 1].contents) : nullptr;
+    if (!impl_ || (slot & 1) >= impl_->ppo_slots || !impl_->ppo_act[slot & 1]) return nullptr;
+    return static_cast<GpuPpoAction*>(impl_->ppo_act[slot & 1].contents);
 }
 float* MetalTrainer::ppo_adv_ptr(int slot) noexcept {
-    return impl_ ? static_cast<float*>(impl_->ppo_adv[slot & 1].contents) : nullptr;
+    if (!impl_ || (slot & 1) >= impl_->ppo_slots || !impl_->ppo_adv[slot & 1]) return nullptr;
+    return static_cast<float*>(impl_->ppo_adv[slot & 1].contents);
 }
 float* MetalTrainer::ppo_ret_ptr(int slot) noexcept {
-    return impl_ ? static_cast<float*>(impl_->ppo_ret[slot & 1].contents) : nullptr;
+    if (!impl_ || (slot & 1) >= impl_->ppo_slots || !impl_->ppo_ret[slot & 1]) return nullptr;
+    return static_cast<float*>(impl_->ppo_ret[slot & 1].contents);
 }
 std::uint8_t* MetalTrainer::ppo_next_valid_ptr(int slot) noexcept {
-    return impl_ ? static_cast<std::uint8_t*>(impl_->ppo_next_valid[slot & 1].contents) : nullptr;
+    if (!impl_ || (slot & 1) >= impl_->ppo_slots || !impl_->ppo_next_valid[slot & 1]) return nullptr;
+    return static_cast<std::uint8_t*>(impl_->ppo_next_valid[slot & 1].contents);
 }
 
 void MetalTrainer::eval_ppo_critic_rollout(int slot, int total_steps, float* out_raw_values) {
-    if (!impl_ || total_steps <= 0) return;
+    if (!impl_ || total_steps <= 0 || (slot & 1) >= impl_->ppo_slots ||
+        !impl_->ppo_obs[slot & 1] || !impl_->ppo_priv[slot & 1]) {
+        return;
+    }
     @autoreleasepool {
         const int s = slot & 1;
         // Zero-copy, single-command-buffer critic evaluation directly from ppo_obs[s] + ppo_priv[s]!
@@ -2801,7 +2824,10 @@ void MetalTrainer::eval_ppo_critic_pairs(const float* obs_256, const float* priv
 
 GpuPpoStats MetalTrainer::run_ppo_epochs(int slot, const GpuPpoConfig& cfg) {
     GpuPpoStats stats{};
-    if (!impl_ || cfg.total_steps <= 0) return stats;
+    if (!impl_ || cfg.total_steps <= 0 || (slot & 1) >= impl_->ppo_slots ||
+        !impl_->ppo_obs[slot & 1]) {
+        return stats;
+    }
     @autoreleasepool {
         const int s = slot & 1;
         const std::size_t total_steps = static_cast<std::size_t>(cfg.total_steps);
@@ -2958,7 +2984,10 @@ GpuPpoStats MetalTrainer::run_ppo_epochs(int slot, const GpuPpoConfig& cfg) {
 
 // Asynchronous single-CB multi-epoch GPU PPO launch (overlaps 100% with next CPU rollout on other slot!)
 void MetalTrainer::launch_ppo_epochs(int slot, const GpuPpoConfig& cfg) {
-    if (!impl_ || cfg.total_steps <= 0) return;
+    if (!impl_ || cfg.total_steps <= 0 || (slot & 1) >= impl_->ppo_slots ||
+        !impl_->ppo_obs[slot & 1]) {
+        return;
+    }
     @autoreleasepool {
         if (impl_->ppo_pending) (void)wait_ppo_epochs();
         const int s = slot & 1;

@@ -121,8 +121,11 @@ public:
 
     static bool is_supported() noexcept;
 
+    // ppo_slots is 1 for synchronous PPO and 2 for async PPO. CPU-only PPO rollouts can
+    // disable the otherwise double-buffered rollout-inference allocations.
     bool init(int max_half_envs, int max_ppo_steps, int max_batch_size, int replay_capacity,
-              std::uint64_t seed, MetalTrainMode mode = MetalTrainMode::Both);
+              std::uint64_t seed, MetalTrainMode mode = MetalTrainMode::Both,
+              int ppo_slots = 2, bool allocate_rollout_infer = true);
     const char* device_name() const noexcept;
     std::size_t allocated_bytes() const noexcept;
     MetalTrainMode mode() const noexcept;
