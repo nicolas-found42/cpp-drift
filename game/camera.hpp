@@ -12,11 +12,10 @@ public:
     enum Mode { Chase = 0, Low = 1, Wide = 2, Bonnet = 3, Tv = 4, Orbit = 5, ModeCount = 6 };
 
     static constexpr double kSightPad = drift::PlayerCamera::kSightPad;
-    /// Display-side look-around response (1/s). Slower than the deterministic 30 Hz AI camera's
-    /// 8.5/s so the AI's small camera-stick chatter reads as a calm pan instead of ~11 Hz shake.
+    /// Display-side look-around response (1/s) selected only for `--ai` rendering: slower than
+    /// the deterministic 30 Hz AI camera's 8.5/s so its small camera-stick chatter reads as a
+    /// calm pan instead of ~11 Hz shake. Human play keeps the canonical 8.5/s default.
     static constexpr float kRenderLookResponse = 2.0f;
-
-    CameraRig() noexcept { cam_.set_look_response(kRenderLookResponse); }
 
     void cycle() { cam_.cycle(); }
     void cycle_driving_mode() { cam_.cycle_driving_mode(); }

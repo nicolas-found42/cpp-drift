@@ -851,6 +851,7 @@ int run_game(const app::Options& options) {
         for (std::size_t i = 0; i < kDiffCycle.size(); ++i) {
             if (kDiffCycle[i] == setup.diff_type) diff_index = i;
         }
+        camera.physics_camera().set_look_response(CameraRig::kRenderLookResponse);
         camera.reset(static_cast<CameraRig::Mode>(setup.camera_mode));
         camera.update(0.0f, sim.state(), sim.garage());
     };

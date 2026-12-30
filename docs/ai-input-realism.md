@@ -138,8 +138,9 @@ Fix:
   The render camera updates every rendered frame with the interpolated car state and
   frame dt instead of being stepped at the AI rate.
 - `PlayerCamera::set_look_response()` exposes the exponential yaw-follow rate. AI and
-  evaluation keep the canonical `8.5/s` default; the rendered `CameraRig` uses
-  `kRenderLookResponse = 2.0/s` to turn small camera-stick chatter into a calm pan.
+  evaluation keep the canonical `8.5/s` default, and human play keeps that same default;
+  only `apply_ai_setup()` selects `kRenderLookResponse = 2.0/s` for the `--ai` render
+  camera to turn small camera-stick chatter into a calm pan.
 
 Measured on the same deterministic 60 s capture (car, inputs and score are bit-identical
 to the pre-fix capture, so AI driving behaviour did not change):

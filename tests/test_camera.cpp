@@ -294,12 +294,14 @@ TEST_CASE(camera, user_rotation_and_zoom_stay_within_realistic_bounds) {
 }
 
 TEST_CASE(camera, render_look_response_damps_ai_stick_chatter_without_touching_default) {
-    // The deterministic AI/eval camera keeps the canonical 8.5/s look response; only the game's
-    // rendered CameraRig uses the slower display response that calms small right-stick chatter.
+    // The deterministic AI/eval camera and human play keep the canonical 8.5/s look response;
+    // only apply_ai_setup() selects the slower display response for the --ai render camera.
     CHECK_NEAR(drift::PlayerCamera{}.look_response(), 8.5f, 1e-6f);
     CameraRig render;
-    CHECK_NEAR(render.physics_camera().look_response(), CameraRig::kRenderLookResponse, 1e-6f);
+    CHECK_NEAR(render.physics_camera().look_response(), 8.5f, 1e-6f);
     CHECK(CameraRig::kRenderLookResponse < 8.5f);
+    render.physics_camera().set_look_response(CameraRig::kRenderLookResponse);
+    CHECK_NEAR(render.physics_camera().look_response(), CameraRig::kRenderLookResponse, 1e-6f);
 
     const drift::Garage g = scen::skidpad();
     const drift::CarState car = drift::make_rest_state(drift::VehicleParams{}, {0.0, 0.0}, 0.0);
@@ -347,6 +349,7 @@ TEST_CASE(camera, ai_render_camera_updates_every_frame_without_changing_driving)
     drift::Simulation split_sim(params, drift::make_tokyo_garage());
     drift::DriftAiDriver split_driver;
     CameraRig render_cam;
+    render_cam.physics_camera().set_look_response(CameraRig::kRenderLookResponse);
     render_cam.reset(static_cast<CameraRig::Mode>(setup.camera_mode));
     render_cam.update(0.0f, split_sim.state(), split_sim.garage());
     drift::ControllerAdapter render_camera_adapter;
