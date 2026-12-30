@@ -1095,9 +1095,8 @@ ControllerInput AiInputShaper::apply(const ControllerInput& raw) noexcept {
         steer_goal_ = raw_steer;
     }
     steer_goal_ = std::clamp(steer_goal_, -1.0f, 1.0f);
-    if (config_.steer_ema_tau > 1e-6) {
-        const float alpha = 1.0f - std::exp(-kDt / static_cast<float>(config_.steer_ema_tau));
-        steer_out_ += alpha * (steer_goal_ - steer_out_);
+    if (config_.steer_ema_alpha > 0.0f) {
+        steer_out_ += config_.steer_ema_alpha * (steer_goal_ - steer_out_);
     } else {
         steer_out_ = steer_goal_;
     }
@@ -1120,11 +1119,9 @@ ControllerInput AiInputShaper::apply(const ControllerInput& raw) noexcept {
         pedal_gas_cmd_ = raw_gas;
         pedal_brake_cmd_ = raw_brake;
     }
-    if (config_.pedal_ema_tau > 1e-6) {
-        const float alpha =
-            1.0f - std::exp(-kDt / static_cast<float>(config_.pedal_ema_tau));
-        pedal_gas_ema_ += alpha * (raw_gas - pedal_gas_ema_);
-        pedal_brake_ema_ += alpha * (raw_brake - pedal_brake_ema_);
+    if (config_.pedal_ema_alpha > 0.0f) {
+        pedal_gas_ema_ += config_.pedal_ema_alpha * (raw_gas - pedal_gas_ema_);
+        pedal_brake_ema_ += config_.pedal_ema_alpha * (raw_brake - pedal_brake_ema_);
         raw_gas = pedal_gas_ema_;
         raw_brake = pedal_brake_ema_;
     } else {
@@ -1167,10 +1164,9 @@ ControllerInput AiInputShaper::apply(const ControllerInput& raw) noexcept {
     const float cam_step = rate_delta(config_.camera_rate);
     cam_x_ = approach_with_rates(cam_x_, raw_cam_x, cam_step, cam_step);
     cam_y_ = approach_with_rates(cam_y_, raw_cam_y, cam_step, cam_step);
-    if (config_.camera_ema_tau > 1e-6) {
-        const float alpha = 1.0f - std::exp(-kDt / static_cast<float>(config_.camera_ema_tau));
-        cam_x_ += alpha * (raw_cam_x - cam_x_);
-        cam_y_ += alpha * (raw_cam_y - cam_y_);
+    if (config_.camera_ema_alpha > 0.0f) {
+        cam_x_ += config_.camera_ema_alpha * (raw_cam_x - cam_x_);
+        cam_y_ += config_.camera_ema_alpha * (raw_cam_y - cam_y_);
     }
     cam_x_ = std::clamp(cam_x_, -1.0f, 1.0f);
     cam_y_ = std::clamp(cam_y_, -1.0f, 1.0f);

@@ -524,12 +524,19 @@ TEST_CASE(ai, input_shaper_enforces_rates_deadband_dwells_and_symmetry) {
     constexpr double kDt = 1.0 / 30.0;
     constexpr double kQuant = 1.0 / 32767.0;
 
+    // Fixed EMA coefficients keep the shaper bit-identical across platform libms.
+    {
+        const AiInputShaperConfig defaults{};
+        CHECK(defaults.steer_ema_alpha == 0x1.edbc24p-1f);
+        CHECK(defaults.pedal_ema_alpha == 0x1.3a75a2p-1f);
+    }
+
     // Asymmetric steering slew: slow wind-on, faster return/countersteer, no EMA here.
     {
         AiInputShaperConfig cfg{};
         cfg.steer_wind_rate = 2.0;
         cfg.steer_return_rate = 6.0;
-        cfg.steer_ema_tau = 0.0;
+        cfg.steer_ema_alpha = 0.0f;
         AiInputShaper shaper(cfg);
         ControllerInput left{};
         left.left_stick_x = -32767;
@@ -560,7 +567,7 @@ TEST_CASE(ai, input_shaper_enforces_rates_deadband_dwells_and_symmetry) {
     {
         AiInputShaperConfig cfg{};
         cfg.pedal_deadband = 0.04;
-        cfg.pedal_ema_tau = 0.0;
+        cfg.pedal_ema_alpha = 0.0f;
         cfg.throttle_on_rate = 30.0;
         cfg.throttle_off_rate = 30.0;
         AiInputShaper shaper(cfg);
@@ -580,7 +587,7 @@ TEST_CASE(ai, input_shaper_enforces_rates_deadband_dwells_and_symmetry) {
     {
         AiInputShaperConfig cfg{};
         cfg.pedal_deadband = 0.0;
-        cfg.pedal_ema_tau = 0.05;
+        cfg.pedal_ema_alpha = 0.5f;
         cfg.throttle_on_rate = 30.0;
         cfg.throttle_off_rate = 30.0;
         AiInputShaper shaper(cfg);
@@ -604,7 +611,7 @@ TEST_CASE(ai, input_shaper_enforces_rates_deadband_dwells_and_symmetry) {
     {
         AiInputShaperConfig cfg{};
         cfg.pedal_deadband = 0.0;
-        cfg.pedal_ema_tau = 0.0;
+        cfg.pedal_ema_alpha = 0.0f;
         cfg.throttle_on_rate = 3.0;
         cfg.throttle_off_rate = 6.0;
         cfg.brake_on_rate = 4.0;
@@ -653,7 +660,7 @@ TEST_CASE(ai, input_shaper_enforces_rates_deadband_dwells_and_symmetry) {
     {
         AiInputShaperConfig cfg{};
         cfg.camera_rate = 3.0;
-        cfg.camera_ema_tau = 0.0;
+        cfg.camera_ema_alpha = 0.0f;
         AiInputShaper shaper(cfg);
         ControllerInput cam{};
         cam.right_stick_x = 32767;

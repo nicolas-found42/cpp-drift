@@ -46,12 +46,17 @@ through the original `Simulation::shape_input` path unchanged.
 |---|---:|
 | `steer_wind_rate` | 5.0 full-lock/s |
 | `steer_return_rate` | 6.0 full-lock/s |
-| `steer_ema_tau` | 0.010 s |
+| `steer_ema_alpha` | 0.964326 per 30 Hz frame (≈10 ms time constant) |
 | `pedal_deadband` | 0.04 normalized trigger |
-| `pedal_ema_tau` | 0.035 s |
+| `pedal_ema_alpha` | 0.614179 per 30 Hz frame (≈35 ms time constant) |
 | Pedal slew caps | 30/s (non-binding at 30 Hz; configurable) |
 | Handbrake dwell | 0 / 0 (configurable) |
-| Camera rate / EMA | 100/s / 0 (non-binding; configurable) |
+| Camera rate / EMA | 100/s / no EMA (non-binding; configurable) |
+
+The EMA alpha values are compiled fixed literals (equivalent to the old
+`1 - exp(-dt/tau)` values) rather than runtime `exp()` calls. This keeps every shaped
+controller packet bit-identical across macOS, Linux and Windows; runtime libm ULP differences
+previously could flip a quantized bit and diverge a chaotic Gymkhana trajectory on Windows.
 
 ## Verification (Apple M5 Pro, release + debug ASan/UBSan)
 
