@@ -3205,15 +3205,23 @@ int drift_main(int argc, char** argv) {
             return false;
         }
         if (!cfg.out_cpp.empty()) {
-            const AiEvalMetrics tm =
-                evaluate_policy_headless(w, eval_garages[0], 60.0, VehicleParams{}, cfg.setup);
             char note[320];
-            std::snprintf(note, sizeof(note),
-                          "Trained headlessly via drift_ai_train (strict player camera viewpoint [%s, %s, %s, %s], 30 Hz legal gamepad, Tokyo B2F 60s: %.0f pts, %.1f pts/s, %d floors, %d impacts).",
-                          camera_mode_name(cfg.setup.camera_mode), diff_name(cfg.setup.diff_type),
-                          engine_map_name(cfg.setup.engine_map),
-                          cfg.setup.manual_transmission ? "MANUAL" : "AUTO",
-                          tm.total_score, tm.points_per_second, tm.floors_visited, tm.impacts);
+            if (cfg.no_eval) {
+                std::snprintf(note, sizeof(note),
+                              "Trained headlessly via drift_ai_train (strict player camera viewpoint [%s, %s, %s, %s], 30 Hz legal gamepad; evaluation disabled by --no-eval).",
+                              camera_mode_name(cfg.setup.camera_mode), diff_name(cfg.setup.diff_type),
+                              engine_map_name(cfg.setup.engine_map),
+                              cfg.setup.manual_transmission ? "MANUAL" : "AUTO");
+            } else {
+                const AiEvalMetrics tm =
+                    evaluate_policy_headless(w, eval_garages[0], 60.0, VehicleParams{}, cfg.setup);
+                std::snprintf(note, sizeof(note),
+                              "Trained headlessly via drift_ai_train (strict player camera viewpoint [%s, %s, %s, %s], 30 Hz legal gamepad, Tokyo B2F 60s: %.0f pts, %.1f pts/s, %d floors, %d impacts).",
+                              camera_mode_name(cfg.setup.camera_mode), diff_name(cfg.setup.diff_type),
+                              engine_map_name(cfg.setup.engine_map),
+                              cfg.setup.manual_transmission ? "MANUAL" : "AUTO",
+                              tm.total_score, tm.points_per_second, tm.floors_visited, tm.impacts);
+            }
             if (!write_weights_cpp(cfg.out_cpp, w, cfg.setup, note)) {
                 std::fprintf(stderr, "failed to write %s\n", cfg.out_cpp.c_str());
                 return false;

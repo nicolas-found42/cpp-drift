@@ -132,12 +132,9 @@ if(DRIFT_BUILD_TESTS)
     target_link_libraries(drift_ai_train PRIVATE drift_physics)
     add_test(NAME ai.trainer_self_test COMMAND drift_ai_train --self-test)
     set_tests_properties(ai.trainer_self_test PROPERTIES LABELS ai TIMEOUT 120)
-    add_test(NAME ai.trainer_no_eval
-        COMMAND drift_ai_train --threads 2 --updates 1 --pretrain-skidpad 0 --no-eval)
-    set_tests_properties(ai.trainer_no_eval PROPERTIES
-        LABELS ai TIMEOUT 120
-        PASS_REGULAR_EXPRESSION "drift_ai_train"
-        FAIL_REGULAR_EXPRESSION "Deterministic Headless Evaluation|B2F:")
+    add_test(NAME ai.trainer_no_eval COMMAND Python3::Interpreter
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ai_train_no_eval.py $<TARGET_FILE:drift_ai_train>)
+    set_tests_properties(ai.trainer_no_eval PROPERTIES LABELS ai TIMEOUT 120)
     if(APPLE)
         target_link_libraries(drift_ai_train PRIVATE "-framework Accelerate")
         target_compile_definitions(drift_ai_train PRIVATE DRIFT_HAS_ACCELERATE=1 ACCELERATE_NEW_LAPACK=1)
