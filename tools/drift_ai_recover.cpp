@@ -136,6 +136,7 @@ struct RollState {
     Simulation sim{};
     PlayerCamera camera{};
     ControllerAdapter adapter{};
+    AiInputShaper shaper{};
     ControllerInput last_pad{};
     bool camera_initialized{false};
     bool trans_synced{false};
@@ -249,22 +250,23 @@ StepOutcome roll_step(RollState& st, const PolicyWeights& weights, const DriverS
     std::array<float, kAiActDim> logits{};
     evaluate_policy(weights, out.obs, logits);
     ControllerInput base_pad = decode_controller_action(logits, st.shift_cooldown, st.cam_cooldown);
-    ControllerInput pad = base_pad;
+    ControllerInput command_pad = base_pad;
     if (cand != nullptr) {
         if (const ActionSegment* seg = active_segment(*cand, override_step); seg != nullptr) {
-            apply_segment_to_pad(pad, base_pad, *seg);
+            apply_segment_to_pad(command_pad, base_pad, *seg);
         }
     }
     if (keep_shift_disabled) {
-        pad.button_lb = false;
-        pad.button_rb = false;
+        command_pad.button_lb = false;
+        command_pad.button_rb = false;
     }
+    const ControllerInput shaped_pad = st.shaper.apply(command_pad);
     out.base_pad = base_pad;
-    out.applied_pad = pad;
-    st.last_pad = pad;
+    out.applied_pad = command_pad;
+    st.last_pad = shaped_pad;
 
-    st.adapter.apply_camera_input(pad, st.camera);
-    ControlInput ctrl = st.adapter.to_control_input(pad);
+    st.adapter.apply_camera_input(shaped_pad, st.camera);
+    ControlInput ctrl = st.adapter.to_control_input(shaped_pad);
     if (!st.trans_synced) {
         st.trans_synced = true;
         if (setup.manual_transmission != st.sim.state().manual) ctrl.toggle_auto = true;

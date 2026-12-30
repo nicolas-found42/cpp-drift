@@ -15,6 +15,8 @@
 //     per-minibatch advantage normalization, Schulman k3 target-KL early stopping
 //   - Deterministic 2-point Gauss-Hermite squashed-Normal entropy + logit-saturation guard
 //   - Exact PPO minibatch left-right symmetry data augmentation (Mittal et al., ICRA 2024)
+//   - Shared AI-only 30 Hz human-input shaper (asymmetric steering slew/EMA, exclusive pedals,
+//     handbrake dwell) applied identically in rollouts, deterministic eval and demo traces
 //   - CAPS temporal action-smoothness regularization (Mysore et al., ICRA 2021)
 //   - Stratified 50/20/25/5 mixed-scenario curriculum + Prioritized Level Replay (Jiang et al. 2021)
 //   - Dual-layer JSONL telemetry stream (--log-jsonl) for real-time motorsport pit-wall TUI
@@ -105,8 +107,8 @@ struct Config {
     double ent_start{0.005};
     double ent_end{0.0004};
     double target_kl{0.014};
-    double caps_steer{0.025};
-    double caps_pedal{0.008};
+    double caps_steer{0.03};
+    double caps_pedal{0.010};
     double max_grad_norm{1.0};
     double ep_seconds{60.0};
     double eval_seconds{60.0};
@@ -1942,6 +1944,7 @@ struct DriftEnv {
     Simulation sim{};
     PlayerCamera camera{};
     ControllerAdapter adapter{};
+    AiInputShaper shaper{};
     ControllerInput last_pad{};
     int shift_cooldown{0};
     int cam_cooldown{0};
@@ -2064,6 +2067,7 @@ struct DriftEnv {
                 sim.set_state(st);
             }
             adapter.reset();
+            shaper.reset();
             camera.reset(setup.camera_mode);
             camera.update(0.0f, sim.state(), sim.garage());
             last_pad = ControllerInput{};
@@ -2218,6 +2222,7 @@ struct DriftEnv {
         }
 
         adapter.reset();
+        shaper.reset();
         camera.reset(setup.camera_mode);
         camera.update(0.0f, sim.state(), sim.garage());
         last_pad = ControllerInput{};
@@ -2247,11 +2252,16 @@ struct DriftEnv {
         bool drifting{false};
         float speed_kmh{0.0f};
         float beta_deg{0.0f};
+        float raw_steer{0.0f};
+        float shaped_steer{0.0f};
     };
 
     StepResult step(const SampledAction& act) noexcept {
         const double phi_before = potential(sim);
-        const ControllerInput pad = action_to_controller(act, shift_cooldown, cam_cooldown);
+        const ControllerInput raw_pad = action_to_controller(act, shift_cooldown, cam_cooldown);
+        const ControllerInput pad = shaper.apply(raw_pad);
+        const float raw_steer = static_cast<float>(raw_pad.left_stick_x) / kAxisMax;
+        const float shaped_steer = static_cast<float>(pad.left_stick_x) / kAxisMax;
         last_pad = pad;
         adapter.apply_camera_input(pad, camera);
         ControlInput ctrl = adapter.to_control_input(pad);
@@ -2394,7 +2404,9 @@ struct DriftEnv {
                 end_sc.circling,
                 end_sc.drifting,
                 static_cast<float>(speed * 3.6),
-                static_cast<float>(end_sc.angle_deg)};
+                static_cast<float>(end_sc.angle_deg),
+                raw_steer,
+                shaped_steer};
     }
 };
 
@@ -2573,11 +2585,11 @@ void write_jsonl_meta(std::ofstream& out, const Config& cfg, int n_threads) {
 }
 
 void append_demo_trace_json(std::ostream& out, const PolicyWeights& w, const DriverSetup& setup,
-                            const Garage& g, double dur_s = 30.0) {
+                            const Garage& g, double dur_s = 20.0) {
     Simulation sim(apply_driver_setup(VehicleParams{}, setup), g);
     DriftAiDriver drv(w, setup);
     const int total_ticks = static_cast<int>(std::llround(dur_s * Simulation::kHz));
-    constexpr int kSampleEvery = 40;
+    constexpr int kSampleEvery = 16;  // 240 / 16 = 15 Hz (300 frames for 20 s)
     out << "[";
     bool first = true;
     for (int t = 0; t < total_ticks; ++t) {
@@ -2587,6 +2599,7 @@ void append_demo_trace_json(std::ostream& out, const PolicyWeights& w, const Dri
         const CarState& st = sim.state();
         const DriftScore& sc = sim.score();
         const ControllerInput pad = drv.last_controller();
+        const ControllerInput raw_pad = drv.last_raw_controller();
         const CameraView cv = drv.last_camera_view();
         const VehicleParams& vp = sim.params();
         const double kmh = length(st.vel) * 3.6;
@@ -2600,12 +2613,13 @@ void append_demo_trace_json(std::ostream& out, const PolicyWeights& w, const Dri
         const double mu_cur = surface_grip_at(sim.garage(), st.pos);
         if (!first) out << ",";
         first = false;
-        char buf[1024];
+        char buf[1408];
         std::snprintf(
             buf, sizeof(buf),
             "{\"t\":%.2f,\"x\":%.1f,\"y\":%.1f,\"fl\":%d,\"rmp\":%d,\"yaw\":%.2f,\"kmh\":%.1f,"
             "\"rpm\":%.0f,\"g\":%d,\"bst\":%.2f,\"beta\":%.1f,\"st\":%.2f,\"th\":%.2f,\"br\":%.2f,"
-            "\"hb\":%d,\"rsx\":%.2f,\"rsy\":%.2f,\"ce\":[%.1f,%.1f,%.2f],\"ck\":[%.1f,%.1f,%.2f],"
+            "\"hb\":%d,\"rst\":%.2f,\"rth\":%.2f,\"rbr\":%.2f,\"rhb\":%d,"
+            "\"rsx\":%.2f,\"rsy\":%.2f,\"ce\":[%.1f,%.1f,%.2f],\"ck\":[%.1f,%.1f,%.2f],"
             "\"cfov\":%.2f,\"cyaw\":%.1f,\"czm\":%.2f,\"cm\":\"%s\","
             "\"u\":[%.2f,%.2f,%.2f,%.2f],\"ax\":%.2f,\"ay\":%.2f,\"cmb\":%.0f,"
             "\"tot\":%.0f,\"m\":%.1f,\"dr\":%d,\"cl\":%d,\"ci\":%d,\"zz\":%d,\"fc\":%d,\"vm\":%u,"
@@ -2617,6 +2631,9 @@ void append_demo_trace_json(std::ostream& out, const PolicyWeights& w, const Dri
             static_cast<double>(pad.left_stick_x) / kAxisMax,
             static_cast<double>(pad.right_trigger) / kAxisMax,
             static_cast<double>(pad.left_trigger) / kAxisMax, pad.button_a ? 1 : 0,
+            static_cast<double>(raw_pad.left_stick_x) / kAxisMax,
+            static_cast<double>(raw_pad.right_trigger) / kAxisMax,
+            static_cast<double>(raw_pad.left_trigger) / kAxisMax, raw_pad.button_a ? 1 : 0,
             static_cast<double>(pad.right_stick_x) / kAxisMax,
             static_cast<double>(pad.right_stick_y) / kAxisMax,
             static_cast<double>(cv.eye.x), static_cast<double>(cv.eye.y), static_cast<double>(cv.eye.z),
@@ -2661,6 +2678,11 @@ void print_full_report(const PolicyWeights& w, const DriverSetup& setup, double 
     double sum_zz = 0.0;
     double sum_cells = 0.0;
     double sum_jitr = 0.0;
+    double sum_raw_jitr = 0.0;
+    double sum_th_rms = 0.0;
+    double sum_th_rev = 0.0;
+    double sum_hb_tog = 0.0;
+    double sum_ovl = 0.0;
     int sum_flips = 0;
     int sum_imp = 0;
     for (std::size_t i = 0; i < n_levels; ++i) {
@@ -2671,21 +2693,27 @@ void print_full_report(const PolicyWeights& w, const DriverSetup& setup, double 
         sum_zz += m.zigzag_fraction;
         sum_cells += static_cast<double>(m.unique_cells);
         sum_jitr += m.steer_rms_dt;
+        sum_raw_jitr += m.raw_steer_rms_dt;
+        sum_th_rms += m.throttle_rms_dt;
+        sum_th_rev += m.throttle_reversals_per_s;
+        sum_hb_tog += m.handbrake_toggles_per_s;
+        sum_ovl += m.throttle_brake_overlap_fraction;
         sum_flips += m.rapid_flips;
         sum_imp += m.impacts;
-        std::printf("%-14s %8.0f %7.1f %4.1fx %4.0f%% %4.0f%% %4.0f%% %4.0f%% %4d %6.1f %4.1f° %5d %4d %4d %4d %5.2f\n",
+        std::printf("%-14s %8.0f %7.1f %4.1fx %4.0f%% %4.0f%% %4.0f%% %4.0f%% %4d %6.1f %4.1f° %5d %4d %4d %4d %5.3f\n",
                     level_name(lv), m.total_score, m.points_per_second, m.max_multiplier,
                     m.drift_fraction * 100.0, m.clip_fraction * 100.0, m.circle_fraction * 100.0,
                     m.zigzag_fraction * 100.0, m.rapid_flips, m.mean_speed_ms * 3.6,
                     m.mean_beta_deg, m.unique_cells, m.floors_visited, m.impacts, m.max_gear,
                     m.steer_rms_dt);
     }
-    std::printf("Mean across all %zu courses: %.1f pts/s | circ=%.1f%% | zz=%.1f%% | flips=%d | cells=%.1f | jitr=%.2f | imp=%d\n\n",
-                n_levels, sum_pps / static_cast<double>(n_levels),
-                (sum_circ / static_cast<double>(n_levels)) * 100.0,
-                (sum_zz / static_cast<double>(n_levels)) * 100.0, sum_flips,
-                sum_cells / static_cast<double>(n_levels),
-                sum_jitr / static_cast<double>(n_levels), sum_imp);
+    const double inv_n = 1.0 / static_cast<double>(n_levels);
+    std::printf("Mean across all %zu courses: %.1f pts/s | circ=%.1f%% | zz=%.1f%% | flips=%d | cells=%.1f | jitr=%.3f | imp=%d\n",
+                n_levels, sum_pps * inv_n, sum_circ * inv_n * 100.0, sum_zz * inv_n * 100.0,
+                sum_flips, sum_cells * inv_n, sum_jitr * inv_n, sum_imp);
+    std::printf("Input smoothness: shaped_jitr=%.3f raw_jitr=%.3f | th_rms=%.3f | th_rev=%.2f/s | hb=%.2f/s | overlap=%.0f%%\n\n",
+                sum_jitr * inv_n, sum_raw_jitr * inv_n, sum_th_rms * inv_n,
+                sum_th_rev * inv_n, sum_hb_tog * inv_n, sum_ovl * inv_n * 100.0);
 }
 
 bool parse_args(int argc, char** argv, Config& cfg) {
@@ -2810,6 +2838,10 @@ bool parse_args(int argc, char** argv, Config& cfg) {
             const char* v = need("--caps-steer");
             if (!v) return false;
             cfg.caps_steer = std::atof(v);
+        } else if (a == "--caps-pedal") {
+            const char* v = need("--caps-pedal");
+            if (!v) return false;
+            cfg.caps_pedal = std::atof(v);
         } else if (a == "--ep-seconds") {
             const char* v = need("--ep-seconds");
             if (!v) return false;
@@ -2927,7 +2959,7 @@ bool parse_args(int argc, char** argv, Config& cfg) {
                 "usage: drift_ai_train [--mode tokyo|all|hybrid|skidpad] [--updates N] [--envs N]\n"
                 "  [--horizon N] [--epochs N] [--batch N] [--threads N] [--eval-every N]\n"
                 "  [--pretrain-skidpad N] [--lr F] [--lr-end F] [--lr-max F] [--gamma F] [--ent F]\n"
-                "  [--ent-end F] [--target-kl F] [--caps-steer F] [--ep-seconds S] [--eval-seconds S]\n"
+                "  [--ent-end F] [--target-kl F] [--caps-steer F] [--caps-pedal F] [--ep-seconds S] [--eval-seconds S]\n"
                 "  [--jitter-pos M] [--jitter-yaw RAD] [--init-log-std F] [--critic-warmup N]\n"
                 "  [--allow-shift|--no-shift] [--symmetry|--no-symmetry] [--no-curriculum] [--no-plr]\n"
                 "  [--es-polish] [--es-gens N] [--es-pop N] [--self-test] [--seed N]\n"
@@ -3181,22 +3213,26 @@ int drift_main(int argc, char** argv) {
                 const auto& m = out_metrics[lv];
                 const Level l = static_cast<Level>(lv);
                 if (lv > 0) jsonl_out << ",";
-                char cbuf[320];
+                char cbuf[520];
                 std::snprintf(
                     cbuf, sizeof(cbuf),
                     "{\"idx\":%zu,\"code\":\"%s\",\"name\":\"%s\",\"score\":%.0f,\"pts_s\":%.1f,"
                     "\"mult\":%.1f,\"drift\":%.1f,\"clip\":%.1f,\"circ\":%.1f,\"zz\":%.1f,\"flips\":%d,"
                     "\"kmh\":%.1f,\"beta\":%.1f,\"cells\":%d,\"flrs\":%d,\"fchg\":%d,\"links\":%d,"
-                    "\"imp\":%d,\"gear\":%d,\"jitr\":%.3f}",
+                    "\"imp\":%d,\"gear\":%d,\"jitr\":%.3f,\"raw_jitr\":%.3f,"
+                    "\"th_rms\":%.3f,\"br_rms\":%.3f,\"th_rev\":%.2f,\"hb_tog\":%.2f,\"ped_ovl\":%.4f}",
                     lv, floor_code(l), level_name(l), m.total_score, m.points_per_second,
                     m.max_multiplier, m.drift_fraction * 100.0, m.clip_fraction * 100.0,
                     m.circle_fraction * 100.0, m.zigzag_fraction * 100.0, m.rapid_flips,
                     m.mean_speed_ms * 3.6, m.mean_beta_deg, m.unique_cells, m.floors_visited,
-                    m.floor_changes, m.links, m.impacts, m.max_gear, m.steer_rms_dt);
+                    m.floor_changes, m.links, m.impacts, m.max_gear, m.steer_rms_dt,
+                    m.raw_steer_rms_dt, m.throttle_rms_dt, m.brake_rms_dt,
+                    m.throttle_reversals_per_s, m.handbrake_toggles_per_s,
+                    m.throttle_brake_overlap_fraction);
                 jsonl_out << cbuf;
             }
             jsonl_out << "],\"demo_trace\":";
-            append_demo_trace_json(jsonl_out, w, cfg.setup, eval_garages[0], 45.0);
+            append_demo_trace_json(jsonl_out, w, cfg.setup, eval_garages[0], 20.0);
             jsonl_out << "}\n";
             jsonl_out.flush();
         }
@@ -3218,6 +3254,7 @@ int drift_main(int argc, char** argv) {
             cam.reset(cfg.setup.camera_mode);
             cam.update(0.0f, sim.state(), sim.garage());
             ControllerAdapter adp{};
+            AiInputShaper shaper{};
             ControllerInput pad{};
             ControlInput held{};
             int scd = 0;
@@ -3256,7 +3293,8 @@ int drift_main(int argc, char** argv) {
                         ep_pairs.push_back(mp);
                     }
 
-                    pad = decode_controller_action(y, scd, ccd);
+                    const ControllerInput raw_pad = decode_controller_action(y, scd, ccd);
+                    pad = shaper.apply(raw_pad);
                     adp.apply_camera_input(pad, cam);
                     held = adp.to_control_input(pad);
                     ControlInput first = held;
@@ -3695,22 +3733,26 @@ int drift_main(int argc, char** argv) {
                             const auto& m = em[lv];
                             const Level l = static_cast<Level>(lv);
                             if (lv > 0) jsonl_out << ",";
-                            char cbuf[320];
+                            char cbuf[520];
                             std::snprintf(
                                 cbuf, sizeof(cbuf),
                                 "{\"idx\":%zu,\"code\":\"%s\",\"name\":\"%s\",\"score\":%.0f,\"pts_s\":%.1f,"
                                 "\"mult\":%.1f,\"drift\":%.1f,\"clip\":%.1f,\"circ\":%.1f,\"zz\":%.1f,\"flips\":%d,"
                                 "\"kmh\":%.1f,\"beta\":%.1f,\"cells\":%d,\"flrs\":%d,\"fchg\":%d,\"links\":%d,"
-                                "\"imp\":%d,\"gear\":%d,\"jitr\":%.3f}",
+                                "\"imp\":%d,\"gear\":%d,\"jitr\":%.3f,\"raw_jitr\":%.3f,"
+                                "\"th_rms\":%.3f,\"br_rms\":%.3f,\"th_rev\":%.2f,\"hb_tog\":%.2f,\"ped_ovl\":%.4f}",
                                 lv, floor_code(l), level_name(l), m.total_score, m.points_per_second,
                                 m.max_multiplier, m.drift_fraction * 100.0, m.clip_fraction * 100.0,
                                 m.circle_fraction * 100.0, m.zigzag_fraction * 100.0, m.rapid_flips,
                                 m.mean_speed_ms * 3.6, m.mean_beta_deg, m.unique_cells, m.floors_visited,
-                                m.floor_changes, m.links, m.impacts, m.max_gear, m.steer_rms_dt);
+                                m.floor_changes, m.links, m.impacts, m.max_gear, m.steer_rms_dt,
+                                m.raw_steer_rms_dt, m.throttle_rms_dt, m.brake_rms_dt,
+                                m.throttle_reversals_per_s, m.handbrake_toggles_per_s,
+                                m.throttle_brake_overlap_fraction);
                             jsonl_out << cbuf;
                         }
                         jsonl_out << "],\"demo_trace\":";
-                        append_demo_trace_json(jsonl_out, *w_snap, cfg.setup, eval_garages[0], 45.0);
+                        append_demo_trace_json(jsonl_out, *w_snap, cfg.setup, eval_garages[0], 20.0);
                         jsonl_out << "}\n";
                         jsonl_out.flush();
                     }
@@ -4409,11 +4451,6 @@ int drift_main(int argc, char** argv) {
                                 const SampledAction sa =
                                     sample_action(std_cache, y, env.rng, cfg.allow_shift, cfg.allow_cam_switch);
                                 const double cur_st = std::tanh(static_cast<double>(sa.z[0]));
-                                if (t > 0) {
-                                    const double ds = cur_st - prev_st[loc];
-                                    l_stsq += ds * ds;
-                                }
-                                prev_st[loc] = cur_st;
                                 l_ast += std::abs(cur_st);
                                 l_ath += static_cast<double>(sigmoid_f(sa.z[1]));
                                 l_abr += static_cast<double>(sigmoid_f(sa.z[2]));
@@ -4428,6 +4465,13 @@ int drift_main(int argc, char** argv) {
                                 ppo_act[idx] = ga;
 
                                 const auto sr = env.step(sa);
+                                const double cur_shaped_st =
+                                    static_cast<double>(sr.shaped_steer);
+                                if (t > 0) {
+                                    const double ds = cur_shaped_st - prev_st[loc];
+                                    l_stsq += ds * ds;
+                                }
+                                prev_st[loc] = cur_shaped_st;
                                 buf_rew[idx] = sr.reward;
                                 buf_term[idx] = sr.terminated ? 1u : 0u;
                                 buf_trunc[idx] = sr.truncated ? 1u : 0u;
@@ -5026,14 +5070,14 @@ int drift_main(int argc, char** argv) {
                     const SampledAction act = sample_action(roll_std, y_ptr, env.rng,
                                                             cfg.allow_shift, cfg.allow_cam_switch);
 
-                    const double cur_st = std::tanh(static_cast<double>(act.z[0]));
+                    const auto sr = env.step(act);
+                    const double cur_shaped_st =
+                        static_cast<double>(sr.shaped_steer);
                     if (t > 0) {
-                        const double ds = cur_st - prev_st[j];
+                        const double ds = cur_shaped_st - prev_st[j];
                         t_steer_sq[tu] += ds * ds;
                     }
-                    prev_st[j] = cur_st;
-
-                    const auto sr = env.step(act);
+                    prev_st[j] = cur_shaped_st;
                     buf_act[idx] = act;
                     buf_rew[idx] = sr.reward;
                     buf_term[idx] = sr.terminated ? 1u : 0u;

@@ -75,6 +75,61 @@ struct ControllerAdapter {
 /// Controller sampling interval in 240 Hz physics ticks (8 ticks == 30 Hz gamepad control).
 inline constexpr int kAiControlSubsteps = 8;
 
+/// Tuning for the AI-only 30 Hz human-input shaper. Every value is a physical rate in
+/// normalized controller travel per second (or a dwell/smoothing time in seconds). The shipped
+/// defaults are the UDR-tuned configuration that keeps the pretrained drift skill intact while
+/// removing high-frequency steering/pedal chatter (see docs/ai-input-realism.md).
+struct AiInputShaperConfig {
+    double steer_wind_rate{5.0};    ///< full-lock travel/s when turning further into a steer
+    double steer_return_rate{6.0};  ///< full-lock travel/s returning to centre or countersteering
+    double steer_ema_tau{0.010};    ///< steering low-pass time constant (0 disables)
+    double throttle_on_rate{30.0};  ///< trigger press travel/s (no extra slew at 30 Hz by default)
+    double throttle_off_rate{30.0}; ///< trigger release travel/s
+    double brake_on_rate{30.0};     ///< trigger press travel/s
+    double brake_off_rate{30.0};    ///< trigger release travel/s
+    double pedal_ema_tau{0.035};    ///< trigger low-pass time constant (0 disables)
+    double pedal_deadband{0.04};    ///< ignore raw trigger changes smaller than this
+    double handbrake_min_on{0.0};   ///< minimum handbrake hold after a tap (0 disables)
+    double handbrake_min_off{0.0};  ///< minimum release dwell before re-applying (0 disables)
+    double camera_rate{100.0};      ///< camera stick travel/s (100 = no limiting at 30 Hz)
+    double camera_ema_tau{0.0};     ///< camera stick low-pass time constant (0 disables)
+};
+
+/// Stateful AI-only 30 Hz gamepad shaper shared by training, evaluation, the game driver and
+/// recovery search. It enforces bounded asymmetric steering slew with light EMA smoothing,
+/// trigger deadband/EMA smoothing (and optional pedal slew), optional handbrake minimum on/off
+/// dwell, and optional camera-stick slew/low-pass. Human player input never passes through this
+/// shaper, and `Simulation::shape_input` remains unchanged.
+struct AiInputShaper {
+    AiInputShaper() noexcept { reset(); }
+    explicit AiInputShaper(const AiInputShaperConfig& config) noexcept : config_(config) {
+        reset();
+    }
+
+    void reset() noexcept;
+    ControllerInput apply(const ControllerInput& raw) noexcept;
+
+    const ControllerInput& current() const noexcept { return current_; }
+    const AiInputShaperConfig& config() const noexcept { return config_; }
+
+private:
+    AiInputShaperConfig config_{};
+    ControllerInput current_{};
+    float steer_goal_{0.0f};
+    float steer_out_{0.0f};
+    float throttle_{0.0f};
+    float brake_{0.0f};
+    float pedal_gas_ema_{0.0f};
+    float pedal_brake_ema_{0.0f};
+    float pedal_gas_cmd_{0.0f};
+    float pedal_brake_cmd_{0.0f};
+    float cam_x_{0.0f};
+    float cam_y_{0.0f};
+    bool handbrake_{false};
+    float handbrake_on_elapsed_{0.0f};
+    float handbrake_off_elapsed_{0.0f};
+};
+
 /// High-capacity player-viewpoint MLP dimensions (199,818 params — 256 strict camera+HUD inputs,
 /// 10 legal gamepad outputs including camera rotation, bounded zoom, and camera angle toggle).
 inline constexpr std::size_t kAiObsDim = 256;
@@ -147,8 +202,9 @@ const DriverSetup& pretrained_drift_setup() noexcept;
 class DriftAiDriver {
 public:
     explicit DriftAiDriver(const PolicyWeights& weights = pretrained_drift_policy(),
-                           const DriverSetup& setup = pretrained_drift_setup()) noexcept
-        : weights_(&weights), setup_(setup) {
+                           const DriverSetup& setup = pretrained_drift_setup(),
+                           const AiInputShaperConfig& shaper_config = AiInputShaperConfig{}) noexcept
+        : weights_(&weights), setup_(setup), shaper_(shaper_config) {
         camera_.reset(setup_.camera_mode);
     }
 
@@ -163,8 +219,10 @@ public:
     void reset() noexcept {
         adapter_.reset();
         camera_.reset(setup_.camera_mode);
+        shaper_.reset();
         camera_initialized_ = false;
         last_pad_ = ControllerInput{};
+        last_raw_pad_ = ControllerInput{};
         held_control_ = ControlInput{};
         substep_ = 0;
         shift_cooldown_ = 0;
@@ -187,6 +245,8 @@ public:
     ControllerInput sample_controller(const Simulation& sim, PlayerCamera& external_camera) noexcept;
 
     const ControllerInput& last_controller() const noexcept { return last_pad_; }
+    /// Raw policy decode before the human-input shaper (for raw-vs-shaped telemetry).
+    const ControllerInput& last_raw_controller() const noexcept { return last_raw_pad_; }
     const PlayerCamera& camera() const noexcept { return camera_; }
     PlayerCamera& camera() noexcept { return camera_; }
     CameraView last_camera_view() const noexcept { return last_cam_view_; }
@@ -195,11 +255,13 @@ private:
     const PolicyWeights* weights_{nullptr};
     DriverSetup setup_{};
     ControllerAdapter adapter_{};
+    AiInputShaper shaper_{};
     PlayerCamera camera_{};
     CameraView last_cam_view_{};
     bool camera_initialized_{false};
     bool trans_synced_{false};
     ControllerInput last_pad_{};
+    ControllerInput last_raw_pad_{};
     ControlInput held_control_{};
     int substep_{0};
     int shift_cooldown_{0};
@@ -220,8 +282,14 @@ struct AiEvalMetrics {
     double zigzag_fraction{0.0};    ///< fraction of ticks flagged as straight-line zig-zagging
     double scrape_fraction{0.0};    ///< fraction of ticks in wall/obstacle contact
     double mean_speed_ms{0.0};
-    double mean_beta_deg{0.0};      ///< mean |beta| while drifting
-    double steer_rms_dt{0.0};       ///< RMS 30 Hz steering delta (lower = smoother driving)
+    double mean_beta_deg{0.0};               ///< mean |beta| while drifting
+    double steer_rms_dt{0.0};                ///< RMS 30 Hz shaped steering delta (lower = smoother)
+    double raw_steer_rms_dt{0.0};            ///< RMS 30 Hz raw policy steering delta before shaping
+    double throttle_rms_dt{0.0};             ///< RMS 30 Hz shaped throttle delta
+    double brake_rms_dt{0.0};                ///< RMS 30 Hz shaped brake delta
+    double throttle_reversals_per_s{0.0};    ///< shaped throttle direction reversals per second
+    double handbrake_toggles_per_s{0.0};     ///< shaped handbrake transitions per second
+    double throttle_brake_overlap_fraction{0.0};  ///< fraction of 30 Hz frames with both pedals >5%
     double spatial_span_m{0.0};     ///< bounding-box diagonal of ground covered (m)
     int unique_cells{0};            ///< distinct 10 m x 10 m floor cells traversed
     int floors_visited{1};          ///< distinct tower stories visited during episode

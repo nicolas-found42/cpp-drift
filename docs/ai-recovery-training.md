@@ -14,10 +14,10 @@ validation or the repository's protected perturbed-spawn checks.
    holdout split are evaluated with the same 60 s legal gamepad evaluator used by
    `drift_ai_bench`. The holdout split is never used for candidate selection.
 2. **Capture exact failure snapshots.** A bounded ring of `Simulation + PlayerCamera +
-   ControllerAdapter + controller history` value copies keeps the state immediately before an
-   impact or extended low-speed trap. Copying `RollState` is an exact snapshot: restoring it and
-   replaying the same policy reproduces the next 60 steps bit-for-bit (`exact_snapshot_restore`
-   self-test).
+   ControllerAdapter + AiInputShaper + controller history` value copies keeps the state immediately
+   before an impact or extended low-speed trap. Copying `RollState` is an exact snapshot: restoring
+   it and replaying the same policy reproduces the next 60 steps bit-for-bit
+   (`exact_snapshot_restore` self-test).
 3. **Search legal corrective maneuvers.** Up to 16 candidates per failure try lift-off, braking,
    left/right steering, countersteering, handbrake rotations, reverse-out and brake-transfer
    recoveries. A candidate is rejected the instant it becomes irreversible (new impact, sustained
@@ -60,7 +60,11 @@ requested worker count (default 3); workers sleep/join normally rather than spin
 
 ## Measured reference run (Apple M5 Pro, release build)
 
-Baseline `drift_ai_bench --seconds 60`: 7-course mean `4,110` points, 2 impacts, Roof Deck `0`.
+Historical pre-shaper baseline `drift_ai_bench --seconds 60`: 7-course mean `4,110` points,
+2 impacts, Roof Deck `0`. With the current AI input shaper defaults, `drift_ai_bench --seconds 60`
+reports 7-course mean `3,541`, 2 impacts, mean shaped `steer_rms_dt` `0.089` (see
+[human-like AI inputs](ai-input-realism.md)). The recovery run below was measured before the
+shaper; recovery evaluations now apply the same shaper through `evaluate_policy_headless`.
 Recovery run with the default 49-start dev split and 49-start validation split:
 
 - `30/49` dev starts captured a failure; local search reduced `354` candidate evaluations to

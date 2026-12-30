@@ -127,6 +127,7 @@ Following **CAPS** (*Conditioning for Action Policy Smoothness*, Mysore et al., 
 $$\mathcal{L}_{\text{CAPS}}(\theta) = \lambda_T \, \mathbb{E}\!\left[\lVert \bar{a}_\theta(s_t) - \bar{a}_\theta(s_{t+1}) \rVert_2^2\right] + \lambda_S \, \mathbb{E}\!\left[\lVert \bar{a}_\theta(s_t) - \bar{a}_\theta(\bar{s}_t) \rVert_2^2\right]$$
 where $\bar{a}_\theta(s) = (\tanh y_0, \operatorname{sigmoid} y_1, \operatorname{sigmoid} y_2)$ is the deterministic continuous action mean and $\bar{s}_t \sim \mathcal{N}(s_t, \sigma_s^2 I)$ is a small state perturbation ($\sigma_s \approx 0.02$ in normalized obs space).
 - **Recommended `cpp-drift` starting weights [D]:** $\lambda_T \approx 0.02\text{–}0.05$ on steering (`a_0`) and `0.01` on throttle/brake (`a_1, a_2`), and $\lambda_S \approx 0.01$ (computed on consecutive non-terminal indices `idx` and `idx + 1` in the rollout buffer!). Note that `idx + 1` is already contiguous in `buf_obs` (`drift_ai_train.cpp:1316`) whenever `t + 1 < horizon && !buf_term[idx] && !buf_trunc[idx]`, so CAPS adds `< 15%` backward-pass cost during training and **0 bytes / 0 FLOPs** at runtime!
+- **Implementation note:** CAPS defaults are now `--caps-steer 0.03` and `--caps-pedal 0.010`, and every AI path also passes through the shared 30 Hz `AiInputShaper` plus 15 Hz / 20 s raw-vs-shaped demo traces. See [human-like AI input shaper](ai-input-realism.md) for the tuned runtime shaper, measurements and remaining exclusive-pedal retraining limitation.
 
 ### 2.5 Episodic PBRS Correctness (D15)
 

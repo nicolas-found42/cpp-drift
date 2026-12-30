@@ -192,12 +192,16 @@ void emit_trace_json(const PolicyWeights& policy, const DriverSetup& setup, int 
             "{\"idx\":%d,\"code\":\"%s\",\"name\":\"%s\",\"score\":%.0f,\"pts_s\":%.1f,"
             "\"mult\":%.1f,\"drift\":%.1f,\"clip\":%.1f,\"circ\":%.1f,\"zz\":%.1f,\"flips\":%d,"
             "\"kmh\":%.1f,\"beta\":%.1f,\"cells\":%d,\"flrs\":%d,\"fchg\":%d,\"links\":%d,"
-            "\"imp\":%d,\"gear\":%d,\"jitr\":%.3f}",
+            "\"imp\":%d,\"gear\":%d,\"jitr\":%.3f,\"raw_jitr\":%.3f,"
+            "\"th_rms\":%.3f,\"br_rms\":%.3f,\"th_rev\":%.2f,\"hb_tog\":%.2f,\"ped_ovl\":%.4f}",
             i, floor_code(clv), level_name(clv), m.total_score, m.points_per_second,
             m.max_multiplier, m.drift_fraction * 100.0, m.clip_fraction * 100.0,
             m.circle_fraction * 100.0, m.zigzag_fraction * 100.0, m.rapid_flips,
             m.mean_speed_ms * 3.6, m.mean_beta_deg, m.unique_cells, m.floors_visited,
-            m.floor_changes, m.links, m.impacts, m.max_gear, m.steer_rms_dt);
+            m.floor_changes, m.links, m.impacts, m.max_gear, m.steer_rms_dt,
+            m.raw_steer_rms_dt, m.throttle_rms_dt, m.brake_rms_dt,
+            m.throttle_reversals_per_s, m.handbrake_toggles_per_s,
+            m.throttle_brake_overlap_fraction);
     }
     std::printf("],\"trace\":[");
     Simulation sim(apply_driver_setup(VehicleParams{}, setup), make_garage(lv));
@@ -212,6 +216,7 @@ void emit_trace_json(const PolicyWeights& policy, const DriverSetup& setup, int 
         const CarState& st = sim.state();
         const DriftScore& sc = sim.score();
         const ControllerInput pad = drv.last_controller();
+        const ControllerInput raw_pad = drv.last_raw_controller();
         const CameraView cv = drv.last_camera_view();
         const VehicleParams& vp = sim.params();
         const double v_long = local_velocity(st).x;
@@ -226,7 +231,8 @@ void emit_trace_json(const PolicyWeights& policy, const DriverSetup& setup, int 
         std::printf(
             "{\"t\":%.2f,\"x\":%.1f,\"y\":%.1f,\"fl\":%d,\"rmp\":%d,\"yaw\":%.2f,\"kmh\":%.1f,"
             "\"rpm\":%.0f,\"g\":%d,\"bst\":%.2f,\"beta\":%.1f,\"st\":%.2f,\"th\":%.2f,\"br\":%.2f,"
-            "\"hb\":%d,\"rsx\":%.2f,\"rsy\":%.2f,\"ce\":[%.1f,%.1f,%.2f],\"ck\":[%.1f,%.1f,%.2f],"
+            "\"hb\":%d,\"rst\":%.2f,\"rth\":%.2f,\"rbr\":%.2f,\"rhb\":%d,"
+            "\"rsx\":%.2f,\"rsy\":%.2f,\"ce\":[%.1f,%.1f,%.2f],\"ck\":[%.1f,%.1f,%.2f],"
             "\"cfov\":%.2f,\"cyaw\":%.1f,\"czm\":%.2f,\"cm\":\"%s\","
             "\"u\":[%.2f,%.2f,%.2f,%.2f],\"ax\":%.2f,\"ay\":%.2f,\"cmb\":%.0f,"
             "\"tot\":%.0f,\"m\":%.1f,\"dr\":%d,\"cl\":%d,\"ci\":%d,\"zz\":%d,\"fc\":%d,\"vm\":%u,"
@@ -239,6 +245,9 @@ void emit_trace_json(const PolicyWeights& policy, const DriverSetup& setup, int 
             static_cast<double>(pad.left_stick_x) / 32767.0,
             static_cast<double>(pad.right_trigger) / 32767.0,
             static_cast<double>(pad.left_trigger) / 32767.0, pad.button_a ? 1 : 0,
+            static_cast<double>(raw_pad.left_stick_x) / 32767.0,
+            static_cast<double>(raw_pad.right_trigger) / 32767.0,
+            static_cast<double>(raw_pad.left_trigger) / 32767.0, raw_pad.button_a ? 1 : 0,
             static_cast<double>(pad.right_stick_x) / 32767.0,
             static_cast<double>(pad.right_stick_y) / 32767.0,
             static_cast<double>(cv.eye.x), static_cast<double>(cv.eye.y), static_cast<double>(cv.eye.z),
@@ -288,7 +297,8 @@ void emit_telemetry_csv(const PolicyWeights& policy, const DriverSetup& setup, i
         "sa_fl_deg,sa_fr_deg,sa_rl_deg,sa_rr_deg,sr_fl,sr_fr,sr_rl,sr_rr,"
         "defl_fl_mm,defl_fr_mm,defl_rl_mm,defl_rr_mm,mu_fl,mu_fr,mu_rl,mu_rr,"
         "combo,total,mult,drifting,pillar_clip,circling,zigzagging,stale_heat,zigzag_heat,"
-        "idle_grace,rapid_flips,floor_changes,links\n");
+        "idle_grace,rapid_flips,floor_changes,links,raw_stick_x,raw_throttle,raw_brake,"
+        "raw_handbrake\n");
 
     for (int t = 0; t < total_ticks; ++t) {
         const ControlInput in = drv.next_control(sim);
@@ -297,6 +307,7 @@ void emit_telemetry_csv(const PolicyWeights& policy, const DriverSetup& setup, i
         const CarState& st = sim.state();
         const DriftScore& sc = sim.score();
         const ControllerInput pad = drv.last_controller();
+        const ControllerInput raw_pad = drv.last_raw_controller();
         const VehicleParams& vp = sim.params();
         const Vec2 vl = local_velocity(st);
         const double rear_v = 0.5 * (st.wheel_omega[RL] + st.wheel_omega[RR]) * vp.wheel_radius;
@@ -317,7 +328,8 @@ void emit_telemetry_csv(const PolicyWeights& policy, const DriverSetup& setup, i
             "%.3f,%.3f,%.3f,%.3f,%.1f,%.1f,%.1f,%.1f,"
             "%.2f,%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%.3f,"
             "%.2f,%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%.3f,"
-            "%.1f,%.1f,%.1f,%d,%d,%d,%d,%.3f,%.3f,%.3f,%d,%d,%d\n",
+            "%.1f,%.1f,%.1f,%d,%d,%d,%d,%.3f,%.3f,%.3f,%d,%d,%d,"
+            "%.3f,%.3f,%.3f,%d\n",
             static_cast<double>(t) * Simulation::kDt, st.pos.x, st.pos.y, st.pos_z,
             st.floor_index, st.ramp_index, st.yaw * kRad2Deg, length(st.vel) * 3.6, vl.x, vl.y,
             body_slip_angle(st) * kRad2Deg, st.yaw_rate, st.engine_rpm, st.clutch_rpm,
@@ -336,10 +348,13 @@ void emit_telemetry_csv(const PolicyWeights& policy, const DriverSetup& setup, i
             mu_w[FR], mu_w[RL], mu_w[RR], sc.combo, sc.total, sc.multiplier, sc.drifting ? 1 : 0,
             sc.near_pillar ? 1 : 0, sc.circling ? 1 : 0, sc.zigzagging ? 1 : 0, sc.stale_heat,
             sc.zigzag_heat, std::clamp(sc.idle_time / grace_d, 0.0, 1.0), sc.rapid_flips,
-            sc.floor_changes, sc.links);
+            sc.floor_changes, sc.links,
+            static_cast<double>(raw_pad.left_stick_x) / 32767.0,
+            static_cast<double>(raw_pad.right_trigger) / 32767.0,
+            static_cast<double>(raw_pad.left_trigger) / 32767.0, raw_pad.button_a ? 1 : 0);
     }
     std::fclose(fp);
-    std::printf("Wrote 71-channel telemetry CSV (%d Hz, %.0fs) to %s\n",
+    std::printf("Wrote 75-channel telemetry CSV (%d Hz, %.0fs) to %s\n",
                 sim_hz / step_every, seconds, path);
 }
 
@@ -402,7 +417,8 @@ int main(int argc, char** argv) {
     if (csv) {
         std::printf("policy,course,seconds,score,points_per_s,max_mult,drift_pct,clip_pct,"
                     "circle_pct,zigzag_pct,rapid_flips,mean_kmh,mean_beta_deg,cells,span_m,"
-                    "floors,links,impacts,shifts,max_gear\n");
+                    "floors,links,impacts,shifts,max_gear,jitr,raw_jitr,th_rms,br_rms,th_rev,hb_tog,"
+                    "ped_ovl\n");
     } else {
         const double infer_us = measure_inference_us(policy, setup);
         std::printf("RX-7 Drift AI Headless Benchmark (%.0fs, 30 Hz player-camera gamepad [%s, %s, %s, %s], %zu params, "
@@ -410,15 +426,21 @@ int main(int argc, char** argv) {
                     seconds, camera_mode_name(setup.camera_mode), diff_name(setup.diff_type),
                     engine_map_name(setup.engine_map),
                     setup.manual_transmission ? "MANUAL" : "AUTO", kAiParamCount, infer_us);
-        std::printf("%-14s %8s %7s %5s %5s %5s %5s %5s %5s %6s %6s %5s %4s %4s %4s\n", "COURSE",
+        std::printf("%-14s %8s %7s %5s %5s %5s %5s %5s %5s %6s %6s %5s %4s %4s %4s %5s\n", "COURSE",
                     "SCORE", "PTS/S", "MULT", "DRIFT", "CLIP", "CIRC", "ZZ", "FLIPS", "KM/H",
-                    "BETA", "CELLS", "FLRS", "IMP", "GEAR");
+                    "BETA", "CELLS", "FLRS", "IMP", "GEAR", "JITR");
     }
 
     double sum_pps = 0.0;
     double sum_circ = 0.0;
     double sum_zz = 0.0;
     double sum_cells = 0.0;
+    double sum_jitr = 0.0;
+    double sum_raw_jitr = 0.0;
+    double sum_th_rms = 0.0;
+    double sum_th_rev = 0.0;
+    double sum_hb_tog = 0.0;
+    double sum_ovl = 0.0;
     int total_flips = 0;
     int total_impacts = 0;
     for (std::size_t i = 0; i < n_levels; ++i) {
@@ -429,32 +451,43 @@ int main(int argc, char** argv) {
         sum_circ += m.circle_fraction;
         sum_zz += m.zigzag_fraction;
         sum_cells += static_cast<double>(m.unique_cells);
+        sum_jitr += m.steer_rms_dt;
+        sum_raw_jitr += m.raw_steer_rms_dt;
+        sum_th_rms += m.throttle_rms_dt;
+        sum_th_rev += m.throttle_reversals_per_s;
+        sum_hb_tog += m.handbrake_toggles_per_s;
+        sum_ovl += m.throttle_brake_overlap_fraction;
         total_flips += m.rapid_flips;
         total_impacts += m.impacts;
         if (csv) {
-            std::printf("trained,%s,%.1f,%.1f,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%.1f,%.1f,%d,%.1f,%d,%d,%d,%d,%d\n",
+            std::printf("trained,%s,%.1f,%.1f,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%.1f,%.1f,%d,%.1f,%d,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%.2f,%.2f,%.4f\n",
                         level_name(lv), seconds, m.total_score, m.points_per_second,
                         m.max_multiplier, m.drift_fraction * 100.0, m.clip_fraction * 100.0,
                         m.circle_fraction * 100.0, m.zigzag_fraction * 100.0, m.rapid_flips,
                         m.mean_speed_ms * 3.6, m.mean_beta_deg, m.unique_cells, m.spatial_span_m,
-                        m.floors_visited, m.links, m.impacts, m.shifts, m.max_gear);
+                        m.floors_visited, m.links, m.impacts, m.shifts, m.max_gear,
+                        m.steer_rms_dt, m.raw_steer_rms_dt, m.throttle_rms_dt, m.brake_rms_dt,
+                        m.throttle_reversals_per_s, m.handbrake_toggles_per_s,
+                        m.throttle_brake_overlap_fraction);
         } else {
-            std::printf("%-14s %8.0f %7.1f %4.1fx %4.0f%% %4.0f%% %4.0f%% %4.0f%% %5d %6.1f %5.1f° %5d %4d %4d %4d\n",
+            std::printf("%-14s %8.0f %7.1f %4.1fx %4.0f%% %4.0f%% %4.0f%% %4.0f%% %5d %6.1f %5.1f° %5d %4d %4d %4d %5.3f\n",
                         level_name(lv), m.total_score, m.points_per_second, m.max_multiplier,
                         m.drift_fraction * 100.0, m.clip_fraction * 100.0,
                         m.circle_fraction * 100.0, m.zigzag_fraction * 100.0, m.rapid_flips,
                         m.mean_speed_ms * 3.6, m.mean_beta_deg, m.unique_cells, m.floors_visited,
-                        m.impacts, m.max_gear);
+                        m.impacts, m.max_gear, m.steer_rms_dt);
         }
     }
     if (!csv) {
+        const double inv_n = 1.0 / static_cast<double>(n_levels);
         std::printf("-----------------------------------------------------------------------------------------------------------\n");
         std::printf("%-14s %8.0f %7.1f   circ: %.1f%%   zz: %.1f%%   flips: %d   cells: %.1f   impacts: %d\n",
-                    "7-COURSE MEAN", sum_pps / static_cast<double>(n_levels) * seconds,
-                    sum_pps / static_cast<double>(n_levels),
-                    (sum_circ / static_cast<double>(n_levels)) * 100.0,
-                    (sum_zz / static_cast<double>(n_levels)) * 100.0, total_flips,
-                    sum_cells / static_cast<double>(n_levels), total_impacts);
+                    "7-COURSE MEAN", sum_pps * inv_n * seconds, sum_pps * inv_n,
+                    sum_circ * inv_n * 100.0, sum_zz * inv_n * 100.0, total_flips,
+                    sum_cells * inv_n, total_impacts);
+        std::printf("INPUT SMOOTHNESS: jitr=%.3f raw=%.3f | th_rms=%.3f | th_rev=%.2f/s | hb=%.2f/s | overlap=%.0f%%\n",
+                    sum_jitr * inv_n, sum_raw_jitr * inv_n, sum_th_rms * inv_n,
+                    sum_th_rev * inv_n, sum_hb_tog * inv_n, sum_ovl * inv_n * 100.0);
     }
 
     if (show_baseline) {
