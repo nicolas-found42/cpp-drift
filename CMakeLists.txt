@@ -130,6 +130,8 @@ if(DRIFT_BUILD_TESTS)
     endif()
     add_executable(drift_ai_train ${DRIFT_AI_TRAIN_SOURCES})
     target_link_libraries(drift_ai_train PRIVATE drift_physics)
+    add_test(NAME ai.trainer_self_test COMMAND drift_ai_train --self-test)
+    set_tests_properties(ai.trainer_self_test PROPERTIES LABELS ai TIMEOUT 120)
     if(APPLE)
         target_link_libraries(drift_ai_train PRIVATE "-framework Accelerate")
         target_compile_definitions(drift_ai_train PRIVATE DRIFT_HAS_ACCELERATE=1 ACCELERATE_NEW_LAPACK=1)
@@ -143,6 +145,12 @@ if(DRIFT_BUILD_TESTS)
     add_executable(drift_ai_bench tools/drift_ai_bench.cpp)
     target_link_libraries(drift_ai_bench PRIVATE drift_physics)
     drift_strict(drift_ai_bench)
+
+    add_executable(drift_ai_recover tools/drift_ai_recover.cpp)
+    target_link_libraries(drift_ai_recover PRIVATE drift_physics)
+    drift_strict(drift_ai_recover)
+    add_test(NAME ai.recovery_self_test COMMAND drift_ai_recover --self-test)
+    set_tests_properties(ai.recovery_self_test PROPERTIES LABELS ai TIMEOUT 120)
 
     # Register the same case IDs the test binary accepts. Track edits to existing
     # source files so adding or renaming a case updates CTest on the next build.

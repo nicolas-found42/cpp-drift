@@ -1558,6 +1558,8 @@ struct alignas(16) AdamWParamsHost {
 }  // namespace
 
 struct MetalTrainer::Impl {
+    MetalTrainMode mode{MetalTrainMode::Both};
+    std::size_t allocated_bytes{0};
     id<MTLDevice> dev{nil};
     id<MTLCommandQueue> infer_q{nil};
     id<MTLCommandQueue> learn_q{nil};
@@ -2336,10 +2338,11 @@ bool MetalTrainer::is_supported() noexcept {
 }
 
 bool MetalTrainer::init(int max_half_envs, int max_ppo_steps, int max_batch_size,
-                        int replay_capacity, std::uint64_t seed) {
+                        int replay_capacity, std::uint64_t seed, MetalTrainMode mode) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) return false;
+        const NSUInteger bytes_before = dev.currentAllocatedSize;
         MTLCompileOptions* opts = [MTLCompileOptions new];
         if (@available(macOS 26.0, *)) {
             opts.languageVersion = MTLLanguageVersion4_0;
@@ -2356,6 +2359,7 @@ bool MetalTrainer::init(int max_half_envs, int max_ppo_steps, int max_batch_size
         }
 
         auto impl = std::make_unique<Impl>();
+        impl->mode = mode;
         impl->dev = dev;
         impl->dev_name = dev.name ? std::string(dev.name.UTF8String) : "Apple GPU";
         impl->infer_q = [dev newCommandQueue];
@@ -2431,17 +2435,25 @@ bool MetalTrainer::init(int max_half_envs, int max_ppo_steps, int max_batch_size
         impl->inf_b3 = [dev newBufferWithLength:impl->a_b3.f32.length options:MTLResourceStorageModeShared];
         impl->gnorm_sq = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
 
-        // Critics (Track A PPO + Track B FastSAC Q1/Q2 + Targets)
-        impl->ppo_c.alloc(dev, true);
-        impl->ppo_c.init_weights(impl->rng, kCritObsDim);
-        impl->q1.alloc(dev, true);
-        impl->q2.alloc(dev, true);
-        impl->qt1.alloc(dev, false);
-        impl->qt2.alloc(dev, false);
-        impl->q1.init_weights(impl->rng, kCritObsDim + kActOut);
-        impl->q2.init_weights(impl->rng, kCritObsDim + kActOut);
-        impl->qt1.copy_from(impl->q1);
-        impl->qt2.copy_from(impl->q2);
+        const bool need_ppo = (mode != MetalTrainMode::FastSac);
+        const bool need_sac = (mode != MetalTrainMode::Ppo);
+
+        // Mode-specific critics: an on-policy PPO run never allocates FastSAC's twin Q critics
+        // or targets, while a FastSAC run never allocates the unused PPO critic.
+        if (need_ppo) {
+            impl->ppo_c.alloc(dev, true);
+            impl->ppo_c.init_weights(impl->rng, kCritObsDim);
+        }
+        if (need_sac) {
+            impl->q1.alloc(dev, true);
+            impl->q2.alloc(dev, true);
+            impl->qt1.alloc(dev, false);
+            impl->qt2.alloc(dev, false);
+            impl->q1.init_weights(impl->rng, kCritObsDim + kActOut);
+            impl->q2.init_weights(impl->rng, kCritObsDim + kActOut);
+            impl->qt1.copy_from(impl->q1);
+            impl->qt2.copy_from(impl->q2);
+        }
 
         // Double-buffered rollout inference slots
         impl->max_half_envs_pad = ((std::max(64, max_half_envs) + 63) / 64) * 64;
@@ -2461,49 +2473,57 @@ bool MetalTrainer::init(int max_half_envs, int max_ppo_steps, int max_batch_size
         const std::size_t mb = static_cast<std::size_t>(impl->max_batch);
         impl->act_sc.alloc(dev, mb, true);
         impl->c1_sc.alloc(dev, mb);
-        impl->c2_sc.alloc(dev, mb);
+        if (need_sac) impl->c2_sc.alloc(dev, mb);
         impl->b_obs_bf16 = [dev newBufferWithLength:mb * kObsDim * 2 options:MTLResourceStorageModePrivate];
-        impl->b_nobs_bf16 = [dev newBufferWithLength:mb * kObsDim * 2 options:MTLResourceStorageModePrivate];
+        if (need_sac) {
+            impl->b_nobs_bf16 = [dev newBufferWithLength:mb * kObsDim * 2 options:MTLResourceStorageModePrivate];
+            impl->b_ncrit_bf16 = [dev newBufferWithLength:mb * kCritInPad * 2 options:MTLResourceStorageModePrivate];
+        }
         impl->b_crit_bf16 = [dev newBufferWithLength:mb * kCritInPad * 2 options:MTLResourceStorageModePrivate];
-        impl->b_ncrit_bf16 = [dev newBufferWithLength:mb * kCritInPad * 2 options:MTLResourceStorageModePrivate];
-        impl->b_ppo_act = [dev newBufferWithLength:mb * sizeof(GpuPpoAction) options:MTLResourceStorageModePrivate];
-        impl->b_ppo_adv = [dev newBufferWithLength:mb * sizeof(float) options:MTLResourceStorageModePrivate];
-        impl->b_ppo_ret = [dev newBufferWithLength:mb * sizeof(float) options:MTLResourceStorageModePrivate];
-        impl->b_ppo_ny = [dev newBufferWithLength:mb * kActOut * sizeof(float) options:MTLResourceStorageModePrivate];
-        impl->b_ppo_flags = [dev newBufferWithLength:mb options:MTLResourceStorageModePrivate];
-        impl->b_row_stats = [dev newBufferWithLength:mb * 10 * sizeof(float) options:MTLResourceStorageModePrivate];
+        if (need_ppo) {
+            impl->b_ppo_act = [dev newBufferWithLength:mb * sizeof(GpuPpoAction) options:MTLResourceStorageModePrivate];
+            impl->b_ppo_adv = [dev newBufferWithLength:mb * sizeof(float) options:MTLResourceStorageModePrivate];
+            impl->b_ppo_ret = [dev newBufferWithLength:mb * sizeof(float) options:MTLResourceStorageModePrivate];
+            impl->b_ppo_ny = [dev newBufferWithLength:mb * kActOut * sizeof(float) options:MTLResourceStorageModePrivate];
+            impl->b_ppo_flags = [dev newBufferWithLength:mb options:MTLResourceStorageModePrivate];
+            impl->b_row_stats = [dev newBufferWithLength:mb * 10 * sizeof(float) options:MTLResourceStorageModePrivate];
+        }
         impl->b_red_stats = [dev newBufferWithLength:16 * sizeof(float) options:MTLResourceStorageModeShared];
-        impl->b_sac_rew = [dev newBufferWithLength:mb * sizeof(float) options:MTLResourceStorageModePrivate];
-        impl->b_sac_gnd = [dev newBufferWithLength:mb * sizeof(float) options:MTLResourceStorageModePrivate];
-        impl->b_sac_prev_act = [dev newBufferWithLength:mb * 5 * sizeof(float) options:MTLResourceStorageModePrivate];
-        impl->b_sac_samp_cur = [dev newBufferWithLength:mb * 18 * sizeof(float) options:MTLResourceStorageModePrivate];
-        impl->b_sac_samp_nxt = [dev newBufferWithLength:mb * 18 * sizeof(float) options:MTLResourceStorageModePrivate];
-        impl->b_sac_q1_sym = [dev newBufferWithLength:mb * sizeof(float) options:MTLResourceStorageModePrivate];
-        impl->b_sac_q2_sym = [dev newBufferWithLength:mb * sizeof(float) options:MTLResourceStorageModePrivate];
-        impl->b_sac_closs = [dev newBufferWithLength:mb * 2 * sizeof(float) options:MTLResourceStorageModePrivate];
-        impl->b_sac_astats = [dev newBufferWithLength:mb * 7 * sizeof(float) options:MTLResourceStorageModePrivate];
+        if (need_sac) {
+            impl->b_sac_rew = [dev newBufferWithLength:mb * sizeof(float) options:MTLResourceStorageModePrivate];
+            impl->b_sac_gnd = [dev newBufferWithLength:mb * sizeof(float) options:MTLResourceStorageModePrivate];
+            impl->b_sac_prev_act = [dev newBufferWithLength:mb * 5 * sizeof(float) options:MTLResourceStorageModePrivate];
+            impl->b_sac_samp_cur = [dev newBufferWithLength:mb * 18 * sizeof(float) options:MTLResourceStorageModePrivate];
+            impl->b_sac_samp_nxt = [dev newBufferWithLength:mb * 18 * sizeof(float) options:MTLResourceStorageModePrivate];
+            impl->b_sac_q1_sym = [dev newBufferWithLength:mb * sizeof(float) options:MTLResourceStorageModePrivate];
+            impl->b_sac_q2_sym = [dev newBufferWithLength:mb * sizeof(float) options:MTLResourceStorageModePrivate];
+            impl->b_sac_closs = [dev newBufferWithLength:mb * 2 * sizeof(float) options:MTLResourceStorageModePrivate];
+            impl->b_sac_astats = [dev newBufferWithLength:mb * 7 * sizeof(float) options:MTLResourceStorageModePrivate];
+        }
 
         // Track A double-buffered shared PPO rollout buffers (Slot 0 & Slot 1, compact 64-dim priv!)
         impl->max_ppo_steps = std::max(256, max_ppo_steps);
         const std::size_t ps_n = static_cast<std::size_t>(impl->max_ppo_steps);
-        for (int s = 0; s < 2; ++s) {
-            impl->ppo_obs[s] = [dev newBufferWithLength:ps_n * kObsDim * sizeof(float) options:MTLResourceStorageModeShared];
-            impl->ppo_priv[s] = [dev newBufferWithLength:ps_n * kPrivDim * sizeof(float) options:MTLResourceStorageModeShared];
-            impl->ppo_old_y[s] = [dev newBufferWithLength:ps_n * kActOut * sizeof(float) options:MTLResourceStorageModeShared];
-            impl->ppo_act[s] = [dev newBufferWithLength:ps_n * sizeof(GpuPpoAction) options:MTLResourceStorageModeShared];
-            impl->ppo_adv[s] = [dev newBufferWithLength:ps_n * sizeof(float) options:MTLResourceStorageModeShared];
-            impl->ppo_ret[s] = [dev newBufferWithLength:ps_n * sizeof(float) options:MTLResourceStorageModeShared];
-            impl->ppo_next_valid[s] = [dev newBufferWithLength:ps_n options:MTLResourceStorageModeShared];
-        }
-        impl->ppo_perm = [dev newBufferWithLength:ps_n * 4u * sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
+        if (need_ppo) {
+            for (int s = 0; s < 2; ++s) {
+                impl->ppo_obs[s] = [dev newBufferWithLength:ps_n * kObsDim * sizeof(float) options:MTLResourceStorageModeShared];
+                impl->ppo_priv[s] = [dev newBufferWithLength:ps_n * kPrivDim * sizeof(float) options:MTLResourceStorageModeShared];
+                impl->ppo_old_y[s] = [dev newBufferWithLength:ps_n * kActOut * sizeof(float) options:MTLResourceStorageModeShared];
+                impl->ppo_act[s] = [dev newBufferWithLength:ps_n * sizeof(GpuPpoAction) options:MTLResourceStorageModeShared];
+                impl->ppo_adv[s] = [dev newBufferWithLength:ps_n * sizeof(float) options:MTLResourceStorageModeShared];
+                impl->ppo_ret[s] = [dev newBufferWithLength:ps_n * sizeof(float) options:MTLResourceStorageModeShared];
+                impl->ppo_next_valid[s] = [dev newBufferWithLength:ps_n options:MTLResourceStorageModeShared];
+            }
+            impl->ppo_perm = [dev newBufferWithLength:ps_n * 4u * sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
 
-        impl->eval_o_raw = [dev newBufferWithLength:mb * kObsDim * sizeof(float) options:MTLResourceStorageModeShared];
-        impl->eval_p_raw = [dev newBufferWithLength:mb * kPrivDim * sizeof(float) options:MTLResourceStorageModeShared];
-        impl->eval_c_bf16 = [dev newBufferWithLength:mb * kCritInPad * 2 options:MTLResourceStorageModePrivate];
-        impl->eval_c_out = [dev newBufferWithLength:std::max(ps_n, mb) * sizeof(float) options:MTLResourceStorageModeShared];
+            impl->eval_o_raw = [dev newBufferWithLength:mb * kObsDim * sizeof(float) options:MTLResourceStorageModeShared];
+            impl->eval_p_raw = [dev newBufferWithLength:mb * kPrivDim * sizeof(float) options:MTLResourceStorageModeShared];
+            impl->eval_c_bf16 = [dev newBufferWithLength:mb * kCritInPad * 2 options:MTLResourceStorageModePrivate];
+            impl->eval_c_out = [dev newBufferWithLength:std::max(ps_n, mb) * sizeof(float) options:MTLResourceStorageModeShared];
+        }
 
         // Track B zero-copy unified-memory BF16 Replay Ring Buffer (compact 64-dim priv!)
-        impl->replay_cap = std::max(0, replay_capacity);
+        impl->replay_cap = need_sac ? std::max(0, replay_capacity) : 0;
         if (impl->replay_cap > 0) {
             const std::size_t rc = static_cast<std::size_t>(impl->replay_cap);
             impl->rb_obs = [dev newBufferWithLength:rc * kObsDim * 2 options:MTLResourceStorageModeShared];
@@ -2515,6 +2535,7 @@ bool MetalTrainer::init(int max_half_envs, int max_ppo_steps, int max_batch_size
             impl->rb_gnd = [dev newBufferWithLength:rc * sizeof(float) options:MTLResourceStorageModeShared];
         }
 
+        impl->allocated_bytes = static_cast<std::size_t>(dev.currentAllocatedSize - bytes_before);
         impl_ = std::move(impl);
         return true;
     }
@@ -2522,6 +2543,14 @@ bool MetalTrainer::init(int max_half_envs, int max_ppo_steps, int max_batch_size
 
 const char* MetalTrainer::device_name() const noexcept {
     return impl_ ? impl_->dev_name.c_str() : "none";
+}
+
+std::size_t MetalTrainer::allocated_bytes() const noexcept {
+    return impl_ ? impl_->allocated_bytes : 0u;
+}
+
+MetalTrainMode MetalTrainer::mode() const noexcept {
+    return impl_ ? impl_->mode : MetalTrainMode::Both;
 }
 
 void MetalTrainer::upload_actor(const PolicyWeights& w, const std::array<float, kContActs>& log_std) {
@@ -2589,11 +2618,15 @@ void MetalTrainer::reset_actor_optimizer() {
 void MetalTrainer::reset_critics(std::uint64_t seed) {
     if (!impl_) return;
     FastRng64 r(seed);
-    impl_->ppo_c.init_weights(r, kCritObsDim);
-    impl_->q1.init_weights(r, kCritObsDim + kActOut);
-    impl_->q2.init_weights(r, kCritObsDim + kActOut);
-    impl_->qt1.copy_from(impl_->q1);
-    impl_->qt2.copy_from(impl_->q2);
+    if (impl_->mode != MetalTrainMode::FastSac) {
+        impl_->ppo_c.init_weights(r, kCritObsDim);
+    }
+    if (impl_->mode != MetalTrainMode::Ppo) {
+        impl_->q1.init_weights(r, kCritObsDim + kActOut);
+        impl_->q2.init_weights(r, kCritObsDim + kActOut);
+        impl_->qt1.copy_from(impl_->q1);
+        impl_->qt2.copy_from(impl_->q2);
+    }
 }
 
 void MetalTrainer::upload_obs_norm(const float* mean_256, const float* inv_std_256) {
