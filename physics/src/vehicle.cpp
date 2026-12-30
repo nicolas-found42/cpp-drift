@@ -506,7 +506,7 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
             v_wheel[w] = v_body;
         }
         const TireParams& tp = (w < 2) ? p.tire_front : p.tire_rear;
-        tire_prep[w] = prepare_tire_wheel_inline(s.load[w], tp, grip[w]);
+        tire_prep[w] = prepare_tire_wheel(s.load[w], tp, grip[w]);
         // Exact-exponential stretched-string lateral deflection (Bernard & Clover SAE 950311).
         const double sigma_y = std::max(tp.relax_length_y, 1e-3);
         const double v_low = std::max(tp.v_low, 1e-3);
@@ -526,7 +526,7 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
             slip0.kappa = (s.wheel_omega[w] * p.wheel_radius - v_wheel[w].x) / v_eff;
         }
         slip0.tan_alpha = relaxed_tan_alpha[w];
-        const double kx = compute_tire_kx_secant_prepared_inline(slip0, tire_prep[w]);
+        const double kx = compute_tire_kx_secant_prepared(slip0, tire_prep[w]);
         contact[w] = {kx, v_wheel[w].x, slip0.denom};
     }
 
@@ -708,7 +708,7 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
             slip.kappa = (s.wheel_omega[w] * p.wheel_radius - v_wheel[w].x) / slip.denom;
         }
         slip.tan_alpha = relaxed_tan_alpha[w];
-        TireForce f = compute_tire_force_prepared_inline(slip, tire_prep[w]);
+        TireForce f = compute_tire_force_prepared(slip, tire_prep[w]);
         // Load-scaled low-speed carcass damping fades cleanly to zero above 2 m/s (or sliding
         // sideways above 1.5 m/s) so creeping standstill decays monotonically without ringing.
         const double damp_vx = 1.0 - clamp01(std::abs(v_wheel[w].x) / 2.0);

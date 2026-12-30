@@ -2293,7 +2293,7 @@ void fill_gpu_sim_config(GpuSimConfig& out, const GpuSimInitConfig& in) noexcept
         dst.mu_long_scale = static_cast<float>(src.mu_long_scale);
         dst.shape_c = static_cast<float>(src.shape_c);
         dst.shape_e = static_cast<float>(src.shape_e);
-        dst.magic_b = static_cast<float>(magic_b_fast(src));
+        dst.magic_b = static_cast<float>(magic_b(src));
         dst.kappa_peak = static_cast<float>(src.kappa_peak);
         dst.tan_alpha_peak = static_cast<float>(src.tan_alpha_peak);
         dst.nominal_load = static_cast<float>(src.nominal_load);

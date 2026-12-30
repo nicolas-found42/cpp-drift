@@ -44,10 +44,6 @@ function(drift_strict target)
     if(APPLE AND CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
         target_compile_options(${target} PRIVATE "$<$<CONFIG:Release>:-mcpu=${DRIFT_APPLE_CPU}>")
     endif()
-    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT EMSCRIPTEN AND NOT WIN32)
-        target_compile_options(${target} PRIVATE "$<$<CONFIG:Release>:-flto=thin>")
-        target_link_options(${target} PRIVATE "$<$<CONFIG:Release>:-flto=thin>")
-    endif()
     # Property form (not cxx_std_26 compile features, which older CMake does not list).
     set_target_properties(${target} PROPERTIES
         CXX_STANDARD 26 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
