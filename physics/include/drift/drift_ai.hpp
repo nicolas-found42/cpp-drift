@@ -124,6 +124,8 @@ private:
     float pedal_brake_ema_{0.0f};
     float pedal_gas_cmd_{0.0f};
     float pedal_brake_cmd_{0.0f};
+    float cam_goal_x_{0.0f};
+    float cam_goal_y_{0.0f};
     float cam_x_{0.0f};
     float cam_y_{0.0f};
     bool handbrake_{false};

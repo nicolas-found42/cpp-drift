@@ -1060,6 +1060,8 @@ void AiInputShaper::reset() noexcept {
     pedal_brake_ema_ = 0.0f;
     pedal_gas_cmd_ = 0.0f;
     pedal_brake_cmd_ = 0.0f;
+    cam_goal_x_ = 0.0f;
+    cam_goal_y_ = 0.0f;
     cam_x_ = 0.0f;
     cam_y_ = 0.0f;
     handbrake_ = false;
@@ -1156,17 +1158,24 @@ ControllerInput AiInputShaper::apply(const ControllerInput& raw) noexcept {
         handbrake_off_elapsed_ = std::min(handbrake_off_elapsed_ + kDt, 10.0f);
     }
 
-    // Camera look stick: bounded slew plus a light low-pass so the view does not twitch.
+    // Camera look stick: bounded slew targets plus a light low-pass on those targets so the view
+    // does not twitch. Keep slew and EMA state separate (as in steering) so enabling slew does not
+    // make the EMA filter the raw input or bypass the rate bound.
     const float raw_cam_x =
         safe_clamp(static_cast<double>(raw.right_stick_x) / kAxisMax, -1.0, 1.0);
     const float raw_cam_y =
         safe_clamp(static_cast<double>(raw.right_stick_y) / kAxisMax, -1.0, 1.0);
     const float cam_step = rate_delta(config_.camera_rate);
-    cam_x_ = approach_with_rates(cam_x_, raw_cam_x, cam_step, cam_step);
-    cam_y_ = approach_with_rates(cam_y_, raw_cam_y, cam_step, cam_step);
+    cam_goal_x_ = approach_with_rates(cam_goal_x_, raw_cam_x, cam_step, cam_step);
+    cam_goal_y_ = approach_with_rates(cam_goal_y_, raw_cam_y, cam_step, cam_step);
+    cam_goal_x_ = std::clamp(cam_goal_x_, -1.0f, 1.0f);
+    cam_goal_y_ = std::clamp(cam_goal_y_, -1.0f, 1.0f);
     if (config_.camera_ema_alpha > 0.0f) {
-        cam_x_ += config_.camera_ema_alpha * (raw_cam_x - cam_x_);
-        cam_y_ += config_.camera_ema_alpha * (raw_cam_y - cam_y_);
+        cam_x_ += config_.camera_ema_alpha * (cam_goal_x_ - cam_x_);
+        cam_y_ += config_.camera_ema_alpha * (cam_goal_y_ - cam_y_);
+    } else {
+        cam_x_ = cam_goal_x_;
+        cam_y_ = cam_goal_y_;
     }
     cam_x_ = std::clamp(cam_x_, -1.0f, 1.0f);
     cam_y_ = std::clamp(cam_y_, -1.0f, 1.0f);

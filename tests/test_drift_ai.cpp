@@ -685,11 +685,55 @@ TEST_CASE(ai, input_shaper_enforces_rates_deadband_dwells_and_symmetry) {
         CHECK_MSG(prev_x > 0.99 && prev_y < -0.99, "camera slew did not reach full lock");
     }
 
+    // Camera slew + EMA together: the EMA filters the slew-limited target, not the raw input, so
+    // the first frame cannot bypass the slew bound; with the default rate the EMA still filters.
+    {
+        AiInputShaperConfig cfg{};
+        cfg.camera_rate = 3.0;
+        cfg.camera_ema_alpha = 0.4866f;
+        AiInputShaper shaper(cfg);
+        ControllerInput cam{};
+        cam.right_stick_x = 32767;
+        cam.right_stick_y = -32767;
+        double prev_x = 0.0;
+        double prev_y = 0.0;
+        for (int i = 0; i < 30; ++i) {
+            const ControllerInput out = shaper.apply(cam);
+            const double x = static_cast<double>(out.right_stick_x) / 32767.0;
+            const double y = static_cast<double>(out.right_stick_y) / 32767.0;
+            CHECK_MSG(std::abs(x - prev_x) <= cfg.camera_rate * kDt + 2.0 * kQuant + 1e-9,
+                      "camera+EMA X slew exceeded bound on frame %d (step %.4f)", i,
+                      std::abs(x - prev_x));
+            CHECK_MSG(std::abs(y - prev_y) <= cfg.camera_rate * kDt + 2.0 * kQuant + 1e-9,
+                      "camera+EMA Y slew exceeded bound on frame %d (step %.4f)", i,
+                      std::abs(y - prev_y));
+            prev_x = x;
+            prev_y = y;
+        }
+        CHECK_MSG(prev_x > 0.99 && prev_y < -0.99,
+                  "camera slew+EMA did not reach full lock (%.3f, %.3f)", prev_x, prev_y);
+
+        AiInputShaperConfig default_rate{};
+        default_rate.camera_rate = 100.0;
+        default_rate.camera_ema_alpha = 0.5f;
+        AiInputShaper soft_camera(default_rate);
+        const ControllerInput first = soft_camera.apply(cam);
+        const double first_x = static_cast<double>(first.right_stick_x) / 32767.0;
+        CHECK_MSG(first_x > 0.25 && first_x < 0.75,
+                  "camera EMA was bypassed at default rate (first frame %.3f)", first_x);
+
+        shaper.reset();
+        const ControllerInput neutral = shaper.apply(ControllerInput{});
+        CHECK_MSG(neutral == ControllerInput{}, "camera shaper reset did not clear slew/EMA state");
+    }
+
     // Left-right mirror equivariance across deadband, EMA and handbrake dwell.
     {
         AiInputShaperConfig cfg{};
         cfg.handbrake_min_on = 0.2;
         cfg.handbrake_min_off = 0.1;
+        cfg.camera_rate = 3.0;
+        cfg.camera_ema_alpha = 0.5f;
         AiInputShaper left_shaper(cfg);
         AiInputShaper right_shaper(cfg);
         const std::array<std::int16_t, 7> steer_vals{-32767, -20000, -8000, 0, 8000, 20000, 32767};
@@ -734,6 +778,8 @@ TEST_CASE(ai, input_shaper_enforces_rates_deadband_dwells_and_symmetry) {
         full.left_stick_x = 20000;
         full.right_trigger = 32767;
         full.left_trigger = 32767;
+        full.right_stick_x = 20000;
+        full.right_stick_y = -20000;
         full.button_a = true;
         (void)shaper.apply(full);
         shaper.reset();
