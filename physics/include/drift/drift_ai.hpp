@@ -81,15 +81,15 @@ inline constexpr int kAiControlSubsteps = 8;
 /// packets across platforms (Windows libm ULP differences otherwise flip quantized bits and
 /// diverge the chaotic drift trajectory). Defaults are UDR-tuned; see docs/ai-input-realism.md.
 struct AiInputShaperConfig {
-    double steer_wind_rate{5.0};    ///< full-lock travel/s when turning further into a steer
-    double steer_return_rate{6.0};  ///< full-lock travel/s returning to centre or countersteering
-    float steer_ema_alpha{0x1.edbc24p-1f};  ///< 1-exp(-dt/0.010s); 0 disables
+    double steer_wind_rate{6.798};  ///< full-lock travel/s when turning further into a steer
+    double steer_return_rate{12.967}; ///< full-lock travel/s returning to centre or countersteering
+    float steer_ema_alpha{0.629f};  ///< steering EMA blend per frame; 0 disables
     double throttle_on_rate{30.0};  ///< trigger press travel/s (no extra slew at 30 Hz by default)
     double throttle_off_rate{30.0}; ///< trigger release travel/s
     double brake_on_rate{30.0};     ///< trigger press travel/s
     double brake_off_rate{30.0};    ///< trigger release travel/s
-    float pedal_ema_alpha{0x1.3a75a2p-1f};  ///< 1-exp(-dt/0.035s); 0 disables
-    double pedal_deadband{0.04};    ///< ignore raw trigger changes smaller than this
+    float pedal_ema_alpha{0.132f};  ///< trigger EMA blend per frame; 0 disables
+    double pedal_deadband{0.004};   ///< ignore raw trigger changes smaller than this
     double handbrake_min_on{0.0};   ///< minimum handbrake hold after a tap (0 disables)
     double handbrake_min_off{0.0};  ///< minimum release dwell before re-applying (0 disables)
     double camera_rate{100.0};      ///< camera stick travel/s (100 = no limiting at 30 Hz)
