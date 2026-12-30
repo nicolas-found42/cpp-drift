@@ -1050,6 +1050,149 @@ void evaluate_policy(const PolicyWeights& weights, std::span<const float, kAiObs
     }
 }
 
+void AiInputShaper::reset() noexcept {
+    current_ = ControllerInput{};
+    steer_goal_ = 0.0f;
+    steer_out_ = 0.0f;
+    throttle_ = 0.0f;
+    brake_ = 0.0f;
+    pedal_gas_ema_ = 0.0f;
+    pedal_brake_ema_ = 0.0f;
+    pedal_gas_cmd_ = 0.0f;
+    pedal_brake_cmd_ = 0.0f;
+    cam_goal_x_ = 0.0f;
+    cam_goal_y_ = 0.0f;
+    cam_x_ = 0.0f;
+    cam_y_ = 0.0f;
+    handbrake_ = false;
+    handbrake_on_elapsed_ = 0.0f;
+    handbrake_off_elapsed_ = static_cast<float>(std::max(0.0, config_.handbrake_min_off));
+}
+
+ControllerInput AiInputShaper::apply(const ControllerInput& raw) noexcept {
+    constexpr float kDt = static_cast<float>(kAiControlSubsteps * Simulation::kDt);
+    const auto rate_delta = [&](double rate) noexcept {
+        return static_cast<float>(std::max(0.0, rate) * static_cast<double>(kDt));
+    };
+    const auto approach_with_rates = [](float cur, float target, float up_step,
+                                        float down_step) noexcept {
+        if (target > cur) return std::min(target, cur + up_step);
+        if (target < cur) return std::max(target, cur - down_step);
+        return cur;
+    };
+
+    // Steering: slower wind-on, faster return/countersteer, then a short EMA for rounded onset.
+    const float raw_steer =
+        safe_clamp(static_cast<double>(raw.left_stick_x) / kAxisMax, -1.0, 1.0);
+    const bool returning =
+        (raw_steer * steer_goal_ < 0.0f) || (std::abs(raw_steer) < std::abs(steer_goal_));
+    const float steer_step = rate_delta(returning ? config_.steer_return_rate
+                                                   : config_.steer_wind_rate);
+    const float steer_err = raw_steer - steer_goal_;
+    if (steer_err > steer_step) {
+        steer_goal_ += steer_step;
+    } else if (steer_err < -steer_step) {
+        steer_goal_ -= steer_step;
+    } else {
+        steer_goal_ = raw_steer;
+    }
+    steer_goal_ = std::clamp(steer_goal_, -1.0f, 1.0f);
+    if (config_.steer_ema_alpha > 0.0f) {
+        steer_out_ += config_.steer_ema_alpha * (steer_goal_ - steer_out_);
+    } else {
+        steer_out_ = steer_goal_;
+    }
+    steer_out_ = std::clamp(steer_out_, -1.0f, 1.0f);
+
+    // Pedals: deadband ignores trigger micro-chatter, then a short EMA rounds the pedal trace;
+    // optional press/release slew caps are applied afterward. Dual trail-braking is preserved
+    // because the pretrained policy relies on it (exclusive pedal mixing requires retraining).
+    float raw_gas =
+        safe_clamp(static_cast<double>(raw.right_trigger) / kAxisMax, 0.0, 1.0);
+    float raw_brake =
+        safe_clamp(static_cast<double>(raw.left_trigger) / kAxisMax, 0.0, 1.0);
+    const float deadband = static_cast<float>(std::max(0.0, config_.pedal_deadband));
+    if (deadband > 0.0f) {
+        if (std::abs(raw_gas - pedal_gas_cmd_) > deadband) pedal_gas_cmd_ = raw_gas;
+        if (std::abs(raw_brake - pedal_brake_cmd_) > deadband) pedal_brake_cmd_ = raw_brake;
+        raw_gas = pedal_gas_cmd_;
+        raw_brake = pedal_brake_cmd_;
+    } else {
+        pedal_gas_cmd_ = raw_gas;
+        pedal_brake_cmd_ = raw_brake;
+    }
+    if (config_.pedal_ema_alpha > 0.0f) {
+        pedal_gas_ema_ += config_.pedal_ema_alpha * (raw_gas - pedal_gas_ema_);
+        pedal_brake_ema_ += config_.pedal_ema_alpha * (raw_brake - pedal_brake_ema_);
+        raw_gas = pedal_gas_ema_;
+        raw_brake = pedal_brake_ema_;
+    } else {
+        pedal_gas_ema_ = raw_gas;
+        pedal_brake_ema_ = raw_brake;
+    }
+    const float gas_target = raw_gas;
+    const float brake_target = raw_brake;
+    throttle_ = approach_with_rates(throttle_, gas_target, rate_delta(config_.throttle_on_rate),
+                                    rate_delta(config_.throttle_off_rate));
+    brake_ = approach_with_rates(brake_, brake_target, rate_delta(config_.brake_on_rate),
+                                 rate_delta(config_.brake_off_rate));
+
+    // Handbrake: minimum hold after a tap and minimum release dwell before re-applying.
+    const bool want_handbrake = raw.button_a;
+    if (want_handbrake != handbrake_) {
+        if (want_handbrake) {
+            if (handbrake_off_elapsed_ + 1e-5f >=
+                static_cast<float>(std::max(0.0, config_.handbrake_min_off))) {
+                handbrake_ = true;
+                handbrake_on_elapsed_ = 0.0f;
+            }
+        } else if (handbrake_on_elapsed_ + 1e-5f >=
+                   static_cast<float>(std::max(0.0, config_.handbrake_min_on))) {
+            handbrake_ = false;
+            handbrake_off_elapsed_ = 0.0f;
+        }
+    }
+    if (handbrake_) {
+        handbrake_on_elapsed_ = std::min(handbrake_on_elapsed_ + kDt, 10.0f);
+    } else {
+        handbrake_off_elapsed_ = std::min(handbrake_off_elapsed_ + kDt, 10.0f);
+    }
+
+    // Camera look stick: bounded slew targets plus a light low-pass on those targets so the view
+    // does not twitch. Keep slew and EMA state separate (as in steering) so enabling slew does not
+    // make the EMA filter the raw input or bypass the rate bound.
+    const float raw_cam_x =
+        safe_clamp(static_cast<double>(raw.right_stick_x) / kAxisMax, -1.0, 1.0);
+    const float raw_cam_y =
+        safe_clamp(static_cast<double>(raw.right_stick_y) / kAxisMax, -1.0, 1.0);
+    const float cam_step = rate_delta(config_.camera_rate);
+    cam_goal_x_ = approach_with_rates(cam_goal_x_, raw_cam_x, cam_step, cam_step);
+    cam_goal_y_ = approach_with_rates(cam_goal_y_, raw_cam_y, cam_step, cam_step);
+    cam_goal_x_ = std::clamp(cam_goal_x_, -1.0f, 1.0f);
+    cam_goal_y_ = std::clamp(cam_goal_y_, -1.0f, 1.0f);
+    if (config_.camera_ema_alpha > 0.0f) {
+        cam_x_ += config_.camera_ema_alpha * (cam_goal_x_ - cam_x_);
+        cam_y_ += config_.camera_ema_alpha * (cam_goal_y_ - cam_y_);
+    } else {
+        cam_x_ = cam_goal_x_;
+        cam_y_ = cam_goal_y_;
+    }
+    cam_x_ = std::clamp(cam_x_, -1.0f, 1.0f);
+    cam_y_ = std::clamp(cam_y_, -1.0f, 1.0f);
+
+    current_.left_stick_x = quantize_signed_axis(steer_out_);
+    current_.right_trigger = quantize_trigger_axis(throttle_);
+    current_.left_trigger = quantize_trigger_axis(brake_);
+    current_.button_a = handbrake_;
+    current_.button_x = raw.button_x;
+    current_.button_lb = raw.button_lb;
+    current_.button_rb = raw.button_rb;
+    current_.right_stick_x = quantize_signed_axis(cam_x_);
+    current_.right_stick_y = quantize_signed_axis(cam_y_);
+    current_.button_y = raw.button_y;
+    return current_;
+}
+
 ControllerInput decode_controller_action(std::span<const float, kAiActDim> logits,
                                          int& shift_cooldown, int& cam_cooldown) noexcept {
     ControllerInput pad{};
@@ -1096,7 +1239,8 @@ ControllerInput DriftAiDriver::sample_controller(const Simulation& sim,
     std::array<float, kAiActDim> logits{};
     extract_observation(sim, last_cam_view_, last_pad_, obs);
     evaluate_policy(*weights_, obs, logits);
-    last_pad_ = decode_controller_action(logits, shift_cooldown_, cam_cooldown_);
+    last_raw_pad_ = decode_controller_action(logits, shift_cooldown_, cam_cooldown_);
+    last_pad_ = shaper_.apply(last_raw_pad_);
     adapter_.apply_camera_input(last_pad_, external_camera);
     return last_pad_;
 }
@@ -1149,8 +1293,19 @@ AiEvalMetrics evaluate_policy_headless(const PolicyWeights& weights, const Garag
     double speed_sum = 0.0;
     double drift_beta_sum = 0.0;
     double prev_steer = 0.0;
+    double raw_prev_steer = 0.0;
+    double prev_throttle = 0.0;
+    double prev_brake = 0.0;
     double steer_sq_sum = 0.0;
+    double raw_steer_sq_sum = 0.0;
+    double throttle_sq_sum = 0.0;
+    double brake_sq_sum = 0.0;
     int steer_samples = 0;
+    int throttle_dir = 0;
+    int throttle_reversals = 0;
+    bool prev_handbrake = false;
+    int handbrake_toggles = 0;
+    int overlap_samples = 0;
     double min_x = sim.state().pos.x, max_x = sim.state().pos.x;
     double min_y = sim.state().pos.y, max_y = sim.state().pos.y;
     std::uint32_t floor_mask = 1u << static_cast<unsigned>(std::clamp(sim.state().floor_index, 0, 15));
@@ -1169,13 +1324,35 @@ AiEvalMetrics evaluate_policy_headless(const PolicyWeights& weights, const Garag
         const double prev_combo = sim.score().combo;
         const ControlInput in = driver.next_control(sim);
         if (t % kAiControlSubsteps == 0) {
-            const double cur_steer =
-                static_cast<double>(driver.last_controller().left_stick_x) / kAxisMax;
+            const ControllerInput shaped_pad = driver.last_controller();
+            const ControllerInput raw_pad = driver.last_raw_controller();
+            const double cur_steer = static_cast<double>(shaped_pad.left_stick_x) / kAxisMax;
+            const double raw_cur_steer = static_cast<double>(raw_pad.left_stick_x) / kAxisMax;
+            const double cur_throttle =
+                static_cast<double>(shaped_pad.right_trigger) / kAxisMax;
+            const double cur_brake = static_cast<double>(shaped_pad.left_trigger) / kAxisMax;
             if (steer_samples > 0) {
                 const double ds = cur_steer - prev_steer;
+                const double raw_ds = raw_cur_steer - raw_prev_steer;
+                const double dth = cur_throttle - prev_throttle;
+                const double dbr = cur_brake - prev_brake;
                 steer_sq_sum += ds * ds;
+                raw_steer_sq_sum += raw_ds * raw_ds;
+                throttle_sq_sum += dth * dth;
+                brake_sq_sum += dbr * dbr;
+                if (std::abs(dth) > 0.01) {
+                    const int dir = (dth > 0.0) ? 1 : -1;
+                    if (throttle_dir != 0 && dir != throttle_dir) ++throttle_reversals;
+                    throttle_dir = dir;
+                }
+                if (shaped_pad.button_a != prev_handbrake) ++handbrake_toggles;
             }
+            if (cur_throttle > 0.05 && cur_brake > 0.05) ++overlap_samples;
             prev_steer = cur_steer;
+            raw_prev_steer = raw_cur_steer;
+            prev_throttle = cur_throttle;
+            prev_brake = cur_brake;
+            prev_handbrake = shaped_pad.button_a;
             ++steer_samples;
         }
         if (in.shift != 0) ++m.shifts;
@@ -1235,9 +1412,22 @@ AiEvalMetrics evaluate_policy_headless(const PolicyWeights& weights, const Garag
     m.rapid_flips = final_sc.rapid_flips;
     m.mean_speed_ms = speed_sum / static_cast<double>(total_ticks);
     m.mean_beta_deg = (drift_ticks > 0) ? (drift_beta_sum / static_cast<double>(drift_ticks)) : 0.0;
-    m.steer_rms_dt = (steer_samples > 1)
-                         ? std::sqrt(steer_sq_sum / static_cast<double>(steer_samples - 1))
-                         : 0.0;
+    const double sample_denom =
+        static_cast<double>(std::max(1, steer_samples - 1));
+    m.steer_rms_dt = (steer_samples > 1) ? std::sqrt(steer_sq_sum / sample_denom) : 0.0;
+    m.raw_steer_rms_dt =
+        (steer_samples > 1) ? std::sqrt(raw_steer_sq_sum / sample_denom) : 0.0;
+    m.throttle_rms_dt =
+        (steer_samples > 1) ? std::sqrt(throttle_sq_sum / sample_denom) : 0.0;
+    m.brake_rms_dt = (steer_samples > 1) ? std::sqrt(brake_sq_sum / sample_denom) : 0.0;
+    m.throttle_reversals_per_s =
+        (actual_s > 0.0) ? static_cast<double>(throttle_reversals) / actual_s : 0.0;
+    m.handbrake_toggles_per_s =
+        (actual_s > 0.0) ? static_cast<double>(handbrake_toggles) / actual_s : 0.0;
+    m.throttle_brake_overlap_fraction =
+        (steer_samples > 0) ? static_cast<double>(overlap_samples) /
+                                  static_cast<double>(steer_samples)
+                            : 0.0;
     m.spatial_span_m = std::hypot(max_x - min_x, max_y - min_y);
     m.unique_cells = static_cast<int>(cells.size());
     int fl_cnt = 0;

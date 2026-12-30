@@ -17,10 +17,10 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '24'
       - name: Build the WebGL game
         run: |
           git clone --depth 1 --branch 4.0.20 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
@@ -39,7 +39,7 @@ jobs:
         run: |
           unzip -q build/site/rx7-drift-offline.zip -d build/site-offline
           node scripts/check-browser.mjs build/site-offline/index.html
-      - uses: actions/upload-pages-artifact@v4
+      - uses: actions/upload-pages-artifact@v5
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         with:
           path: build/site
@@ -57,4 +57,4 @@ jobs:
     steps:
       - name: Deploy the docs and browser game
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
