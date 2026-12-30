@@ -801,6 +801,7 @@ int run_game(const app::Options& options) {
     SDL_SetWindowMinimumSize(window, 320, 200);
     drift::Simulation sim;
     drift::DriftAiDriver ai_driver;
+    drift::ControllerAdapter ai_camera_adapter;
     drift::FixedStepClock clock(drift::Simulation::kHz, 100'000'000ULL, 24);
     gfx::Renderer renderer;
     {
@@ -850,6 +851,7 @@ int run_game(const app::Options& options) {
         for (std::size_t i = 0; i < kDiffCycle.size(); ++i) {
             if (kDiffCycle[i] == setup.diff_type) diff_index = i;
         }
+        camera.physics_camera().set_look_response(CameraRig::kRenderLookResponse);
         camera.reset(static_cast<CameraRig::Mode>(setup.camera_mode));
         camera.update(0.0f, sim.state(), sim.garage());
     };
@@ -874,6 +876,7 @@ int run_game(const app::Options& options) {
     auto reset_run = [&] {
         sim.reset();
         ai_driver.reset();
+        ai_camera_adapter.reset();
         skids.clear();
         smoke.clear();
         flames.clear();
@@ -1095,7 +1098,14 @@ int run_game(const app::Options& options) {
                 drift::ControlInput in =
                     window_smoke.enabled()
                         ? window_smoke.controls()
-                        : (options.ai ? ai_driver.next_control(sim, camera.physics_camera()) : sampled);
+                        : (options.ai ? ai_driver.next_control(sim) : sampled);
+                if (options.ai && !window_smoke.enabled()) {
+                    // The AI observes through its own deterministic 30 Hz PlayerCamera; mirror its
+                    // right-stick/Y camera commands onto the live render camera, which is updated
+                    // every rendered frame below instead of being stepped at the 30 Hz AI rate.
+                    ai_camera_adapter.apply_camera_input(ai_driver.last_controller(),
+                                                         camera.physics_camera());
+                }
                 if (i == 0 && !options.ai) {  // edge-triggered events apply to exactly one step
                     in.shift = pending_shift;
                     in.toggle_auto = pending_toggle_auto;
@@ -1182,8 +1192,8 @@ int run_game(const app::Options& options) {
             }
             camera.set_user_control(cam_look_x, cam_zoom_y);
             camera.update(std::max(fx_dt, 1e-4f), car, sim.garage());
-        } else if (paused) {
-            camera.update(1e-4f, car, sim.garage());
+        } else {
+            camera.update(std::max(fx_dt, 1e-4f), car, sim.garage());
         }
 
         if (dw > 0 && dh > 0) {

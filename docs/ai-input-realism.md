@@ -114,3 +114,54 @@ deadband/EMA reduce the *chatter* while preserving the dual-pedal trail-brake. A
 exclusive pedals requires retraining the actor under the shaper (or policy-only CAPS/reward
 regularization) and re-qualifying the regression suite; the runtime shaper is now the shared
 place where such a policy would be evaluated consistently across training, recovery and the game.
+
+## Live render-camera smoothness (headless 60 s capture)
+
+A headless, muted 60 s 1280x720 60 fps capture of `--ai` driving exposed a visual-only
+judder source separate from the car inputs:
+
+- The AI's deterministic 30 Hz observation camera (`DriftAiDriver::sample_controller`)
+  was also the game's render camera, and `game/main.cpp` only advanced it on every 8th
+  240 Hz physics tick. At 60 fps exactly half of all frames had a frozen camera, then
+  the next frame took a double step (`0.50` zero-step fraction; `0.40 m` mean step on
+  moving frames vs `0.15 m` car step; p99 `1.15 m`, max `4.98 m`).
+- The policy's small right-stick chatter (~10 sign flips/s; 59% of 30 Hz samples after
+  the 12% deadzone) fed the camera's 8.5/s look smoothing, producing an ~11 Hz yaw
+  oscillation (2.94° RMS high-frequency residual; up to 28.3° per camera update) that
+  orbited the Wide chase camera around the car.
+
+Fix:
+
+- `game/main.cpp` lets the AI observe through its own deterministic 30 Hz `PlayerCamera`
+  (`next_control(sim)`, identical to bench/evaluation) and mirrors its right-stick/Y
+  camera commands onto the render `CameraRig` through a separate `ControllerAdapter`.
+  The render camera updates every rendered frame with the interpolated car state and
+  frame dt instead of being stepped at the AI rate.
+- `PlayerCamera::set_look_response()` exposes the exponential yaw-follow rate. AI and
+  evaluation keep the canonical `8.5/s` default, and human play keeps that same default;
+  only `apply_ai_setup()` selects `kRenderLookResponse = 2.0/s` for the `--ai` render
+  camera to turn small camera-stick chatter into a calm pan.
+
+Measured on the same deterministic 60 s capture (car, inputs and score are bit-identical
+to the pre-fix capture, so AI driving behaviour did not change):
+
+| Metric | Before | After |
+|---|---:|---:|
+| camera eye zero-step frames | 50.0% | 0% |
+| camera eye step p95 / p99 | 0.569 / 1.149 m | 0.261 / 0.360 m |
+| look direction angular step p95 / max | 2.39 / 17.30° | 1.34 / 12.63° |
+| camera yaw high-frequency residual RMS | 2.94° | 0.69° |
+| camera yaw per-frame step p95 / max | 7.03 / 28.30° | 1.73 / 4.34° |
+| background frame-diff even/odd (mean) | 0.84 / 9.03 | 6.03 / 5.97 |
+| video frames / rate / duration | 3600 / 60 fps CFR / 60.000 s | 3600 / 60 fps CFR / 60.000 s |
+
+The encoded videos are video-only (muted, no audio stream), have no irregular frame
+timestamps and no frozen frames; the perceived stutter was the 30 Hz camera cadence
+inside a 60 fps stream, not the encoder or frame timing.
+
+Known residual: the sight-line pillar pull-in in `PlayerCamera::update()` still snaps
+the lens in front of an entering pillar (8 frames > 0.8 m in 60 s; 7 > 1.5 m; max
+4.91 m at 36.5 s). Lagging the safe target kept the lens behind the pillar (or left it
+pushed against `constrain`), so the hard collision pull-in was kept rather than
+shipping a blocked-view regression; a collision-aware path around pillars is a focused
+follow-up.

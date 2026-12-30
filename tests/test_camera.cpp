@@ -1,10 +1,12 @@
 // (10) The camera rig: every mode stays inside the garage, the chase cameras keep the car in
 // sight past pillars, the chase pulls back with speed and the orbit circles the car.
+#include <algorithm>
 #include <cmath>
 #include <set>
 #include <string>
 
 #include "camera.hpp"
+#include "drift/drift_ai.hpp"
 #include "scenarios.hpp"
 #include "testing.hpp"
 
@@ -289,4 +291,92 @@ TEST_CASE(camera, user_rotation_and_zoom_stay_within_realistic_bounds) {
     g.obstacles.push_back({drift::OBB{{0.0, -3.0}, {0.45, 0.45}, 0.0}, drift::ObstacleKind::Pillar});
     for (int i = 0; i < 60; ++i) left_cam.update(kFrame, car, g);
     CHECK(!CameraRig::view_blocked(g, left_cam.look(), left_cam.eye()));
+}
+
+TEST_CASE(camera, render_look_response_damps_ai_stick_chatter_without_touching_default) {
+    // The deterministic AI/eval camera and human play keep the canonical 8.5/s look response;
+    // only apply_ai_setup() selects the slower display response for the --ai render camera.
+    CHECK_NEAR(drift::PlayerCamera{}.look_response(), 8.5f, 1e-6f);
+    CameraRig render;
+    CHECK_NEAR(render.physics_camera().look_response(), 8.5f, 1e-6f);
+    CHECK(CameraRig::kRenderLookResponse < 8.5f);
+    render.physics_camera().set_look_response(CameraRig::kRenderLookResponse);
+    CHECK_NEAR(render.physics_camera().look_response(), CameraRig::kRenderLookResponse, 1e-6f);
+
+    const drift::Garage g = scen::skidpad();
+    const drift::CarState car = drift::make_rest_state(drift::VehicleParams{}, {0.0, 0.0}, 0.0);
+    drift::PlayerCamera ai_cam{};
+    ai_cam.reset(drift::CameraMode::Chase);
+    render.update(kFrame, car, g);
+    ai_cam.update(kFrame, car, g);
+    float rmin = 1e9f, rmax = -1e9f, amin = 1e9f, amax = -1e9f;
+    for (int f = 0; f < 240; ++f) {
+        if ((f % 2) == 0) {  // 30 Hz alternating small stick chatter, like the AI policy's
+            const float stick = ((f / 2) % 2 == 0) ? 0.35f : -0.35f;
+            render.set_user_control(stick, 0.0f);
+            ai_cam.set_user_control(stick, 0.0f);
+        }
+        render.update(kFrame, car, g);
+        ai_cam.update(kFrame, car, g);
+        if (f >= 120) {
+            rmin = std::min(rmin, render.look_yaw());
+            rmax = std::max(rmax, render.look_yaw());
+            amin = std::min(amin, ai_cam.look_yaw());
+            amax = std::max(amax, ai_cam.look_yaw());
+        }
+    }
+    const float render_pp = rmax - rmin;
+    const float ai_pp = amax - amin;
+    CHECK_MSG(render_pp < 0.4f * ai_pp, "render chatter %.4f rad vs AI %.4f rad",
+              static_cast<double>(render_pp), static_cast<double>(ai_pp));
+    CHECK_MSG(render_pp < 0.06f, "render look chatter %.4f rad stayed too large",
+              static_cast<double>(render_pp));
+}
+
+TEST_CASE(camera, ai_render_camera_updates_every_frame_without_changing_driving) {
+    const drift::DriverSetup setup = drift::pretrained_drift_setup();
+    const drift::VehicleParams params = drift::apply_driver_setup(drift::VehicleParams{}, setup);
+
+    // Old live path: the AI stepped the shared camera only at 30 Hz inside next_control().
+    drift::Simulation shared_sim(params, drift::make_tokyo_garage());
+    drift::DriftAiDriver shared_driver;
+    drift::PlayerCamera shared_cam{};
+    shared_cam.reset(setup.camera_mode);
+    shared_cam.update(0.0f, shared_sim.state(), shared_sim.garage());
+
+    // New live path: the AI owns its deterministic 30 Hz observation camera, while a separate
+    // render CameraRig receives the same camera commands and updates every rendered frame.
+    drift::Simulation split_sim(params, drift::make_tokyo_garage());
+    drift::DriftAiDriver split_driver;
+    CameraRig render_cam;
+    render_cam.physics_camera().set_look_response(CameraRig::kRenderLookResponse);
+    render_cam.reset(static_cast<CameraRig::Mode>(setup.camera_mode));
+    render_cam.update(0.0f, split_sim.state(), split_sim.garage());
+    drift::ControllerAdapter render_camera_adapter;
+
+    int observed_frames = 0;
+    int frozen_render_frames = 0;
+    V3 prev_eye = render_cam.eye();
+    for (int f = 0; f < 120; ++f) {  // 2 s at 60 Hz = 4 physics ticks per frame
+        for (int i = 0; i < 4; ++i) {
+            const drift::ControlInput a = shared_driver.next_control(shared_sim, shared_cam);
+            const drift::ControlInput b = split_driver.next_control(split_sim);
+            render_camera_adapter.apply_camera_input(split_driver.last_controller(),
+                                                     render_cam.physics_camera());
+            shared_sim.step(a);
+            split_sim.step(b);
+            CHECK(shared_sim.state() == split_sim.state());
+            CHECK(shared_sim.score() == split_sim.score());
+        }
+        render_cam.update(kFrame, split_sim.state(), split_sim.garage());
+        const V3 eye = render_cam.eye();
+        if (f >= 30) {
+            ++observed_frames;
+            if (plan_distance(eye, prev_eye) < 1e-6f) ++frozen_render_frames;
+        }
+        prev_eye = eye;
+    }
+    CHECK_MSG(observed_frames > 0, "no render frames observed");
+    CHECK_MSG(frozen_render_frames == 0, "%d/%d rendered AI camera frames were frozen",
+              frozen_render_frames, observed_frames);
 }

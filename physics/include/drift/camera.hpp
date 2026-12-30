@@ -153,6 +153,14 @@ public:
         zoom_target_ = zy;
     }
 
+    /// Look-around response (1/s) for the camera's exponential yaw follow. The default 8.5/s is
+    /// the canonical AI/player-camera dynamic used by training and evaluation; the game renderer
+    /// lowers it on its display camera to damp the AI's small right-stick chatter into a calm pan.
+    void set_look_response(float look_response) noexcept {
+        if (std::isfinite(look_response) && look_response > 0.0f) look_response_ = look_response;
+    }
+    float look_response() const noexcept { return look_response_; }
+
     float look_yaw() const noexcept { return look_yaw_; }
     float zoom() const noexcept { return zoom_; }
     void add_shake(float s) noexcept { shake_ = std::min(1.0f, shake_ + s); }
@@ -167,7 +175,7 @@ public:
             look_yaw_ = look_yaw_target_;
             zoom_ = zoom_target_;
         } else {
-            look_yaw_ += (look_yaw_target_ - look_yaw_) * (1.0f - std::exp(-8.5f * safe_dt));
+            look_yaw_ += (look_yaw_target_ - look_yaw_) * (1.0f - std::exp(-look_response_ * safe_dt));
             zoom_ += (zoom_target_ - zoom_) * (1.0f - std::exp(-6.0f * safe_dt));
         }
 
@@ -436,6 +444,7 @@ private:
     float look_yaw_target_{0.0f};
     float zoom_{0.0f};
     float zoom_target_{0.0f};
+    float look_response_{8.5f};
 };
 
 }  // namespace drift
