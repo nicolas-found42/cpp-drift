@@ -40,6 +40,16 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #ifdef DRIFT_HAS_ACCELERATE
 #include <Accelerate/Accelerate.h>
 #endif
@@ -2934,7 +2944,7 @@ bool parse_args(int argc, char** argv, Config& cfg) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int drift_main(int argc, char** argv) {
 #ifdef __APPLE__
     // Prevent Accelerate BLAS from spawning hidden GCD threads that contend with our ThreadPool.
     setenv("VECLIB_MAXIMUM_THREADS", "1", 0);
@@ -5730,3 +5740,32 @@ int main(int argc, char** argv) {
     }
     return save_outputs(best_weights) ? 0 : 1;
 }
+
+#ifdef _WIN32
+namespace {
+struct WinTrainerMainArgs {
+    int argc{0};
+    char** argv{nullptr};
+    int rc{1};
+};
+
+DWORD WINAPI win_trainer_main_thread(LPVOID param) {
+    auto* ctx = static_cast<WinTrainerMainArgs*>(param);
+    ctx->rc = drift_main(ctx->argc, ctx->argv);
+    return 0;
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+    // Actor/Critic model structs and self-test scratch exceed the default 1 MiB
+    // Windows process stack; run the tool on a 32 MiB reserved-stack thread.
+    WinTrainerMainArgs ctx{argc, argv, 1};
+    HANDLE th = CreateThread(nullptr, 32u * 1024u * 1024u, win_trainer_main_thread, &ctx, 0, nullptr);
+    if (th == nullptr) return drift_main(argc, argv);
+    WaitForSingleObject(th, INFINITE);
+    CloseHandle(th);
+    return ctx.rc;
+}
+#else
+int main(int argc, char** argv) { return drift_main(argc, argv); }
+#endif

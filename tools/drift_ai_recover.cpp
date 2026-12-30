@@ -1848,7 +1848,7 @@ bool guard_conditions_pass(const PolicyWeights& w, const std::vector<StartCondit
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int drift_main(int argc, char** argv) {
     Config cfg{};
     if (!parse_args(argc, argv, cfg)) return 1;
     if (cfg.self_test) return run_self_test() ? 0 : 1;
@@ -2155,3 +2155,32 @@ int main(int argc, char** argv) {
     }
     return 0;
 }
+
+#ifdef _WIN32
+namespace {
+struct WinRecoverMainArgs {
+    int argc{0};
+    char** argv{nullptr};
+    int rc{1};
+};
+
+DWORD WINAPI win_recover_main_thread(LPVOID param) {
+    auto* ctx = static_cast<WinRecoverMainArgs*>(param);
+    ctx->rc = drift_main(ctx->argc, ctx->argv);
+    return 0;
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+    // PolicyWeights snapshots and demonstration buffers exceed the default 1 MiB
+    // Windows process stack; run the tool on a 32 MiB reserved-stack thread.
+    WinRecoverMainArgs ctx{argc, argv, 1};
+    HANDLE th = CreateThread(nullptr, 32u * 1024u * 1024u, win_recover_main_thread, &ctx, 0, nullptr);
+    if (th == nullptr) return drift_main(argc, argv);
+    WaitForSingleObject(th, INFINITE);
+    CloseHandle(th);
+    return ctx.rc;
+}
+#else
+int main(int argc, char** argv) { return drift_main(argc, argv); }
+#endif
