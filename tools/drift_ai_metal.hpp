@@ -103,6 +103,12 @@ struct GpuFastSacStats {
     double cg_norm{0.0};
 };
 
+enum class MetalTrainMode : std::uint8_t {
+    Ppo = 0,      // allocates only on-policy PPO critic, rollout and SGD buffers
+    FastSac = 1,  // allocates only twin Q critics, replay ring and FastSAC scratch
+    Both = 2,     // allocates both tracks (self-test / compatibility)
+};
+
 // Apple Metal 4 Neural Accelerator GPU Trainer (zero-copy MTLResourceStorageModeShared).
 // Supports BOTH Track A (Hyper-Batched GPU PPO + 51-bin Symlog HL-Gauss) AND Track B
 // (Unified-Memory GPU FastSAC + Twin LayerNorm-SiLU HL-Gauss Critics + 2x Symmetry Replay).
@@ -116,8 +122,10 @@ public:
     static bool is_supported() noexcept;
 
     bool init(int max_half_envs, int max_ppo_steps, int max_batch_size, int replay_capacity,
-              std::uint64_t seed);
+              std::uint64_t seed, MetalTrainMode mode = MetalTrainMode::Both);
     const char* device_name() const noexcept;
+    std::size_t allocated_bytes() const noexcept;
+    MetalTrainMode mode() const noexcept;
 
     // Upload/download FP32 actor master weights + log_std (automatically syncs BF16 shadows).
     void upload_actor(const PolicyWeights& w, const std::array<float, kContActs>& log_std);
