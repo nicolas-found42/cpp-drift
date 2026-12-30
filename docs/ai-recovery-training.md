@@ -62,7 +62,7 @@ requested worker count (default 3); workers sleep/join normally rather than spin
 
 Historical pre-shaper baseline `drift_ai_bench --seconds 60`: 7-course mean `4,110` points,
 2 impacts, Roof Deck `0`. With the current AI input shaper defaults, `drift_ai_bench --seconds 60`
-reports 7-course mean `3,297`, 3 impacts, mean shaped `steer_rms_dt` `0.070` (see
+reports 7-course mean `3,541`, 2 impacts, mean shaped `steer_rms_dt` `0.089` (see
 [human-like AI inputs](ai-input-realism.md)). The recovery run below was measured before the
 shaper; recovery evaluations now apply the same shaper through `evaluate_policy_headless`.
 Recovery run with the default 49-start dev split and 49-start validation split:
