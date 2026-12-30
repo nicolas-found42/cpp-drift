@@ -43,6 +43,16 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #include "drift/drift_ai.hpp"
 
 namespace {
@@ -623,8 +633,13 @@ BaseDevRun capture_dev_run(const StartCondition& cond, const PolicyWeights& weig
             s.weight = 1.0f;
             preserve.push_back(s);
         }
-        if (st.stall_steps > 0 && prev_stall == 0 && !stuck_saved) {
-            // Save the exact state at the start of the low-speed/stuck sequence.
+        if (st.stall_steps == 0) {
+            // A recovery/reset ended the previous low-speed sequence; the next one must capture
+            // a fresh snapshot at its own beginning rather than reusing an unrelated state.
+            stuck_saved = false;
+        }
+        if (st.stall_steps > 0 && prev_stall == 0) {
+            // Save the exact state at the start of every new low-speed/stuck sequence.
             stuck_saved = true;
             stuck_snapshot = ring[static_cast<std::size_t>(t) % kRing];
             stuck_step = t;
@@ -1314,10 +1329,28 @@ bool write_checkpoint(const std::string& path, const PolicyWeights& origin,
     out.flush();
     if (!out) return false;
     out.close();
+#ifdef _WIN32
+    // MoveFileEx replaces an existing destination atomically without deleting it first.
+    const std::filesystem::path tmp_path(tmp);
+    const std::filesystem::path dst_path(path);
+    if (!MoveFileExW(tmp_path.c_str(), dst_path.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::error_code cleanup;
+        std::filesystem::remove(tmp_path, cleanup);
+        return false;
+    }
+    return true;
+#else
+    // POSIX rename(2) atomically replaces the destination; a failed rename preserves the old file.
     std::error_code ec;
-    std::filesystem::remove(path, ec);
     std::filesystem::rename(tmp, path, ec);
-    return !ec;
+    if (ec) {
+        std::error_code cleanup;
+        std::filesystem::remove(tmp, cleanup);
+        return false;
+    }
+    return true;
+#endif
 }
 
 bool read_checkpoint(const std::string& path, PolicyWeights& origin, PolicyWeights& current,
@@ -1525,15 +1558,18 @@ bool run_self_test() {
     PolicyWeights origin = base;
     PolicyWeights cur = trained;
     PreserveMemory pm(4);
-    bool wrote = write_checkpoint(ck, origin, cur, 2, dmem, pm);
+    const bool wrote = write_checkpoint(ck, origin, cur, 2, dmem, pm);
+    // Overwrite an existing checkpoint to exercise replacement without deleting it first.
+    const bool overwrote = write_checkpoint(ck, origin, cur, 3, dmem, pm);
     DemoMemory d2(16);
     PreserveMemory p2(4);
     PolicyWeights o2{}, c2{};
     std::uint32_t p2done = 0;
-    bool read = wrote && read_checkpoint(ck, o2, c2, p2done, d2, p2);
-    bool ck_ok = read && p2done == 2 && d2.size() == dmem.size() &&
-                 std::memcmp(o2.data.data(), origin.data.data(), kAiParamCount * sizeof(float)) == 0 &&
-                 std::memcmp(c2.data.data(), cur.data.data(), kAiParamCount * sizeof(float)) == 0;
+    const bool read = wrote && overwrote && read_checkpoint(ck, o2, c2, p2done, d2, p2);
+    const bool ck_ok =
+        read && p2done == 3 && d2.size() == dmem.size() &&
+        std::memcmp(o2.data.data(), origin.data.data(), kAiParamCount * sizeof(float)) == 0 &&
+        std::memcmp(c2.data.data(), cur.data.data(), kAiParamCount * sizeof(float)) == 0;
     std::error_code ec;
     std::filesystem::remove(ck, ec);
     report("checkpoint_roundtrip", ck_ok);
