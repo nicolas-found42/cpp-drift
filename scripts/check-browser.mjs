@@ -20,8 +20,8 @@ const child = spawn(chrome, [
 let startError;
 child.on('error', error => { startError = error; });
 
-async function until(check, caption) {
-    const stop = Date.now() + 20000;
+async function until(check, caption, timeoutMs = 20000) {
+    const stop = Date.now() + timeoutMs;
     while (Date.now() < stop) {
         if (startError) throw startError;
         const result = await check();
@@ -55,9 +55,9 @@ try {
         if (message.error) request.reject(message.error);
         else request.accept(message.result);
     });
-    const call = (method, params = {}) => new Promise((accept, reject) => {
+    const call = (method, params = {}, timeoutMs = 20000) => new Promise((accept, reject) => {
         const id = ++sequence;
-        const timer = setTimeout(() => reject(new Error(`${method} timed out`)), 20000);
+        const timer = setTimeout(() => reject(new Error(`${method} timed out`)), timeoutMs);
         requests.set(id, { accept, reject, timer });
         ws.send(JSON.stringify({ id, method, params }));
     });
@@ -83,7 +83,9 @@ try {
             const rect = document.getElementById('canvas').getBoundingClientRect();
             return [rect.x + rect.width * .2, rect.y + rect.height * .16 + scrollY, rect.width * .6, rect.height * .56];
         })()`);
-        return (await call('Page.captureScreenshot', { format: 'png', clip: { x, y, width, height, scale: 1 } })).data;
+        // Software WebGL (SwiftShader) frame captures can take much longer than DOM commands.
+        return (await call('Page.captureScreenshot',
+            { format: 'png', clip: { x, y, width, height, scale: 1 } }, 60000)).data;
     };
 
     await call('Runtime.enable');
@@ -127,7 +129,7 @@ try {
     const spawnFrame = await until(async () => {
         const png = await frame();
         return png.length > 25000 && png;
-    }, 'The game canvas stayed blank');
+    }, 'The game canvas stayed blank', 90000);
     await key('keyDown', 'w', 'KeyW', 87);
     await delay(1800);
     await key('keyUp', 'w', 'KeyW', 87);
@@ -138,16 +140,31 @@ try {
     await until(async () => {
         const png = await frame();
         return png.length > 25000 && png !== drivingFrame;
-    }, 'The course switch did not draw a new scene');
+    }, 'The course switch did not draw a new scene', 90000);
     assert.equal(await evaluate("document.getElementById('entry').hidden"), true, 'The browser surfaced a game error');
     assert.deepEqual(errors, []);
     console.log(`Verified seven floor previews, rendered docs, embedded WebAssembly, throttle and course switching from ${url.href}`);
 } finally {
     ws?.close();
-    child.kill();
-    await new Promise(resolve => {
-        if (child.exitCode !== null || child.signalCode !== null || startError) resolve();
-        else child.once('exit', resolve);
-    });
-    rmSync(profile, { recursive: true, force: true, maxRetries: 3 });
+    if (child.exitCode === null && child.signalCode === null && !startError) {
+        child.kill();
+        await Promise.race([
+            new Promise(resolve => child.once('exit', resolve)),
+            delay(5000),
+        ]);
+        if (child.exitCode === null && child.signalCode === null) {
+            child.kill('SIGKILL');
+            await new Promise(resolve => {
+                if (child.exitCode !== null || child.signalCode !== null) resolve();
+                else child.once('exit', resolve);
+            });
+        }
+    }
+    // Chromium helper processes may still flush profile files briefly after the main process exits.
+    await delay(250);
+    try {
+        rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch {
+        // Temporary profile cleanup is best effort; the smoke-test result is already determined.
+    }
 }
