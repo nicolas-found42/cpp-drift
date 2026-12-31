@@ -1051,6 +1051,7 @@ void extract_privileged_critic_obs(const Simulation& sim, std::span<const float,
 
 void mirror_critic_obs(std::span<float, kCritObsDim> o) noexcept {
     mirror_observation(std::span<float, kAiObsDim>(o.data(), kAiObsDim));
+    o[kAiObsDim + 16] = -o[kAiObsDim + 16];  // nearest pickup, car-local lateral direction
 }
 
 void init_actor(ActorModel& m, std::uint64_t seed) noexcept {
@@ -1738,6 +1739,15 @@ bool run_weight_literal_self_test() {
 }
 
 bool run_obs_norm_self_test() {
+    std::array<float, kCritObsDim> critic_obs{};
+    critic_obs[kAiObsDim + 15] = 0.25f;
+    critic_obs[kAiObsDim + 16] = 0.75f;
+    const auto original = critic_obs;
+    mirror_critic_obs(critic_obs);
+    if (critic_obs[kAiObsDim + 15] != 0.25f || critic_obs[kAiObsDim + 16] != -0.75f) return false;
+    mirror_critic_obs(critic_obs);
+    if (critic_obs != original) return false;
+
     SymObsNorm norm{};
     FastRng rng(424242);
     std::vector<float> batch(512 * kAiObsDim);

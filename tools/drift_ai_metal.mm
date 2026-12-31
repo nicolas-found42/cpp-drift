@@ -102,6 +102,9 @@ inline float2 rand_norm2(uint seed, uint idx, uint lane) {
     return float2(r * cos(th), r * sin(th));
 }
 
+// The nearest pickup's car-local lateral direction changes sign on reflection.
+constant uint kPickupLateral = kObsDim + 16u;
+
 // Exact mirror index & sign matching physics/src/drift_ai.cpp::mirror_observation().
 inline void mirror_obs_src(uint j, thread uint& src_j, thread float& sgn) {
     src_j = j;
@@ -869,7 +872,8 @@ kernel void ppo_gather_batch(device const uint* perm           [[buffer(0)]],
         b_crit[r * kCritObsDim + c] = bfloat(norm);
     } else {
         // Privileged channels [256..319] stored compactly in all_priv [total_steps * 64]
-        b_crit[r * kCritObsDim + c] = bfloat(all_priv[idx * kPrivDim + (c - kObsDim)]);
+        float value = all_priv[idx * kPrivDim + (c - kObsDim)];
+        b_crit[r * kCritObsDim + c] = bfloat(is_mir && c == kPickupLateral ? -value : value);
     }
 
     if (c == 0u) {
@@ -996,7 +1000,9 @@ kernel void ppo_gather_batch_bf16(device const bfloat* all_obs_bf16   [[buffer(0
         b_obs4[r * 64u + tid] = v4;
         b_crit4[r * 80u + tid] = v4;
     } else {
-        b_crit4[r * 80u + tid] = reinterpret_cast<device const bfloat4*>(all_priv_bf16)[idx * 16u + (tid - 64u)];
+        bfloat4 v4 = reinterpret_cast<device const bfloat4*>(all_priv_bf16)[idx * 16u + (tid - 64u)];
+        if (is_mir && tid * 4u == kPickupLateral) v4.x = bfloat(-float(v4.x));
+        b_crit4[r * 80u + tid] = v4;
     }
 }
 
@@ -1346,8 +1352,9 @@ kernel void fastsac_gather_batch(device const bfloat* rb_obs    [[buffer(0)]],
         b_qin[r * kCritInPad + c] = bfloat(norm_o);
         b_nqin[r * kCritInPad + c] = bfloat(norm_no);
     } else if (c < kCritObsDim) {
-        b_qin[r * kCritInPad + c]  = rb_crit[idx * kPrivDim + (c - kObsDim)];
-        b_nqin[r * kCritInPad + c] = rb_ncrit[idx * kPrivDim + (c - kObsDim)];
+        float sign = is_mir && c == kPickupLateral ? -1.0f : 1.0f;
+        b_qin[r * kCritInPad + c] = bfloat(sign * float(rb_crit[idx * kPrivDim + (c - kObsDim)]));
+        b_nqin[r * kCritInPad + c] = bfloat(sign * float(rb_ncrit[idx * kPrivDim + (c - kObsDim)]));
     } else if (c < kCritObsDim + kActOut) {
         uint aj = c - kCritObsDim;
         float av = rb_act[idx * kActOut + aj];

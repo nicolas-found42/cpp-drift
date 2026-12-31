@@ -1146,16 +1146,6 @@ void evaluate_policy_hidden2(const PolicyWeights& weights, std::span<const float
     const float* b2 = p;
 
     alignas(16) std::array<float, kAiHidden1> h1{};
-#ifndef DRIFT_AI_HAS_NEON
-    // Keep 16 significant bits on portable input. Tiny differences in camera
-    // math can otherwise flip a quantized gamepad command during a long replay.
-    std::array<float, kAiObsDim> input;
-    for (std::size_t i = 0; i < input.size(); ++i) {
-        const auto bits = std::bit_cast<std::uint32_t>(obs[i]);
-        input[i] = std::bit_cast<float>((bits + 0x80u) & 0xffffff00u);
-    }
-    obs = input;
-#endif
     matvec_tanh(w1, b1, obs.data(), h1.data(), kAiHidden1, kAiObsDim);
     matvec_tanh(w2, b2, h1.data(), out_h2.data(), kAiHidden2, kAiHidden1);
 }
@@ -1366,6 +1356,14 @@ ControllerInput DriftAiDriver::sample_controller(const Simulation& sim,
     std::array<float, kAiObsDim> obs{};
     std::array<float, kAiActDim> logits{};
     extract_observation(sim, last_cam_view_, last_pad_, obs);
+#ifndef DRIFT_AI_HAS_NEON
+    // Restrict rounding to live portable camera data. Generic policy evaluation
+    // needs full precision to preserve observation normalization and weight folding.
+    for (float& value : obs) {
+        const auto bits = std::bit_cast<std::uint32_t>(value);
+        value = std::bit_cast<float>((bits + 0x80u) & 0xffffff00u);
+    }
+#endif
     evaluate_policy(*weights_, obs, logits);
     last_raw_pad_ = decode_controller_action(logits, shift_cooldown_, cam_cooldown_);
     last_pad_ = shaper_.apply(last_raw_pad_);
