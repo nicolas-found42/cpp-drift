@@ -39,6 +39,10 @@ All seven courses share a compact 100 m × 88 m parking-structure footprint and 
 | 4F | P3 Slalom | Two parallel slalom pillar rows and sweeping return boulevards feeding the rooftop ramp |
 | RF | Roof Deck | Open-air rooftop with night skyline, median planters and a painted drift ring around the centre mast |
 
+Each new run connects pillars on every floor with a different mix of straight and
+diagonal concrete walls. Amber strips mark their edges. Taking a ramp preserves
+the tower. Resetting or choosing another level rolls a fresh one.
+
 ## Controls
 
 | Key | Action | Gamepad |
@@ -52,7 +56,7 @@ All seven courses share a compact 100 m × 88 m parking-structure footprint and 
 | T | toggle auto / manual | |
 | V | cycle rear differential (2-Way LSD / 1.5-Way / OEM Torsen / Spool) | |
 | B | engine map: light street tune (~325 PS, default) / factory Series 8 (280 PS, 314 N·m) | |
-| R | reset to spawn and wipe the skid marks (the session's BEST is kept) | B |
+| R | reset to spawn, shuffle walls and pickups, and wipe the skid marks (the session's BEST is kept) | B |
 | M | mute (click-free ramp) | Back |
 | C | camera: chase (pulls back with speed) / low / wide / bonnet / TV / orbit | Y |
 | , / . | look left / right (bounded camera rotation in Chase / Low / Wide / Bonnet) | right stick X |
@@ -77,10 +81,12 @@ to compare the default 2-Way LSD against 1.5-Way LSD, OEM Torsen T-1, and welded
 **Scoring.** The combo grows with slip angle × speed and a multiplier that rises 0.5× every 2 s of
 unbroken drift (to 5× on a single floor, or up to **8×** when chaining across multiple stories).
 Drifting with 1.5 m or less between the car and a fresh pillar is a **pillar clip**: the combo and
-multiplier build 1.65× faster. Carrying a drift chain up or down a connecting ramp onto a new floor
-(with an extended 4.5 s link grace window on ramps and a 25 s per-floor revisit cooldown that
-prevents ramp ping-pong) raises the multiplier cap by `+0.5×`, resets spatial heat, and awards an
-escalating `+1,000 × multiplier × (1 + 0.5 × (new_floors − 1))` floor chain bonus. Going in circles or camping a single pillar is penalized: continuous same-direction
+multiplier build 1.65× faster. Collect the four pickups on a floor to open its gate.
+Each pickup is worth 600 points times your multiplier, with another 1.5× while drifting.
+Enter a ramp early and lose half your live combo and drift time. Finish a clean
+crossing with the gate open to bank the combo and a 1,500-point bonus scaled by
+multiplier and floors cleared. A fresh pickup set appears on arrival.
+Going in circles or camping a single pillar is penalized: continuous same-direction
 rotation beyond 243°, revisiting the same patch of concrete, or orbiting one pillar triggers
 `CIRCLING!`, halts scoring, and bleeds the multiplier and combo until you transition direction or
 sweep into fresh ground. Rapid straight-line fish-tailing or ramp weaving triggers `ZIG-ZAG!`,
@@ -113,6 +119,19 @@ The [earlier HUD study](docs/ui/RX-7-HUD-Art-Direction.md) documents the origina
 and material sources. Its [print edition](docs/ui/RX-7-HUD-Art-Direction.pdf),
 [design board](docs/ui/rx7-hud-design.png), [review deck](docs/ui/RX-7-HUD-Review.pdf)
 and [reel](docs/ui/rx7-hud-before-after.mp4) show the earlier layout.
+
+## Training on Apple silicon
+
+```sh
+build/release/drift_ai_train --efficient --init-pretrained --seed 2027 --updates 600 --out-bin build/driver.bin
+```
+
+The [efficient PPO preset](docs/neural-engine-research.md) uses the Neural Engine for
+one in four actor batches when supported. Use `--efficient --metal-only` for maximum
+measured throughput or omit both flags to keep the original two-epoch schedule.
+Training and evaluation share one tower per seed. Change `--seed` between runs to
+vary the walls, or use `--classic-layout` to reproduce the fixed training geometry.
+The [wall generation notes](docs/training-wall-research.md) cover route and collision checks.
 
 ## Verification and tools
 

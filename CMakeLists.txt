@@ -139,7 +139,16 @@ if(DRIFT_BUILD_TESTS)
         target_link_libraries(drift_ai_train PRIVATE "-framework Accelerate")
         target_compile_definitions(drift_ai_train PRIVATE DRIFT_HAS_ACCELERATE=1 ACCELERATE_NEW_LAPACK=1)
         if(NOT EMSCRIPTEN AND DRIFT_RENDERER STREQUAL "Metal")
-            target_link_libraries(drift_ai_train PRIVATE "-framework Metal" "-framework Foundation")
+            target_link_libraries(drift_ai_train PRIVATE "-framework Metal" "-framework Foundation" "-framework CoreML")
+            # The weight-free program travels with the trainer. No Python at runtime.
+            add_custom_command(TARGET drift_ai_train POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_directory
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tools/rollout.mlpackage"
+                    "$<TARGET_FILE_DIR:drift_ai_train>/rollout.mlpackage"
+                VERBATIM)
+            set_property(TARGET drift_ai_train APPEND PROPERTY LINK_DEPENDS
+                "${CMAKE_CURRENT_SOURCE_DIR}/tools/rollout.mlpackage/Manifest.json"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tools/rollout.mlpackage/Data/com.apple.CoreML/model.mlmodel")
             target_compile_definitions(drift_ai_train PRIVATE DRIFT_HAS_METAL_TRAIN=1)
         endif()
     endif()

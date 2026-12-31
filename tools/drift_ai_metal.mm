@@ -1,11 +1,12 @@
 // tools/drift_ai_metal.mm — Apple Metal 4 Neural Accelerator GPU training backend for drift_ai_train.
-// Executes all Actor/Critic GEMMs via mpp::tensor_ops::matmul2d (BF16 -> FP32 accumulate),
+// Executes learner GEMMs via mpp::tensor_ops::matmul2d (BF16 -> FP32 accumulate),
 // keeps FP32 master weights, AdamW moments, LayerNorm, 51-bin Symlog HL-Gauss, PPO & FastSAC
 // losses strictly on GPU over zero-copy MTLResourceStorageModeShared unified memory.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
 #include "drift_ai_metal.hpp"
+#include "drift_ai_ane.hpp"
 #include "drift_ai_metal_sim.hpp"
 
 #include "drift/camera.hpp"
@@ -22,6 +23,8 @@
 #include <vector>
 
 namespace drift::gpu {
+static_assert(kObsDim == 256 && kActH1 == 384 && kActH2 == 256 && kActOutPad == 16,
+              "Regenerate the Core ML program if the actor shape changes");
 namespace {
 
 // Mirror table matching physics/src/drift_ai.cpp::mirror_observation() bit-for-bit.
@@ -2142,9 +2145,8 @@ bool obs_blocks_upper_high(const Garage& g, const ParkingTower* tower,
     return true;
 }
 
-bool fill_gpu_tower_data(GpuTowerData& tw) noexcept {
+bool fill_gpu_tower_data(GpuTowerData& tw, const std::shared_ptr<const ParkingTower>& tower) noexcept {
     std::memset(&tw, 0, sizeof(tw));
-    const auto tower = shared_parking_tower();
     if (!tower || tower->ramps.size() > kGpuMaxRamps) return false;
 
     auto copy_floor = [&](std::uint32_t slot, const Garage& g, const ParkingTower* pt) -> bool {
@@ -2156,8 +2158,8 @@ bool fill_gpu_tower_data(GpuTowerData& tw) noexcept {
         fm.n_walls = static_cast<std::uint32_t>(g.walls.size());
         fm.n_obs = static_cast<std::uint32_t>(g.obstacles.size());
         const bool has_grid = (g.obstacle_grid != nullptr && g.obstacle_grid->matches(g.obstacles) &&
-                               g.obstacle_grid->obs_indices.size() <= kGpuMaxGridIndices &&
                                g.obstacle_grid->pillar_indices.size() <= kGpuMaxGridIndices);
+        if (g.connected_tower && !has_grid) return false;
         fm.flags = (g.connected_tower ? 1u : 0u) | (g.open_air ? 2u : 0u) |
                    (g.surface_variation ? 4u : 0u) | (has_grid ? 8u : 0u);
         fm.up_ramp = (pt != nullptr) ? pt->up_ramp_for_floor(g.floor_index) : -1;
@@ -2185,7 +2187,24 @@ bool fill_gpu_tower_data(GpuTowerData& tw) noexcept {
             const Obstacle& o = g.obstacles[oi];
             const bool rot = (o.box.angle != 0.0);
             std::uint32_t flg = 0u;
-            if (o.kind == ObstacleKind::Pillar) flg |= kGpuObsFlagPillar;
+            // The connected tower fits in [-50,50] on both axes. A one metre bin
+            // includes its endpoints and a small guard against FP32 rounding.
+            const auto bit = 1u << (oi % 32u);
+            const auto axes = o.box.axes();
+            const double rx = std::abs(axes[0].x) * o.box.half.x + std::abs(axes[1].x) * o.box.half.y;
+            const double ry = std::abs(axes[0].y) * o.box.half.x + std::abs(axes[1].y) * o.box.half.y;
+            for (int bin = 0; bin < 100; ++bin) {
+                const double lo = bin - 50.001, hi = bin - 48.999;
+                auto& mask = tw.bounds[slot];
+                if (o.box.center.x - rx <= hi) mask[0][bin][oi / 32u] |= bit;
+                if (o.box.center.x + rx >= lo) mask[1][bin][oi / 32u] |= bit;
+                if (o.box.center.y - ry <= hi) mask[2][bin][oi / 32u] |= bit;
+                if (o.box.center.y + ry >= lo) mask[3][bin][oi / 32u] |= bit;
+            }
+            if (o.kind == ObstacleKind::Pillar) {
+                flg |= kGpuObsFlagPillar;
+                tw.pillars[slot][oi / 32u] |= bit;
+            }
             if (obs_blocks_upper_high(g, pt, o)) flg |= kGpuObsFlagBlocksUpperHigh;
             if (rot) flg |= kGpuObsFlagRotated;
             tw.obstacles[o_base + oi] = {
@@ -2200,14 +2219,8 @@ bool fill_gpu_tower_data(GpuTowerData& tw) noexcept {
             const ObstacleGrid& gr = *g.obstacle_grid;
             const std::uint32_t off_base = slot * (kGpuGridCells + 1u);
             const std::uint32_t idx_base = slot * kGpuMaxGridIndices;
-            std::memcpy(tw.cell_offsets + off_base, gr.cell_offsets.data(),
-                        (kGpuGridCells + 1u) * sizeof(std::uint16_t));
             std::memcpy(tw.pillar_offsets + off_base, gr.pillar_offsets.data(),
                         (kGpuGridCells + 1u) * sizeof(std::uint16_t));
-            if (!gr.obs_indices.empty()) {
-                std::memcpy(tw.grid_obs_indices + idx_base, gr.obs_indices.data(),
-                            gr.obs_indices.size() * sizeof(std::uint16_t));
-            }
             if (!gr.pillar_indices.empty()) {
                 std::memcpy(tw.grid_pil_indices + idx_base, gr.pillar_indices.data(),
                             gr.pillar_indices.size() * sizeof(std::uint16_t));
@@ -2414,6 +2427,7 @@ struct MetalTrainer::Impl {
     id<MTLComputePipelineState> p_sim_reset{nil}, p_sim_obs{nil}, p_sim_trunc_obs{nil};
     id<MTLComputePipelineState> p_sim_step{nil}, p_sim_scatter_trunc{nil}, p_sim_pack_crit{nil};
     id<MTLComputePipelineState> p_sim_gae{nil}, p_sim_gae_norm{nil};
+    AneActor ane;
     id<MTLBuffer> sim_tower{nil}, sim_cfg{nil}, sim_envs{nil}, sim_trails{nil};
     id<MTLTexture> sim_grip_tex{nil};
     id<MTLBuffer> sim_obs_bf16{nil}, sim_priv_bf16{nil};
@@ -4675,6 +4689,10 @@ bool MetalTrainer::run_self_test() {
     }
 }
 
+bool MetalTrainer::ane_enabled() const {
+    return impl_ && impl_->ane.interval != 0;
+}
+
 bool MetalTrainer::init_gpu_sim(const GpuSimInitConfig& sim_cfg) {
     if (!impl_ || impl_->mode == MetalTrainMode::FastSac || !impl_->p_ppo_gather_bf16) return false;
     @autoreleasepool {
@@ -4727,8 +4745,13 @@ bool MetalTrainer::init_gpu_sim(const GpuSimInitConfig& sim_cfg) {
             }
         }
 
+        if (sim_cfg.ane_every && (sim_cfg.n_envs != 2048 ||
+            !impl_->ane.init(impl_->dev, sim_cfg.ane_every))) {
+            if (!sim_cfg.ane_optional) return false;
+            std::fprintf(stderr, "Using the Metal actor for all rollout steps.\n");
+        }
         GpuTowerData tw_host{};
-        if (!fill_gpu_tower_data(tw_host)) {
+        if (!fill_gpu_tower_data(tw_host, sim_cfg.tower)) {
             std::fprintf(stderr, "GpuTowerData build failed (tower geometry exceeds GPU limits)\n");
             return false;
         }
@@ -4878,7 +4901,7 @@ GpuSimPpoResult MetalTrainer::run_gpu_sim_ppo_update(const GpuPpoConfig& cfg, bo
                                       &impl_->ppo_c.w3, &impl_->ppo_c.b3};
         ActorScratch& r_sc = impl_->sim_use_own_roll_sc ? impl_->sim_roll_sc : impl_->act_sc;
 
-        // Clear tiny host-shared accumulators before encoding the single command buffer.
+        // Clear tiny host-shared accumulators before encoding the rollout.
         std::memset(impl_->sim_trunc_cnt.contents, 0, 16);
         std::memset(impl_->sim_roll_stats.contents, 0, 16 * sizeof(float));
         std::memset(impl_->b_red_stats.contents, 0, 16 * sizeof(float));
@@ -4902,7 +4925,15 @@ GpuSimPpoResult MetalTrainer::run_gpu_sim_ppo_update(const GpuPpoConfig& cfg, bo
         }
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-        // ---- STAGE 1: Full Horizon GPU Rollout (Obs -> Actor Fwd -> 8x240Hz RX-7 Step) ----
+        // ---- STAGE 1: Full Horizon Rollout (Obs -> Actor Fwd -> 8x240Hz RX-7 Step) ----
+        auto& ane = impl_->ane;
+        if (ane.interval) {
+            ane.pack(@"w1", impl_->a_w1.f32);
+            ane.pack(@"b1", impl_->a_b1.f32);
+            ane.pack(@"w2", impl_->a_w2.f32);
+            ane.pack(@"b2", impl_->a_b2.f32);
+            ane.pack(@"w3", impl_->a_w3.f32);
+        }
         std::uint64_t obs_stat_steps = 0;
         for (std::uint32_t t = 0u; t < horizon; ++t) {
             const bool stat_this = collect_obs_stats && ((t & 3u) == 0u);
@@ -4911,7 +4942,8 @@ GpuSimPpoResult MetalTrainer::run_gpu_sim_ppo_update(const GpuPpoConfig& cfg, bo
             rt.step_t = t;
             rt.is_last = (t + 1u == horizon) ? 1u : 0u;
             rt.step_seed = static_cast<std::uint32_t>(impl_->rng.next_u64());
-            rt.sample_mode = 0u;
+            const bool use_ane = ane.interval && t % ane.interval == 0;
+            rt.sample_mode = use_ane ? 2u : 0u;
             rt.obs_row_offset = t * n_envs;
             rt.collect_obs_stats = stat_this ? 1u : 0u;
             rt.disable_auto_reset = 0u;
@@ -4927,7 +4959,7 @@ GpuSimPpoResult MetalTrainer::run_gpu_sim_ppo_update(const GpuPpoConfig& cfg, bo
             [enc setBuffer:impl_->sim_priv_bf16 offset:0 atIndex:6];
             [enc setBuffer:impl_->sim_obs_sum offset:0 atIndex:7];
             [enc setBuffer:impl_->sim_obs_sq offset:0 atIndex:8];
-            [enc setBuffer:impl_->sim_raw_debug offset:0 atIndex:9];
+            [enc setBuffer:(use_ane ? ane.observations : impl_->sim_raw_debug) offset:0 atIndex:9];
             [enc setBytes:&rt length:sizeof(rt) atIndex:10];
             [enc setTexture:impl_->sim_grip_tex atIndex:0];
             [enc dispatchThreadgroups:MTLSizeMake(n_envs, 1u, 1u)
@@ -4937,15 +4969,55 @@ GpuSimPpoResult MetalTrainer::run_gpu_sim_ppo_update(const GpuPpoConfig& cfg, bo
             // 1b. Actor forward directly over sim_obs_bf16[t * n_envs ..]
             const NSUInteger obs_off =
                 static_cast<NSUInteger>(static_cast<std::size_t>(t) * n_envs * kObsDim * sizeof(std::uint16_t));
-            impl_->enc_actor_fwd(enc, impl_->sim_obs_bf16, n_envs_pad, r_sc, false, obs_off);
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            if (use_ane) {
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.status != MTLCommandBufferStatusCompleted || !ane.predict()) {
+                    res.failed = true;
+                    return res;
+                }
+                // Check the live graph once before it can influence any action or gradient.
+                if (!ane.checked) {
+                    auto weights = std::make_unique<PolicyWeights>();
+                    std::array<float, kContActs> log_std{};
+                    download_actor(*weights, log_std);
+                    const auto* obs = static_cast<const _Float16*>(ane.observations.contents);
+                    const auto* logits = static_cast<const float*>(ane.logits.contents);
+                    const auto* bias = static_cast<const float*>(impl_->a_b3.f32.contents);
+                    float max_error = 0.0f;
+                    for (std::size_t row = 0; row < n_envs; row += 257) {
+                        std::array<float, kObsDim> x{};
+                        std::array<float, kActOut> y{};
+                        std::copy_n(obs + row * kObsDim, kObsDim, x.begin());
+                        evaluate_policy(*weights, x, y);
+                        for (std::size_t j = 0; j < kActOut; ++j) {
+                            const float error = std::abs(logits[16 * row + j] + bias[j] - y[j]);
+                            if (!std::isfinite(error) || error > 0.025f + 0.01f * std::abs(y[j])) {
+                                std::fprintf(stderr, "Core ML actor mismatch at row %zu output %zu (error %g)\n", row, j, error);
+                                res.failed = true;
+                                return res;
+                            }
+                            max_error = std::max(max_error, error);
+                        }
+                    }
+                    std::printf("Core ML actor vs CPU max absolute error %.6g\n", max_error);
+                    ane.checked = true;
+                }
+                ++res.ane_batches;
+                cb = [impl_->learn_q commandBuffer];
+                enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            } else {
+                impl_->enc_actor_fwd(enc, impl_->sim_obs_bf16, n_envs_pad, r_sc, false, obs_off);
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
 
             // 1c. Sample action + Shaper + 8x240Hz RX-7 physics + Camera + Reward + Auto-Reset
             [enc setComputePipelineState:impl_->p_sim_step];
             [enc setBuffer:impl_->sim_envs offset:0 atIndex:0];
             [enc setBuffer:impl_->sim_cfg offset:0 atIndex:1];
             [enc setBuffer:impl_->sim_tower offset:0 atIndex:2];
-            [enc setBuffer:r_sc.z3 offset:0 atIndex:3];
+            [enc setBuffer:(use_ane ? ane.logits : r_sc.z3) offset:0 atIndex:3];
             [enc setBuffer:impl_->a_b3.f32 offset:0 atIndex:4];
             [enc setBuffer:impl_->a_log_std.f32 offset:0 atIndex:5];
             [enc setBuffer:impl_->sim_old_y offset:0 atIndex:6];
@@ -5176,6 +5248,7 @@ GpuSimPpoResult MetalTrainer::run_gpu_sim_ppo_update(const GpuPpoConfig& cfg, bo
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) { res.failed = true; return res; }
         res.gpu_ms = std::chrono::duration<double, std::milli>(
                          std::chrono::steady_clock::now() - t_gpu0)
                          .count();
@@ -5287,6 +5360,7 @@ bool MetalTrainer::run_sim_parity_test() {
         scfg.use_curriculum = false;
         scfg.use_plr = false;
         scfg.allow_jitter = false;
+        scfg.tower = make_run_tower(42);
         scfg.seed = 42;
         if (!init_gpu_sim(scfg)) return false;
 
@@ -5300,10 +5374,10 @@ bool MetalTrainer::run_sim_parity_test() {
         upload_actor(pw, ls);
 
         const std::array<Garage, kEnvs> cpu_garages{
-            make_garage(Level::TokyoB2),
-            make_garage(Level::OpenDeck),
-            make_garage(Level::TokyoB2),
-            make_garage(Level::TokyoB2),
+            make_garage(Level::TokyoB2, scfg.tower),
+            make_garage(Level::OpenDeck, scfg.tower),
+            make_garage(Level::TokyoB2, scfg.tower),
+            make_garage(Level::TokyoB2, scfg.tower),
         };
         std::vector<Simulation> cpu_sims;
         cpu_sims.reserve(kEnvs);

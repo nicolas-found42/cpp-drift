@@ -90,9 +90,9 @@ struct alignas(16) GpuTowerData {
     GpuFloorMeta floors[kGpuMaxFloors];
     GpuWall walls[kGpuMaxFloors * kGpuMaxWallsPerFloor];
     GpuObstacle obstacles[kGpuMaxFloors * kGpuMaxObsPerFloor];
-    std::uint16_t cell_offsets[kGpuMaxFloors * (kGpuGridCells + 1u)];
+    std::uint32_t bounds[kGpuMaxFloors][4][100][2];
     std::uint16_t pillar_offsets[kGpuMaxFloors * (kGpuGridCells + 1u)];
-    std::uint16_t grid_obs_indices[kGpuMaxFloors * kGpuMaxGridIndices];
+    std::uint32_t pillars[kGpuMaxFloors][2];
     std::uint16_t grid_pil_indices[kGpuMaxFloors * kGpuMaxGridIndices];
     GpuRamp ramps[kGpuMaxRamps];
     std::int32_t level_to_floor[8];
@@ -316,7 +316,7 @@ struct alignas(16) GpuStepRuntime {
     std::uint32_t step_t;
     std::uint32_t is_last;
     std::uint32_t step_seed;
-    std::uint32_t sample_mode;  // 0=stochastic PPO, 1=deterministic decode (self-test)
+    std::uint32_t sample_mode;  // 0=Metal PPO, 1=deterministic self-test, 2=Core ML PPO
     std::uint32_t obs_row_offset;
     std::uint32_t collect_obs_stats;
     std::uint32_t disable_auto_reset;  // 1 in parity self-test
@@ -418,9 +418,9 @@ struct GpuTowerData {
     GpuFloorMeta floors[kGpuMaxFloors];
     GpuWall walls[kGpuMaxFloors * kGpuMaxWallsPerFloor];
     GpuObstacle obstacles[kGpuMaxFloors * kGpuMaxObsPerFloor];
-    ushort cell_offsets[kGpuMaxFloors * (kGpuGridCells + 1u)];
+    uint bounds[kGpuMaxFloors][4][100][2];
     ushort pillar_offsets[kGpuMaxFloors * (kGpuGridCells + 1u)];
-    ushort grid_obs_indices[kGpuMaxFloors * kGpuMaxGridIndices];
+    uint pillars[kGpuMaxFloors][2];
     ushort grid_pil_indices[kGpuMaxFloors * kGpuMaxGridIndices];
     GpuRamp ramps[kGpuMaxRamps];
     int level_to_floor[8];
@@ -913,6 +913,24 @@ inline GpuContact collide_obb_wall_gpu(GpuObb car, float2 wn, float woff) {
     return c;
 }
 
+// Intersect four conservative half-plane masks. One bit per obstacle, in original
+// order, so a sweep never visits the same diagonal wall twice or changes a tie.
+inline uint2 nearby_gpu(GpuObb car, int slot, float margin, constant GpuTowerData& tw) {
+    float2 reach = fabs(car.ax) * car.half_ext.x + fabs(car.ay) * car.half_ext.y + margin;
+    int2 lo = int2(clamp(car.center - reach + 50.0f, 0.0f, 99.0f));
+    int2 hi = int2(clamp(car.center + reach + 50.0f, 0.0f, 99.0f));
+    constant auto& mask = tw.bounds[slot];
+    return uint2(mask[0][hi.x][0], mask[0][hi.x][1]) & uint2(mask[1][lo.x][0], mask[1][lo.x][1]) &
+           uint2(mask[2][hi.y][0], mask[2][hi.y][1]) & uint2(mask[3][lo.y][0], mask[3][lo.y][1]);
+}
+
+inline uint pop_candidate(thread uint2& bits) {
+    uint word = bits.x == 0u ? 1u : 0u;
+    uint i = ctz(bits[word]);
+    bits[word] &= bits[word] - 1u;
+    return word * 32u + i;
+}
+
 inline GpuContact probe_contact_gpu(GpuObb car, int floor_slot, int ramp_idx, bool connected,
                                     constant GpuTowerData& tw) {
     GpuContact best;
@@ -940,47 +958,17 @@ inline GpuContact probe_contact_gpu(GpuObb car, int floor_slot, int ramp_idx, bo
     if (fl.n_obs == 0u) return best;
 
     uint o_base = uint(floor_slot) * kGpuMaxObsPerFloor;
-    if ((fl.flags & 8u) != 0u) {
-        float car_reach = car.half_ext.x + car.half_ext.y;
-        int x0 = clamp(int(floor((car.center.x - car_reach - fl.min_x) * fl.inv_cell_x)), 0, int(kGpuGridNx) - 1);
-        int x1 = clamp(int(floor((car.center.x + car_reach - fl.min_x) * fl.inv_cell_x)), 0, int(kGpuGridNx) - 1);
-        int y0 = clamp(int(floor((car.center.y - car_reach - fl.min_y) * fl.inv_cell_y)), 0, int(kGpuGridNy) - 1);
-        int y1 = clamp(int(floor((car.center.y + car_reach - fl.min_y) * fl.inv_cell_y)), 0, int(kGpuGridNy) - 1);
-        uint seen0 = 0u, seen1 = 0u;
-        uint best_idx = 0xFFFFFFFFu;
-        uint off_base = uint(floor_slot) * (kGpuGridCells + 1u);
-        uint idx_base = uint(floor_slot) * kGpuMaxGridIndices;
-        for (int cy = y0; cy <= y1; ++cy) {
-            int rb = cy * int(kGpuGridNx);
-            for (int cx = x0; cx <= x1; ++cx) {
-                uint cell = uint(rb + cx);
-                ushort beg = tw.cell_offsets[off_base + cell];
-                ushort end = tw.cell_offsets[off_base + cell + 1u];
-                for (ushort k = beg; k < end; ++k) {
-                    uint oi = uint(tw.grid_obs_indices[idx_base + k]);
-                    if (oi < 32u) {
-                        uint bit = 1u << oi;
-                        if ((seen0 & bit) != 0u) continue;
-                        seen0 |= bit;
-                    } else {
-                        uint bit = 1u << (oi - 32u);
-                        if ((seen1 & bit) != 0u) continue;
-                        seen1 |= bit;
-                    }
-                    GpuContact c = collide_obb_obb_gpu(car, tw.obstacles[o_base + oi]);
-                    if (c.hit && (!best.hit || c.depth > best.depth || (c.depth == best.depth && oi < best_idx))) {
-                        best = c;
-                        best_idx = oi;
-                    }
-                }
-            }
-        }
-        return best;
-    }
-
-    for (uint oi = 0; oi < fl.n_obs; ++oi) {
+    // Match deepest_contact's grid tie break. An obstacle wins against a
+    // boundary at equal depth, then the first obstacle in index order wins.
+    bool boundary = (fl.flags & 8u) != 0u;
+    uint2 bits = nearby_gpu(car, floor_slot, 0.0f, tw);
+    while (any(bits != 0u)) {
+        uint oi = pop_candidate(bits);
         GpuContact c = collide_obb_obb_gpu(car, tw.obstacles[o_base + oi]);
-        if (c.hit && (!best.hit || c.depth > best.depth)) best = c;
+        if (c.hit && (!best.hit || c.depth > best.depth || (boundary && c.depth == best.depth))) {
+            best = c;
+            boundary = false;
+        }
     }
     return best;
 }
@@ -1000,74 +988,43 @@ inline void pillar_clearance_gpu(GpuObb car, int floor_slot, float within, const
     out_gap = 1e30f;
     out_pid = -1;
     constant GpuFloorMeta& fl = tw.floors[floor_slot];
-    if (fl.n_obs == 0u || (fl.flags & 8u) == 0u) return;
-
-    float car_reach = car.half_ext.x + car.half_ext.y + within;
-    int x0 = clamp(int(floor((car.center.x - car_reach - fl.min_x) * fl.inv_cell_x)), 0, int(kGpuGridNx) - 1);
-    int x1 = clamp(int(floor((car.center.x + car_reach - fl.min_x) * fl.inv_cell_x)), 0, int(kGpuGridNx) - 1);
-    int y0 = clamp(int(floor((car.center.y - car_reach - fl.min_y) * fl.inv_cell_y)), 0, int(kGpuGridNy) - 1);
-    int y1 = clamp(int(floor((car.center.y + car_reach - fl.min_y) * fl.inv_cell_y)), 0, int(kGpuGridNy) - 1);
-
-    uint seen0 = 0u, seen1 = 0u;
-    uint off_base = uint(floor_slot) * (kGpuGridCells + 1u);
-    uint idx_base = uint(floor_slot) * kGpuMaxGridIndices;
+    uint2 bits = nearby_gpu(car, floor_slot, within, tw) &
+                 uint2(tw.pillars[floor_slot][0], tw.pillars[floor_slot][1]);
     uint o_base = uint(floor_slot) * kGpuMaxObsPerFloor;
-
     bool have_pts = false;
     float2 cp[4];
-
-    for (int cy = y0; cy <= y1; ++cy) {
-        int rb = cy * int(kGpuGridNx);
-        for (int cx = x0; cx <= x1; ++cx) {
-            uint cell = uint(rb + cx);
-            ushort beg = tw.pillar_offsets[off_base + cell];
-            ushort end = tw.pillar_offsets[off_base + cell + 1u];
-            for (ushort k = beg; k < end; ++k) {
-                uint oi = uint(tw.grid_pil_indices[idx_base + k]);
-                if (oi < 32u) {
-                    uint bit = 1u << oi;
-                    if ((seen0 & bit) != 0u) continue;
-                    seen0 |= bit;
-                } else {
-                    uint bit = 1u << (oi - 32u);
-                    if ((seen1 & bit) != 0u) continue;
-                    seen1 |= bit;
-                }
-                constant GpuObstacle& o = tw.obstacles[o_base + oi];
-                float2 d = car.center - float2(o.cx, o.cy);
-                float reach = car_reach + o.hx + o.hy;
-                if (fabs(d.x) > reach || fabs(d.y) > reach) continue;
-                int pid = fl.floor_index * 1024 + int(oi);
-                if (collide_obb_obb_gpu(car, o).hit) {
-                    out_gap = 0.0f;
-                    out_pid = pid;
-                    return;
-                }
-                if (!have_pts) {
-                    float2 ex = car.ax * car.half_ext.x, ey = car.ay * car.half_ext.y;
-                    cp[0] = car.center + ex + ey; cp[1] = car.center - ex + ey;
-                    cp[2] = car.center - ex - ey; cp[3] = car.center + ex - ey;
-                    have_pts = true;
-                }
-                float dist_o = 1e30f;
-                for (int i = 0; i < 4; ++i) dist_o = min(dist_o, point_obs_dist(cp[i], o));
-                float2 oex = float2(o.cos_a * o.hx, o.sin_a * o.hx);
-                float2 oey = float2(-o.sin_a * o.hy, o.cos_a * o.hy);
-                float2 oc = float2(o.cx, o.cy);
-                float2 op[4] = {oc + oex + oey, oc - oex + oey, oc - oex - oey, oc + oex - oey};
-                for (int i = 0; i < 4; ++i) {
-                    float2 dd = op[i] - car.center;
-                    float lx = dot(dd, car.ax);
-                    float ly = dot(dd, car.ay);
-                    float dx = max(fabs(lx) - car.half_ext.x, 0.0f);
-                    float dy = max(fabs(ly) - car.half_ext.y, 0.0f);
-                    dist_o = min(dist_o, sqrt(dx * dx + dy * dy));
-                }
-                if (dist_o < out_gap || (dist_o == out_gap && pid < out_pid)) {
-                    out_gap = dist_o;
-                    out_pid = pid;
-                }
-            }
+    while (any(bits != 0u)) {
+        uint oi = pop_candidate(bits);
+        constant GpuObstacle& o = tw.obstacles[o_base + oi];
+        int pid = fl.floor_index * 1024 + int(oi);
+        if (collide_obb_obb_gpu(car, o).hit) {
+            out_gap = 0.0f;
+            out_pid = pid;
+            return;
+        }
+        if (!have_pts) {
+            float2 ex = car.ax * car.half_ext.x, ey = car.ay * car.half_ext.y;
+            cp[0] = car.center + ex + ey; cp[1] = car.center - ex + ey;
+            cp[2] = car.center - ex - ey; cp[3] = car.center + ex - ey;
+            have_pts = true;
+        }
+        float dist_o = 1e30f;
+        for (int i = 0; i < 4; ++i) dist_o = min(dist_o, point_obs_dist(cp[i], o));
+        float2 oex = float2(o.cos_a * o.hx, o.sin_a * o.hx);
+        float2 oey = float2(-o.sin_a * o.hy, o.cos_a * o.hy);
+        float2 oc = float2(o.cx, o.cy);
+        float2 op[4] = {oc + oex + oey, oc - oex + oey, oc - oex - oey, oc + oex - oey};
+        for (int i = 0; i < 4; ++i) {
+            float2 dd = op[i] - car.center;
+            float lx = dot(dd, car.ax);
+            float ly = dot(dd, car.ay);
+            float dx = max(fabs(lx) - car.half_ext.x, 0.0f);
+            float dy = max(fabs(ly) - car.half_ext.y, 0.0f);
+            dist_o = min(dist_o, sqrt(dx * dx + dy * dy));
+        }
+        if (dist_o < out_gap || (dist_o == out_gap && pid < out_pid)) {
+            out_gap = dist_o;
+            out_pid = pid;
         }
     }
 }
@@ -3071,6 +3028,8 @@ kernel void gpu_extract_obs_priv(device const GpuEnvState* envs  [[buffer(0)]],
         float raw = tg_obs[c];
         float norm = clamp((raw - obs_mean[c]) * obs_inv_s[c], -10.0f, 10.0f);
         out_obs_bf16[ob_base + c] = bfloat(norm);
+        if (rt.sample_mode == 2u)
+            reinterpret_cast<device half*>(out_raw_debug)[env_idx * kObsDimS + c] = half(bfloat(norm));
         if (rt.collect_obs_stats != 0u) {
             atomic_fetch_add_explicit(&obs_sum[c], raw, memory_order_relaxed);
             atomic_fetch_add_explicit(&obs_sq[c], raw * raw, memory_order_relaxed);

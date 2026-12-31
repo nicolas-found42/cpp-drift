@@ -741,6 +741,19 @@ int run_headless_capture(const std::string& out_dir) {
                            {86.0f, 40.0f, 76.0f}, {0.0f, 15.0f, 0.0f}, 1.05f, 1.0f, 0, 1.5f,
                            nullptr, nullptr, nullptr);
     }
+    if (ok) {
+        sim = drift::Simulation(sim.params(), drift::make_garage(drift::Level::TokyoB2,
+                                                                 drift::make_run_tower(2027)));
+        ok = renderer.set_garage(sim.garage()) &&
+             capture("25_pillar_walls.ppm", 1280, 720, sim.state(), {-32.0f, 2.4f, 18.5f},
+                     {-8.0f, 0.6f, 10.0f}, 1.08f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
+    }
+    if (ok) {
+        sim.set_floor(6);
+        const float deck = static_cast<float>(sim.garage().base_z);
+        ok = capture("26_roof_walls.ppm", 1280, 720, sim.state(), {-22.0f, deck + 45.0f, 37.0f},
+                     {0.0f, deck, 0.0f}, 1.15f, 1.0f, 0, 1.5f, nullptr, nullptr, nullptr);
+    }
     const auto samples = renderer.sample_count();
     {
         [[maybe_unused]] gfx::FrameScope frame_scope;
@@ -801,7 +814,12 @@ int run_game(const app::Options& options) {
         return 1;
     }
     SDL_SetWindowMinimumSize(window, 320, 200);
-    drift::Simulation sim;
+    auto run_seed = static_cast<std::uint64_t>(SDL_GetPerformanceCounter());
+    auto layout = [&](drift::Level level) {
+        if (window_smoke.enabled()) return drift::make_garage(level);
+        return drift::make_garage(level, drift::make_run_tower(++run_seed));
+    };
+    drift::Simulation sim(drift::VehicleParams{}, layout(drift::Level::TokyoB2));
     drift::DriftAiDriver ai_driver;
     drift::FixedStepClock clock(drift::Simulation::kHz, 100'000'000ULL, 24);
     gfx::Renderer renderer;
@@ -882,7 +900,13 @@ int run_game(const app::Options& options) {
                 "B engine map, X assist, Q/E shift, T auto/manual, N level, P/Esc pause, "
                 "F fullscreen, H help, Cmd+Q quit\n");
 
-    auto reset_run = [&] {
+    auto start_run = [&](drift::Level level) {
+        auto next = layout(level);
+        if (!renderer.set_garage(next)) {
+            std::fprintf(stderr, "rx7drift: could not build the %s mesh\n", drift::level_name(level));
+            return;
+        }
+        sim = drift::Simulation(sim.params(), std::move(next));
         if (!window_smoke.enabled()) {
             sim.set_pickup_seed(sim.pickup_seed() ^
                                 (static_cast<std::uint64_t>(SDL_GetPerformanceCounter()) * 0x9e3779b97f4a7c15ULL));
@@ -917,16 +941,8 @@ int run_game(const app::Options& options) {
     auto toggle_assist = [&] { sim.set_stability_assist(sim.params().stability_assist > 0.0 ? 0.0 : 1.0); };
     // Next level: the car keeps its setup (diff, engine map, assist) and starts in the new
     // level's spawn box; the session best carries over, the run's score does not.
-    auto switch_level = [&] {
-        drift::Garage next = drift::make_garage(drift::next_level(sim.garage().level));
-        if (!renderer.set_garage(next)) {
-            std::fprintf(stderr, "rx7drift: could not build the %s mesh\n",
-                         drift::level_name(next.level));
-            return;
-        }
-        sim = drift::Simulation(sim.params(), std::move(next));
-        reset_run();
-    };
+    auto switch_level = [&] { start_run(drift::next_level(sim.garage().level)); };
+    auto reset_run = [&] { start_run(sim.garage().level); };
 
     auto poll_events = [&] {
         SDL_Event e;

@@ -688,3 +688,76 @@ TEST_CASE(collision, sweep_tests_the_rotating_car_corner_between_clear_poses) {
     CHECK(std::abs(swept.state().yaw_rate) < std::abs(unswept.state().yaw_rate));
     CHECK(is_clear(g, swept.car_box(swept.state())));
 }
+
+TEST_CASE(collision, seeded_run_links_real_pillars_and_keeps_objectives_reachable) {
+    const auto classic = shared_parking_tower();
+    // Seeds 405 and 464 used to pinch off the route to a Slalom pickup.
+    for (std::uint64_t seed_index = 0; seed_index < 34; ++seed_index) {
+        const std::uint64_t seed = seed_index < 32 ? seed_index : (seed_index == 32 ? 405 : 464);
+        const auto tower = make_run_tower(seed);
+        const auto replay = make_run_tower(seed);
+        const auto other = make_run_tower(seed + 1);
+        for (const Garage& g : tower->floors) {
+            const int f = g.floor_index;
+            REQUIRE(g.parking_tower() == tower.get());
+            REQUIRE(g.obstacle_grid && g.obstacle_grid->matches(g.obstacles));
+            CHECK(g.obstacles.size() <= 64);
+            CHECK(g.obstacle_grid->pillar_indices.size() <= 512);
+            const auto start = classic->floor(f).obstacles.size();
+            REQUIRE(g.obstacles.size() == replay->floor(f).obstacles.size());
+            int diagonal = 0, straight = 0;
+            bool changed = g.obstacles.size() != other->floor(f).obstacles.size();
+            for (auto i = start; i < g.obstacles.size(); ++i) {
+                const Obstacle& o = g.obstacles[i];
+                REQUIRE(o.kind == ObstacleKind::LinkWall);
+                const OBB& wall = o.box;
+                const auto& copy = replay->floor(f).obstacles[i].box;
+                CHECK(wall.center == copy.center && wall.angle == copy.angle && wall.half == copy.half);
+                changed = changed || wall.center != other->floor(f).obstacles[i].box.center;
+                if (std::abs(std::sin(2.0 * wall.angle)) > 1e-6) ++diagonal;
+                else ++straight;
+                for (double sign : {-1.0, 1.0}) {
+                    const Vec2 end = wall.center + heading_vec(wall.angle) * (sign * wall.half.x);
+                    CHECK(std::any_of(g.obstacles.begin(), g.obstacles.end(), [&](const Obstacle& p) {
+                        return p.kind == ObstacleKind::Pillar && length(p.box.center - end) < 1e-6;
+                    }));
+                }
+                CHECK(!is_clear(g, {wall.center, {0.1, 0.1}, 0.0}));
+                for (auto j = start; j < i; ++j) CHECK(!collide_obb_obb(wall, g.obstacles[j].box).hit);
+            }
+            CHECK_MSG(diagonal && straight && diagonal + straight >= 4 && changed,
+                      "seed %u floor %d has %d diagonal, %d straight", unsigned(seed), f, diagonal, straight);
+
+            Simulation sim(kP, make_garage(g.level, tower));
+            sim.set_pickup_seed(seed);
+            REQUIRE(sim.pickups().size() == kFloorPickupCount);
+            CHECK(is_clear(g, sim.car_box(sim.state())));
+            // Flood one-metre cells using the car's turning envelope. Include a
+            // margin for travel between samples, then check capture range and portals.
+            constexpr int width = 101, height = 89;
+            std::array<bool, width * height> seen{};
+            auto index = [](Vec2 p) { return static_cast<std::size_t>(p.x + 50 + (p.y + 44) * width); };
+            std::vector<Vec2> reachable{g.spawn_pos};
+            seen[index(g.spawn_pos)] = true;
+            for (std::size_t n = 0; n < reachable.size(); ++n) {
+                for (Vec2 dir : {Vec2{1, 0}, Vec2{-1, 0}, Vec2{0, 1}, Vec2{0, -1}}) {
+                    const Vec2 p = reachable[n] + dir;
+                    if (std::abs(p.x) > 47 || std::abs(p.y) > 41 || seen[index(p)]) continue;
+                    seen[index(p)] = true;
+                    if (is_clear(g, {p, {2.5, 2.5}, 0.0})) reachable.push_back(p);
+                }
+            }
+            const auto near = [&](Vec2 target, double radius) {
+                return std::any_of(reachable.begin(), reachable.end(),
+                                   [&](Vec2 p) { return length_sq(target - p) <= radius * radius; });
+            };
+            for (const auto& pk : sim.pickups())
+                CHECK_MSG(near(pk.pos, kPickupRadius), "seed %u floor %d pickup %.1f %.1f", unsigned(seed), f,
+                          pk.pos.x, pk.pos.y);
+            for (const auto& r : tower->ramps) {
+                if (f == r.lower_floor) CHECK(near(r.lower_portal(), 1.0));
+                if (f == r.upper_floor) CHECK(near(r.upper_portal(), 1.0));
+            }
+        }
+    }
+}

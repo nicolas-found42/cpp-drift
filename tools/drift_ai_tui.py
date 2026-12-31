@@ -2555,6 +2555,9 @@ def draw_corner_minimap(can: PixelCanvas, st: HudState, df: DisplayFrame,
                 for px in range(min(x0, x1), max(x0, x1) + 1):
                     can.set_px(px, py, rc)
 
+    for ax, ay, bx, by in st.floors_by_idx.get(view_fl, {}).get("links", ()):
+        can.line(*to_mm(ax, ay), *to_mm(bx, by), C_AMBER)
+
     # Faint pillars
     fl_info = st.floors_by_idx.get(view_fl, {})
     for px_w, py_w in fl_info.get("pillars", []):
@@ -2619,6 +2622,9 @@ def draw_external_minimap(buf: ScreenBuffer, st: HudState, df: DisplayFrame,
             for py in range(min(y0, y1), max(y0, y1) + 1):
                 for px in range(min(x0, x1), max(x0, x1) + 1):
                     can.set_px(px, py, rc)
+
+    for ax, ay, bx, by in st.floors_by_idx.get(view_fl, {}).get("links", ()):
+        can.line(*to_mm(ax, ay), *to_mm(bx, by), C_AMBER)
 
     # Subtle structural pillars (blended softly so they never smear into solid walls)
     for px_w, py_w in st.floors_by_idx.get(view_fl, {}).get("pillars", []):
@@ -3004,6 +3010,9 @@ def render_map_panel(buf: ScreenBuffer, st: HudState, df: DisplayFrame,
                 else:
                     can.blend_px(p_c[0], p_c[1], MAP_DRIVE_TRAIL, 0.55 * fade)
         prev_s = sk
+
+    for ax, ay, bx, by in st.floors_by_idx.get(view_fl, {}).get("links", ()):
+        can.line(*world_to_px(ax, ay), *world_to_px(bx, by), C_AMBER)
 
     # 4. Solid Structural Pillars with Drop Shadow (popping off the floor in 2.5D)
     fl_info = st.floors_by_idx.get(view_fl, {})
