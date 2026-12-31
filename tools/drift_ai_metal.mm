@@ -5790,13 +5790,17 @@ bool MetalTrainer::run_sim_parity_test() {
                     const double imp = cpu_sims[eu].last_impact_impulse();
                     if (sc.crashed) {
                         crashed = true;
-                        step_r -= (prev_c / 50.0) + 3.5;
+                        step_r -= (prev_c / 50.0) + 18.0;
                         break;
                     }
-                    if (imp > 50.0) step_r -= 0.25 * std::min(imp / std::max(hth, 1.0), 1.0);
+                    if (imp > 50.0) step_r -= 0.60 * std::min(imp / std::max(hth, 1.0), 1.0);
                     step_r += ((sc.total + sc.combo) - prev_pts) / 50.0;
                     if (sc.pickup_collected_this_tick) step_r += sc.drifting ? 2.5 : 1.5;
                     step_r += progress[eu].reward(sc, st.floor_index != prev_fl, fresh);
+                    if (sc.gate_banked_this_tick && st.floor_index != prev_fl) {
+                        if (progress[eu].follow_through) step_r += 16.0;
+                        else if (st.floor_index > prev_fl) step_r -= 24.0;
+                    }
                     if (sc.early_ramp_penalty) step_r -= 18.0;
                     if (sc.rapid_flips > prev_flips) {
                         const int df = sc.rapid_flips - prev_flips;
@@ -5804,7 +5808,7 @@ bool MetalTrainer::run_sim_parity_test() {
                     }
                     if (sc.circling) step_r -= 0.025;
                     if (sc.zigzagging) step_r -= 0.120;
-                    if (sc.scraping) step_r -= 0.015;
+                    if (sc.scraping) step_r -= 0.040;
                 }
                 if (hb_toggled) step_r -= 0.18;
                 if (t > 0) {

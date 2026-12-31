@@ -732,9 +732,71 @@ struct EvalSummary {
     double selection_score{0.0};
 };
 
+inline AiEvalMetrics evaluate_policy_seeded(const PolicyWeights& weights, const Garage& garage,
+                                            std::uint64_t pickup_seed, double duration_s,
+                                            const DriverSetup& setup) noexcept {
+    Simulation sim(apply_driver_setup(VehicleParams{}, setup), garage);
+    sim.set_pickup_seed(pickup_seed);
+    DriftAiDriver driver(weights, setup);
+    AiEvalMetrics m{};
+    const int total_ticks =
+        std::max(1, static_cast<int>(std::llround(std::max(duration_s, 0.0) * Simulation::kHz)));
+    int drift_ticks = 0, stationary_ticks = 0, prev_floor = sim.state().floor_index;
+    unsigned consecutive_slow = 0;
+    bool recovering = false;
+    Vec2 recovery_start{};
+    double speed_sum = 0.0;
+    AiDescentProgress descent(prev_floor);
+    for (int t = 0; t < total_ticks; ++t) {
+        sim.step(driver.next_control(sim));
+        const auto& sc = sim.score();
+        const auto& st = sim.state();
+        const double spd = length(st.vel);
+        speed_sum += spd;
+        if (spd < 1.0) ++stationary_ticks;
+        consecutive_slow = spd < 1.0 ? consecutive_slow + 1 : 0;
+        descent.observe(prev_floor, st.floor_index, sc);
+        if (st.floor_index != prev_floor) {
+            ++m.floor_changes;
+            prev_floor = st.floor_index;
+        }
+        if (sc.drifting) ++drift_ticks;
+        if (sc.crashed) {
+            ++m.impacts;
+            stationary_ticks += total_ticks - t - 1;
+            break;
+        }
+        if (!recovering && consecutive_slow >= 2 * Simulation::kHz) {
+            recovering = true;
+            recovery_start = st.pos;
+            ++m.recovery_attempts;
+        } else if (recovering && !sc.scraping && st.gear > 0 && spd >= 4.5 &&
+                   length(st.pos - recovery_start) >= 4.0) {
+            ++m.recoveries;
+            recovering = false;
+        }
+    }
+    const auto& final_sc = sim.score();
+    const double actual_s = static_cast<double>(total_ticks) * Simulation::kDt;
+    m.banked_score = final_sc.total;
+    m.final_combo = final_sc.combo;
+    m.total_score = final_sc.total + final_sc.combo;
+    m.points_per_second = actual_s > 0.0 ? m.total_score / actual_s : 0.0;
+    m.drift_fraction = static_cast<double>(drift_ticks) / static_cast<double>(total_ticks);
+    m.stationary_fraction = static_cast<double>(stationary_ticks) / static_cast<double>(total_ticks);
+    m.mean_speed_ms = speed_sum / static_cast<double>(total_ticks);
+    m.pickups_collected = final_sc.total_pickups_collected;
+    m.floors_cleared = final_sc.floors_cleared;
+    m.early_ramp_entries = final_sc.early_ramp_entries;
+    m.banked_descents = std::popcount(descent.mask);
+    m.completed_descent = descent.complete;
+    return m;
+}
+
 EvalSummary eval_policy_on_towers(const PolicyWeights& weights, std::uint64_t seed_base,
                                   int n_towers, double seconds, bool all_floors, int threads,
-                                  const std::string& csv_path = {}) {
+                                  const std::string& csv_path = {},
+                                  bool match_pickup_seed = true) {
     struct Job {
         std::uint64_t seed;
         int floor_idx;
@@ -763,7 +825,9 @@ EvalSummary eval_policy_on_towers(const PolicyWeights& weights, std::uint64_t se
                 auto& j = jobs[idx];
                 const auto tower = make_run_tower(j.seed);
                 const Garage g = make_garage(level_for_floor_index(j.floor_idx), tower);
-                j.m = evaluate_policy_headless(weights, g, seconds, VehicleParams{}, setup);
+                j.m = match_pickup_seed
+                          ? evaluate_policy_seeded(weights, g, j.seed, seconds, setup)
+                          : evaluate_policy_headless(weights, g, seconds, VehicleParams{}, setup);
             }
         });
     }
@@ -1391,7 +1455,7 @@ int cmd_eval(const Config& cfg) {
     const auto ev = eval_policy_on_towers(policy, cfg.val_seed_base, cfg.val_towers,
                                           cfg.eval_seconds, cfg.eval_all_floors, n_threads,
                                           cfg.csv_path);
-    std::printf("EVAL [%s] seeds=%llu..%llu (%s, %.0fs, %d runs):\n"
+    std::printf("EVAL [%s] seeds=%llu..%llu (pickup_seed=seed, %s, %.0fs, %d runs):\n"
                 "  completed=%d/%d  banked_down=%d  floors_cleared=%d  pickups=%d  early=%d\n"
                 "  impacts=%d  recoveries=%d/%d  pts/s=%.2f  kmh=%.2f  drift=%.1f%%  stat=%.1f%%  sel=%.2f\n",
                 label.c_str(),
