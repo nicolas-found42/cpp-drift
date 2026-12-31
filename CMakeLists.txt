@@ -168,6 +168,16 @@ if(DRIFT_BUILD_TESTS)
     add_test(NAME ai.recovery_self_test COMMAND drift_ai_recover --self-test)
     set_tests_properties(ai.recovery_self_test PROPERTIES LABELS ai TIMEOUT 120)
 
+    add_executable(drift_ai_imitate tools/drift_ai_imitate.cpp)
+    target_link_libraries(drift_ai_imitate PRIVATE drift_physics)
+    if(APPLE)
+        target_link_libraries(drift_ai_imitate PRIVATE "-framework Accelerate")
+        target_compile_definitions(drift_ai_imitate PRIVATE DRIFT_HAS_ACCELERATE=1 ACCELERATE_NEW_LAPACK=1)
+    endif()
+    drift_strict(drift_ai_imitate)
+    add_test(NAME ai.imitate_self_test COMMAND drift_ai_imitate --self-test)
+    set_tests_properties(ai.imitate_self_test PROPERTIES LABELS ai TIMEOUT 120)
+
     # Register the same case IDs the test binary accepts. Track edits to existing
     # source files so adding or renaming a case updates CTest on the next build.
     foreach(source IN LISTS DRIFT_CASE_SOURCES)

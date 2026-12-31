@@ -304,6 +304,40 @@ bool DescentDriver::plan(const Simulation& start, const std::atomic_bool* cancel
     return true;
 }
 
+bool plan_floor_descent(const Simulation& start, const AiInputShaper& shaper,
+                        std::vector<ControllerInput>& commands,
+                        const std::atomic_bool* cancel,
+                        int max_search_budget,
+                        bool allow_down_ramp_start) {
+    commands.clear();
+    if (!start.tower() || start.state().floor_index <= 0 || start.state().manual) return false;
+    if (start.score().crashed) return false;
+    if (start.pickups().size() != kFloorPickupCount) return false;
+    const int floor = start.state().floor_index;
+    const int down_idx = start.tower()->down_ramp_for_floor(floor);
+    if (down_idx < 0) return false;
+    if (start.state().ramp_index >= 0) {
+        if (!allow_down_ramp_start || start.state().ramp_index != down_idx) return false;
+    }
+    for (const auto& pk : start.pickups()) {
+        if (pk.collected) continue;
+        if (!is_finite(pk.pos) || std::abs(pk.pos.x) > kTowerHalfX ||
+            std::abs(pk.pos.y) > kTowerHalfY) return false;
+    }
+    State current{start, shaper, {}, {}};
+    auto routes = std::make_unique<Routes>(current.sim);
+    const std::array<Search, 3> passes{{
+        {17, 1.35, 420, true},
+        {18, .55, 1100, false},
+        {16, 1.5, 1600, false},
+    }};
+    for (Search search : passes) {
+        if (max_search_budget > 0) search.budget = std::min(search.budget, max_search_budget);
+        if (solve_floor(current, *routes, search, commands, cancel)) return true;
+    }
+    return false;
+}
+
 ControlInput DescentDriver::next_control() noexcept {
     if (!substep_) {
         if (exhausted()) return {};
