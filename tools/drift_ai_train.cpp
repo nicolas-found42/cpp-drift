@@ -2441,14 +2441,14 @@ struct DriftEnv {
             if (sc.crashed) {
                 crashed = true;
                 // Exact telescoping reward: subtract the ENTIRE wiped unbanked combo (no phantom
-                // profit for reckless wall slams!) plus a clean impact penalty.
-                step_reward -= (prev_combo / 50.0) + 3.5;
+                // profit for reckless wall slams!) plus a strong impact penalty worse than stalling.
+                step_reward -= (prev_combo / 50.0) + 18.0;
                 break;
             }
             // Gently discourage low-speed bumper docking into walls/pillars (which otherwise
             // stays below the crash threshold and leaves the car nose-pinned at 0 km/h!).
             if (imp > 50.0) {
-                step_reward -= 0.25 * std::min(imp / std::max(hard_thresh, 1.0), 1.0);
+                step_reward -= 0.60 * std::min(imp / std::max(hard_thresh, 1.0), 1.0);
             }
 
             const double delta = now_pts - prev_pts;
@@ -2457,6 +2457,11 @@ struct DriftEnv {
                 step_reward += sc.drifting ? 2.5 : 1.5;
             }
             step_reward += progress.reward(sc, st.floor_index != prev_fl, fresh_descent);
+            // Strongly favor descending the tower over banking upward or looping.
+            if (sc.gate_banked_this_tick && st.floor_index != prev_fl) {
+                if (progress.follow_through) step_reward += 16.0;
+                else if (st.floor_index > prev_fl) step_reward -= 24.0;
+            }
             if (sc.early_ramp_penalty) {
                 step_reward -= 18.0;
             }
@@ -2468,7 +2473,7 @@ struct DriftEnv {
             }
             if (sc.circling) step_reward -= 0.025;
             if (sc.zigzagging) step_reward -= 0.120;
-            if (sc.scraping) step_reward -= 0.015;
+            if (sc.scraping) step_reward -= 0.040;
         }
 
         if (hb_toggled) step_reward -= 0.18;

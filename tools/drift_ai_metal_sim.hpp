@@ -3490,10 +3490,12 @@ kernel void gpu_step_envs(device GpuEnvState* envs          [[buffer(0)]],
 
         // DriftEnv per-substep reward
         if (prev_rmp < 0 && e.ramp_index >= 0) { ramp_entered = true; e.entered_ramp_ep = 1; }
+        bool went_up_bank = false;
         if (e.floor_index != prev_fl) {
             // A free ramp drill or a back-and-forth bank cannot earn the descent chain.
             bool earned = (e.pk_flags & (4u | 16u)) == 4u && e.floor_index < prev_fl &&
                           (e.ep_visited_mask & (1u << uint(e.floor_index))) == 0u;
+            went_up_bank = (e.pk_flags & 4u) != 0u && e.floor_index > prev_fl;
             e.pk_flags &= ~(16u | 32u);
             if (earned) e.pk_flags |= 32u;
             floor_changed = true;
@@ -3503,12 +3505,14 @@ kernel void gpu_step_envs(device GpuEnvState* envs          [[buffer(0)]],
         float hth = cfg.mass * ccs * 0.55f;
         if (combo_crash) {
             crashed = true;
-            step_reward -= (prev_combo / 50.0f) + 3.5f;
+            // Make hard impacts clearly worse than stalling (-10) and grabbing one pickup (+12..+20).
+            step_reward -= (prev_combo / 50.0f) + 18.0f;
             break;
         }
-        if (max_imp > 50.0f) step_reward -= 0.25f * min(max_imp / max(hth, 1.0f), 1.0f);
+        if (max_imp > 50.0f) step_reward -= 0.60f * min(max_imp / max(hth, 1.0f), 1.0f);
         step_reward += (now_pts - prev_pts) / 50.0f;
-        if ((e.pk_flags & 4u) != 0u) step_reward += (e.pk_flags & 32u) != 0u ? 32.0f : 8.0f;
+        if ((e.pk_flags & 4u) != 0u) step_reward += (e.pk_flags & 32u) != 0u ? 48.0f : 8.0f;
+        if (went_up_bank) step_reward -= 24.0f;
         if ((e.pk_flags & 2u) != 0u) {
             step_reward += ((e.sc_flags & 1) != 0) ? 2.5f : 1.5f;
             if ((e.pk_flags & 1u) != 0u) step_reward += 6.0f;
@@ -3523,7 +3527,7 @@ kernel void gpu_step_envs(device GpuEnvState* envs          [[buffer(0)]],
         }
         if ((e.sc_flags & 8) != 0) step_reward -= 0.025f;
         if ((e.sc_flags & 16) != 0) step_reward -= 0.120f;
-        if ((e.sc_flags & 4) != 0) step_reward -= 0.015f;
+        if ((e.sc_flags & 4) != 0) step_reward -= 0.040f;
     }
 
     // 4. Camera update, stall/anti-exploit penalties & PBRS
