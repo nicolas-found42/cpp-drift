@@ -2435,13 +2435,10 @@ struct DriftEnv {
             }
 
             const double now_pts = sc.total + sc.combo;
-            const bool combo_wiped = sc.combo_lost_to_impact;
             const double hard_thresh =
                 sim.params().mass * sim.garage().combo_crash_speed * 0.55;
             const double imp = sim.last_impact_impulse();
-            const bool hard_hit = (prev_combo == 0.0 && imp > hard_thresh);
-
-            if (combo_wiped || hard_hit) {
+            if (sc.crashed) {
                 crashed = true;
                 // Exact telescoping reward: subtract the ENTIRE wiped unbanked combo (no phantom
                 // profit for reckless wall slams!) plus a clean impact penalty.
@@ -2449,7 +2446,7 @@ struct DriftEnv {
                 break;
             }
             // Gently discourage low-speed bumper docking into walls/pillars (which otherwise
-            // bypasses hard_hit and leaves the car nose-pinned at 0 km/h!).
+            // stays below the crash threshold and leaves the car nose-pinned at 0 km/h!).
             if (imp > 50.0) {
                 step_reward -= 0.25 * std::min(imp / std::max(hard_thresh, 1.0), 1.0);
             }
@@ -2770,6 +2767,7 @@ void append_demo_trace_json(std::ostream& out, const PolicyWeights& w, const Dri
     for (int t = 0; t < total_ticks; ++t) {
         const ControlInput in = drv.next_control(sim);
         sim.step(in);
+        if (sim.score().crashed) break;
         if (t % kSampleEvery != 0) continue;
         const CarState& st = sim.state();
         const DriftScore& sc = sim.score();
@@ -3697,7 +3695,7 @@ int drift_main(int argc, char** argv) {
                     if (++sub >= kAiControlSubsteps) sub = 0;
                     sim.step(held);
                 }
-                if (sim.score().combo_lost_to_impact) ++ep_impacts;
+                if (sim.score().crashed) { ++ep_impacts; break; }
             }
             if (ep_impacts == 0 && (sim.score().total + sim.score().combo) > 3000.0) {
                 dataset.insert(dataset.end(), ep_pairs.begin(), ep_pairs.end());

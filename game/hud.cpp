@@ -948,11 +948,18 @@ void draw_ticket(HudBatch& b, const HudLayout& l, const HudState& s, float W, fl
     }
 
     const float left = x + 12 * u;
-    b.text("PAUSED", left, label_y(y + 46 * u, 28 * u), 28 * u, kInk, false);
-    draw_text_right(b, "一時停止", split - 12 * u, label_y(y + 48 * u, 10 * u, Face::Serif), 10 * u, kInk,
-                    false, 0.5f * u, Face::Serif);
+    if (s.run_end == RunEnd::None) {
+        b.text("PAUSED", left, label_y(y + 46 * u, 28 * u), 28 * u, kInk, false);
+        draw_text_right(b, "一時停止", split - 12 * u, label_y(y + 48 * u, 10 * u, Face::Serif), 10 * u, kInk,
+                        false, 0.5f * u, Face::Serif);
+    } else {
+        const char* title = s.run_end == RunEnd::Crash ? "CRASHED" :
+                            s.run_end == RunEnd::Finish ? "B2 REACHED" : "NO ROUTE";
+        const float size = fit_text_px(title, 25 * u, 153 * u, 12 * u);
+        b.text(title, left, label_y(y + 46 * u, size), size, kInk, false);
+    }
     b.rect(left, y + 65 * u, split - left - 12 * u, u, kInk);
-    const char* labels[] = {"Resume",
+    const char* labels[] = {s.run_end == RunEnd::None ? "Resume" : "New run",
                             "Reset run",
                             "Next floor",
                             s.show_help ? "Close controls" : "Show controls",
@@ -1338,6 +1345,11 @@ const HudLayout& build_hud_cached(HudBatch& b, const HudState& s, std::uint32_t 
     draw_needles(b, L, s);
     if (L.banner.visible()) draw_banner(b, L);
     if (L.telemetry.visible()) draw_telemetry(b, L, s);
+    if (s.planning && !s.paused) {
+        const float scale = std::min(L.u, W / 230.f);
+        b.rect(W * .5f - 107 * scale, H * .5f - 16 * scale, 214 * scale, 32 * scale, kYellow);
+        centred(b, "PLANNING ROUTE", W * .5f, H * .5f, 15 * scale, kInk, Face::Mono);
+    }
     if (L.pause.visible()) draw_ticket(b, L, s, W, H);
 
     b.end_frame();

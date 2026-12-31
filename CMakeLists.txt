@@ -62,6 +62,7 @@ add_library(drift_physics STATIC
     physics/src/simulation.cpp
     physics/src/timestep.cpp
     physics/src/drift_ai.cpp
+    physics/src/descent.cpp
     physics/src/drift_ai_weights.cpp)
 target_include_directories(drift_physics PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/physics/include)
 drift_strict(drift_physics)

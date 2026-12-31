@@ -156,6 +156,7 @@ void update_drift_score(DriftScore& sc, const CarState& s, double dt, bool impac
     const double beta_deg = std::abs(beta) * 180.0 / kPi;
     const double speed = length(s.vel);
     sc.angle_deg = (speed > 1.0 && s.gear > 0 && beta_deg < 135.0) ? beta_deg : 0.0;
+    sc.crashed = impact;
     sc.combo_lost_to_impact = false;
     sc.pickup_collected_this_tick = false;
     sc.gate_banked_this_tick = false;

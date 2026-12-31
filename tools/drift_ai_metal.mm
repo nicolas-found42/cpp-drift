@@ -5527,10 +5527,12 @@ bool MetalTrainer::run_sim_parity_test() {
         std::array<int, kEnvs> cpu_stall{};
         std::array<curriculum::Progress, kEnvs> progress{};
         std::array<curriculum::Recovery, kEnvs> recovery{};
-        // The pillar impact must preserve this rollout, including its bootstrap.
+        // Even an episode eligible for stall recovery must terminate on impact.
         recovery[3].remaining = -1;
         gpu_envs[3].recovery_steps = -1;
-        bool saw_continuation = false;
+        bool saw_terminal = false;
+        id<MTLBuffer> terminal_flags = [impl_->dev newBufferWithLength:kSteps * kEnvs
+                                                               options:MTLResourceStorageModeShared];
         std::array<int, kEnvs> cpu_hb_hold{};
         std::array<int, kEnvs> cpu_cl_hold{};
         std::array<int, kEnvs> cpu_cruise{};
@@ -5786,7 +5788,7 @@ bool MetalTrainer::run_sim_parity_test() {
                     }
                     const double hth = cpu_sims[eu].params().mass * cpu_sims[eu].garage().combo_crash_speed * 0.55;
                     const double imp = cpu_sims[eu].last_impact_impulse();
-                    if (sc.combo_lost_to_impact || (prev_c == 0.0 && imp > hth)) {
+                    if (sc.crashed) {
                         crashed = true;
                         step_r -= (prev_c / 50.0) + 3.5;
                         break;
@@ -5874,7 +5876,7 @@ bool MetalTrainer::run_sim_parity_test() {
             [enc setBuffer:impl_->sim_old_y offset:0 atIndex:6];
             [enc setBuffer:impl_->sim_act offset:0 atIndex:7];
             [enc setBuffer:impl_->sim_rew offset:0 atIndex:8];
-            [enc setBuffer:impl_->sim_term offset:0 atIndex:9];
+            [enc setBuffer:terminal_flags offset:0 atIndex:9];
             [enc setBuffer:impl_->sim_trunc offset:0 atIndex:10];
             [enc setBuffer:impl_->sim_nv offset:0 atIndex:11];
             [enc setBuffer:impl_->sim_trunc_states offset:0 atIndex:12];
@@ -5928,18 +5930,22 @@ bool MetalTrainer::run_sim_parity_test() {
                 if (e == 2 && ge.ramp_index >= 0) saw_ramp_gpu = true;
                 if (e == 3 && ge.last_impact > 500.0f) saw_impact_gpu = true;
                 if (ge.recovery_steps != recovery[eu].remaining) return false;
-                if (e == 3 && ge.recovery_steps == 120) saw_continuation = true;
+                if (e == 3 && cpu_sims[eu].score().crashed) {
+                    const auto* flags = static_cast<const std::uint8_t*>(terminal_flags.contents);
+                    if (flags[t * kEnvs + e] != 1u) return false;
+                    saw_terminal = true;
+                }
             }
         }
 
-        const bool ok = perm_ok && saw_ramp_gpu && saw_impact_gpu && saw_continuation &&
+        const bool ok = perm_ok && saw_ramp_gpu && saw_impact_gpu && saw_terminal &&
                         (max_obs_err < 5e-3) && (max_priv_err < 5e-3) && (max_rew_err < 5e-3) &&
                         (max_pos_err < 1e-3) && (max_vel_err < 5e-3) && (max_yaw_err < 1e-3);
         std::printf(
             "Metal 4 GPU Sim parity (2 layouts, 4 scenarios x 32 steps / 256 ticks): "
-            "feistel=%s ramp=%s impact=%s recovery=%s | max_err=[pos=%.2em vel=%.2em/s yaw=%.2erad obs=%.2e priv=%.2e rew=%.2e] -> %s\n",
+            "feistel=%s ramp=%s impact=%s terminal=%s | max_err=[pos=%.2em vel=%.2em/s yaw=%.2erad obs=%.2e priv=%.2e rew=%.2e] -> %s\n",
             perm_ok ? "ok" : "FAIL", saw_ramp_gpu ? "ok" : "FAIL", saw_impact_gpu ? "ok" : "FAIL",
-            saw_continuation ? "ok" : "FAIL",
+            saw_terminal ? "ok" : "FAIL",
             max_pos_err, max_vel_err, max_yaw_err, max_obs_err, max_priv_err, max_rew_err,
             ok ? "PASS" : "FAIL");
         return ok;

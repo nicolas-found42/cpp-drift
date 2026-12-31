@@ -1,20 +1,23 @@
 #include <array>
 #include <cmath>
 
+#include "drift/descent.hpp"
 #include "drift_ai_curriculum.hpp"
 #include "drift_ai_validation.hpp"
 #include "testing.hpp"
 
 using namespace drift;
 
-TEST_CASE(ai, recovery_preserves_one_episode_and_requires_a_real_escape) {
+TEST_CASE(ai, recovery_only_continues_stalls_and_requires_a_real_escape) {
     CarState car{};
     car.gear = 1;
     double reward = -3.5;
     curriculum::Recovery r{};
     CHECK(r.terminate(car, true, false, false, false, reward));
     r.remaining = -1;
-    CHECK(!r.terminate(car, true, false, false, false, reward));
+    CHECK(r.terminate(car, true, false, false, false, reward));
+    CHECK(!r.terminate(car, false, true, false, false, reward));
+    CHECK(r.terminate(car, true, false, false, false, reward));
     CHECK(r.remaining == 120);
     CHECK(!r.terminate(car, false, true, false, false, reward));
     car.vel = {6.0, 0.0};
@@ -150,4 +153,32 @@ TEST_CASE(ai, descent_tracker_sees_every_real_downhill_gate) {
         CHECK(!sim.ramp_gate_open());
     }
     CHECK(descent.complete);
+}
+
+TEST_CASE(ai, route_replays_six_earned_descents_from_a_fresh_roof) {
+    Simulation sim(apply_driver_setup(VehicleParams{}, pretrained_drift_setup()),
+                   make_garage(Level::OpenDeck, make_run_tower(97001)));
+    sim.set_pickup_seed(97001);
+    const auto spawn = sim;
+    DescentDriver driver;
+    const std::atomic_bool cancelled{true};
+    CHECK(!driver.plan(sim, &cancelled));
+    CHECK(driver.exhausted());
+    REQUIRE(driver.plan(sim));
+    CHECK(sim == spawn);
+    AiDescentProgress run(sim.state().floor_index);
+    while (!driver.exhausted() && !run.complete) {
+        const int from = sim.state().floor_index;
+        sim.step(driver.next_control());
+        REQUIRE(!sim.score().crashed);
+        REQUIRE(!sim.score().scraping);
+        run.observe(from, sim.state().floor_index, sim.score());
+    }
+    CHECK(run.complete);
+    CHECK(sim.state().floor_index == 0);
+    CHECK(sim.score().total_pickups_collected == 24);
+    CHECK(sim.score().floors_cleared == 6);
+    CHECK(sim.score().early_ramp_entries == 0);
+    CHECK(!driver.plan(sim));
+    CHECK(driver.exhausted());
 }

@@ -1457,7 +1457,6 @@ AiEvalMetrics evaluate_policy_headless(const PolicyWeights& weights, const Garag
     cells.insert(cell_key(sim.state().floor_index, sim.state().pos));
 
     for (int t = 0; t < total_ticks; ++t) {
-        const double prev_combo = sim.score().combo;
         const ControlInput in = driver.next_control(sim);
         if (t % kAiControlSubsteps == 0) {
             const ControllerInput shaped_pad = driver.last_controller();
@@ -1527,15 +1526,18 @@ AiEvalMetrics evaluate_policy_headless(const PolicyWeights& weights, const Garag
         if (sc.circling) ++circle_ticks;
         if (sc.zigzagging) ++zigzag_ticks;
         if (sc.scraping) ++scrape_ticks;
-        const bool hit = sc.combo_lost_to_impact ||
-                         (prev_combo == 0.0 && sim.last_impact_impulse() >
-                             configured.mass * sim.garage().combo_crash_speed * 0.5);
-        if (hit) ++m.impacts;
-        if (!recovering && (hit || consecutive_slow >= 2 * Simulation::kHz)) {
+        if (sc.crashed) {
+            ++m.impacts;
+            // Keep the requested evaluation horizon as the denominator so
+            // a short burst followed by a crash cannot win on points/sec.
+            stationary_ticks += total_ticks - t - 1;
+            break;
+        }
+        if (!recovering && consecutive_slow >= 2 * Simulation::kHz) {
             recovering = true;
             recovery_start = st.pos;
             ++m.recovery_attempts;
-        } else if (recovering && !hit && !sc.scraping && st.gear > 0 && spd >= 4.5 &&
+        } else if (recovering && !sc.scraping && st.gear > 0 && spd >= 4.5 &&
                    length(st.pos - recovery_start) >= 4.0) {
             ++m.recoveries;
             recovering = false;

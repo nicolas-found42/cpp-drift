@@ -312,8 +312,8 @@ struct AiEvalMetrics {
     double circle_fraction{0.0};    ///< fraction of ticks flagged as circling / donutting
     double zigzag_fraction{0.0};    ///< fraction of ticks flagged as straight-line zig-zagging
     double scrape_fraction{0.0};    ///< fraction of ticks in wall/obstacle contact
-    double stationary_fraction{0.0};         ///< fraction below 1 m/s
-    int recovery_attempts{0};                ///< impacts or sustained stops after launch
+    double stationary_fraction{0.0};         ///< fraction below 1 m/s or out after a crash
+    int recovery_attempts{0};                ///< sustained stops after launch
     int recoveries{0};                       ///< escaped by 4 m and resumed forward driving
     int banked_descents{0};                  ///< distinct downward gates banked
     bool completed_descent{false};           ///< roof to B2 through every gate in order
@@ -334,7 +334,7 @@ struct AiEvalMetrics {
     int floors_cleared{0};          ///< floors cleared (all pickups collected) & banked at gate
     int early_ramp_entries{0};      ///< premature ramp entries penalized before floor clear
     int rapid_flips{0};             ///< rapid / shallow drift sign reversals (manji count)
-    int impacts{0};                 ///< combo-wiping impacts (normal speed > combo_crash_speed)
+    int impacts{0};                 ///< terminal impacts (normal speed > combo_crash_speed)
     int links{0};                   ///< max drift links in a combo
     int shifts{0};                  ///< total manual LB/RB shifts executed
     int max_gear{1};

@@ -588,3 +588,20 @@ TEST_CASE(hud, pickup_and_gate_banners_stay_clear_of_all_panels) {
     const gfx::HudLayout l_early = check_clear(early, 1280, 720);
     CHECK(l_early.banner_title == "EARLY RAMP -50%");
 }
+
+TEST_CASE(hud, run_results_are_distinct_from_pause_and_refresh_cached_ticket) {
+    gfx::HudState s{};
+    const auto live = build(s);
+    s.planning = true;
+    CHECK(!same_batch(build(s), live));
+    s.planning = false;
+    s.paused = true;
+    const auto pause = build(s);
+    gfx::HudBatch batch;
+    for (const auto result : {gfx::RunEnd::Crash, gfx::RunEnd::Finish, gfx::RunEnd::NoRoute}) {
+        s.run_end = result;
+        gfx::build_hud(batch, s, 1280, 720);
+        CHECK(!same_batch(batch, pause));
+        CHECK(same_batch(batch, build(s)));
+    }
+}

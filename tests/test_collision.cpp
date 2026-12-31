@@ -761,3 +761,16 @@ TEST_CASE(collision, seeded_run_links_real_pillars_and_keeps_objectives_reachabl
         }
     }
 }
+
+TEST_CASE(collision, direct_pillar_hit_is_terminal_even_without_a_live_combo) {
+    Simulation sim(kP, single_pillar_garage());
+    auto car = sim.state();
+    car.vel = {14., 0.};
+    car.wheel_omega.fill(14. / kP.wheel_radius);
+    sim.set_state(car);
+    for (unsigned tick = 0; tick < Simulation::kHz && !sim.score().crashed; ++tick) sim.step({});
+    CHECK(sim.score().crashed);
+    CHECK(!sim.score().combo_lost_to_impact);
+    sim.reset();
+    CHECK(!sim.score().crashed);
+}

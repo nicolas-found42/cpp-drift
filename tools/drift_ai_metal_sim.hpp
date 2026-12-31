@@ -3500,10 +3500,8 @@ kernel void gpu_step_envs(device GpuEnvState* envs          [[buffer(0)]],
             e.ep_visited_mask |= (1u << uint(clamp(e.floor_index, 0, 7)));
         }
         float now_pts = e.sc_total + e.sc_combo;
-        bool cw = (e.sc_flags & 32) != 0;
         float hth = cfg.mass * ccs * 0.55f;
-        bool hhit = (prev_combo == 0.0f && max_imp > hth);
-        if (cw || hhit) {
+        if (combo_crash) {
             crashed = true;
             step_reward -= (prev_combo / 50.0f) + 3.5f;
             break;
@@ -3562,7 +3560,7 @@ kernel void gpu_step_envs(device GpuEnvState* envs          [[buffer(0)]],
     // Match curriculum::Recovery. Keep the physical state, action history and
     // PPO bootstrap intact during the single bounded recovery window.
     bool terminated = crashed || stalled;
-    bool continued = e.recovery_steps < 0 && terminated;
+    bool continued = e.recovery_steps < 0 && stalled;
     bool escaped = false;
     if (continued) {
         e.recovery_steps = 120;

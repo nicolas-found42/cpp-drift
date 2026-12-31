@@ -236,7 +236,7 @@ void init_roll_state(RollState& st, const StartCondition& cond, const DriverSetu
 }
 
 StepOutcome roll_step(RollState& st, const PolicyWeights& weights, const DriverSetup& setup,
-                      const Candidate* cand, int override_step, bool stop_on_failure,
+                      const Candidate* cand, int override_step,
                       bool keep_shift_disabled) {
     StepOutcome out{};
     if (!st.camera_initialized) {
@@ -283,17 +283,10 @@ StepOutcome roll_step(RollState& st, const PolicyWeights& weights, const DriverS
     const int prev_ramp = st.sim.state().ramp_index;
 
     for (int sub = 0; sub < kAiControlSubsteps; ++sub) {
-        const DriftScore& before = st.sim.score();
-        const double prev_combo = before.combo;
         st.sim.step(sub == 0 ? first : ctrl);
-        const DriftScore& sc = st.sim.score();
-        const double hard_thresh =
-            st.sim.params().mass * st.sim.garage().combo_crash_speed * 0.55;
-        const bool hit = sc.combo_lost_to_impact ||
-                          (prev_combo == 0.0 && st.sim.last_impact_impulse() > hard_thresh);
-        if (hit) {
+        if (st.sim.score().crashed) {
             crashed = true;
-            if (stop_on_failure) break;
+            break;
         }
     }
     const CarState& end_st = st.sim.state();
@@ -626,7 +619,7 @@ BaseDevRun capture_dev_run(const StartCondition& cond, const PolicyWeights& weig
         ring[static_cast<std::size_t>(t) % kRing] = st;
         const int prev_stall = st.stall_steps;
         const int prev_impacts = st.impacts;
-        const StepOutcome so = roll_step(st, weights, cfg.setup, nullptr, 0, false, false);
+        const StepOutcome so = roll_step(st, weights, cfg.setup, nullptr, 0, false);
         // Broad behavior-preservation rehearsal from every dev trajectory (pre-impact states).
         if (t % 12 == 0 && preserve.size() < 150 && st.impacts == 0 &&
             length(st.sim.state().vel) > 2.5) {
@@ -655,6 +648,7 @@ BaseDevRun capture_dev_run(const StartCondition& cond, const PolicyWeights& weig
             failure_snapshot = ring[static_cast<std::size_t>(snap_step) % kRing];
             failure_snapshot.control_step = snap_step;
         }
+        if (so.crashed) break;
         if (st.stall_steps >= 120 && failure_kind < 0) {
             failure_kind = 1;
             failure_step = t;
@@ -794,7 +788,7 @@ CandidateResult evaluate_candidate(const CapturedFailure& failure, const Candida
 
     for (int k = 0; st.control_step < max_steps; ++k) {
         const bool capture = k < capture_until;
-        const StepOutcome so = roll_step(st, weights, cfg.setup, &cand, k, true, false);
+        const StepOutcome so = roll_step(st, weights, cfg.setup, &cand, k, false);
         res.steps_run = k + 1;
         if (so.crashed) {
             res.early_rejected = true;
@@ -848,12 +842,12 @@ bool verify_snapshot_roundtrip() {
     RollState st{};
     init_roll_state(st, cond, DriverSetup{});
     const PolicyWeights& w = pretrained_drift_policy();
-    for (int t = 0; t < 45; ++t) (void)roll_step(st, w, DriverSetup{}, nullptr, 0, false, false);
+    for (int t = 0; t < 45; ++t) (void)roll_step(st, w, DriverSetup{}, nullptr, 0, false);
     RollState copy = st;
     RollState restored = copy;
     for (int t = 0; t < 60; ++t) {
-        const StepOutcome a = roll_step(st, w, DriverSetup{}, nullptr, 0, false, false);
-        const StepOutcome b = roll_step(restored, w, DriverSetup{}, nullptr, 0, false, false);
+        const StepOutcome a = roll_step(st, w, DriverSetup{}, nullptr, 0, false);
+        const StepOutcome b = roll_step(restored, w, DriverSetup{}, nullptr, 0, false);
         if (!(st.sim.state() == restored.sim.state()) ||
             !(st.sim.score() == restored.sim.score()) || st.sim.ticks() != restored.sim.ticks() ||
             st.sim.last_impact_impulse() != restored.sim.last_impact_impulse() ||

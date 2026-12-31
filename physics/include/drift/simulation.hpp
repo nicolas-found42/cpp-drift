@@ -41,6 +41,7 @@ struct DriftScore {
     bool scraping{false};     ///< touching a wall, pillar or barrier: the slide earns nothing
     bool circling{false};     ///< going in circles / donutting in the same zone: penalized
     bool zigzagging{false};   ///< rapid straight-line fish-tailing ("manji"): penalized
+    bool crashed{false};  ///< this tick exceeded the normal-speed impact threshold, even at zero combo
     bool combo_lost_to_impact{false};  ///< true only on the tick a collision wipes a running combo
     int links{0};             ///< drifts chained into the running combo after the first
     int floor_changes{0};     ///< distinct new floors reached / cleared during the tower run

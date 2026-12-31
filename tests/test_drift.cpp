@@ -686,6 +686,7 @@ TEST_CASE(drift, the_simulation_reports_a_pillar_clip_and_a_scrape) {
     scrape.set_state(pushed);
     scrape.step({.throttle = 0.5});
     CHECK(scrape.score().scraping);
+    CHECK(!scrape.score().crashed);
     CHECK(scrape.last_impact_impulse() < 1.0 * scrape.params().mass);
 }
 

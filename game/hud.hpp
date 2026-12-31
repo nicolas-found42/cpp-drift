@@ -36,7 +36,11 @@ struct HudWheel {
 
 enum class HudButton { Mute = 0, Reset, Pause, Camera, NextFloor, Controls, Telemetry, None };
 
+enum class RunEnd { None, Crash, Finish, NoRoute };
+
 struct HudState {
+    RunEnd run_end{RunEnd::None};
+    bool planning{false};
     HudButton hovered{HudButton::None};
     double speed_kmh{0};
     double rpm{0};

@@ -10,6 +10,8 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <future>
+#include <chrono>
 #include <memory>
 #include <string>
 #include <vector>
@@ -18,6 +20,7 @@
 #include "camera.hpp"
 #include "cli.hpp"
 #include "controller.hpp"
+#include "drift/descent.hpp"
 #include "drift/drift_ai.hpp"
 #include "drift/simulation.hpp"
 #include "effects.hpp"
@@ -44,6 +47,30 @@ EM_ASYNC_JS(void, wait_for_browser_frame, (), {
 namespace {
 
 using gfx::CameraRig;
+// Search on a snapshot. Only the game thread advances the live car.
+struct RouteJob {
+    std::atomic_bool cancel{false};
+    drift::DescentDriver driver;
+    std::future<bool> result;
+
+    void stop() {
+        cancel.store(true);
+        if (result.valid()) result.wait();
+    }
+    ~RouteJob() { stop(); }
+
+    void start(const drift::Simulation& sim) {
+        stop();
+        cancel.store(false);
+#if defined(__EMSCRIPTEN__)
+        constexpr auto launch = std::launch::deferred;
+#else
+        constexpr auto launch = std::launch::async;
+#endif
+        result = std::async(launch, [this, sim] { return driver.plan(sim, &cancel); });
+    }
+};
+
 using fx::ExhaustFlames;
 using fx::SkidMarks;
 using fx::Smoke;
@@ -819,7 +846,9 @@ int run_game(const app::Options& options) {
         if (window_smoke.enabled()) return drift::make_garage(level);
         return drift::make_garage(level, drift::make_run_tower(++run_seed));
     };
-    drift::Simulation sim(drift::VehicleParams{}, layout(drift::Level::TokyoB2));
+    const bool planned = options.ai && !options.neural_only;
+    RouteJob route;
+    drift::Simulation sim(drift::VehicleParams{}, layout(planned ? drift::Level::OpenDeck : drift::Level::TokyoB2));
     drift::DriftAiDriver ai_driver;
     drift::FixedStepClock clock(drift::Simulation::kHz, 100'000'000ULL, 24);
     gfx::Renderer renderer;
@@ -900,6 +929,7 @@ int run_game(const app::Options& options) {
                 "B engine map, X assist, Q/E shift, T auto/manual, N level, P/Esc pause, "
                 "F fullscreen, H help, Cmd+Q quit\n");
 
+    if (planned) route.start(sim);
     auto start_run = [&](drift::Level level) {
         auto next = layout(level);
         if (!renderer.set_garage(next)) {
@@ -913,6 +943,8 @@ int run_game(const app::Options& options) {
         }
         sim.reset();
         ai_driver.reset();
+        hud_state.run_end = gfx::RunEnd::None;
+        paused = false;
         skids.clear();
         smoke.clear();
         flames.clear();
@@ -921,6 +953,7 @@ int run_game(const app::Options& options) {
         camera.set_user_control(0.0f, 0.0f);
         if (options.ai) {
             apply_ai_setup();
+            if (planned) route.start(sim);
         } else {
             camera.snap();
         }
@@ -941,8 +974,16 @@ int run_game(const app::Options& options) {
     auto toggle_assist = [&] { sim.set_stability_assist(sim.params().stability_assist > 0.0 ? 0.0 : 1.0); };
     // Next level: the car keeps its setup (diff, engine map, assist) and starts in the new
     // level's spawn box; the session best carries over, the run's score does not.
-    auto switch_level = [&] { start_run(drift::next_level(sim.garage().level)); };
-    auto reset_run = [&] { start_run(sim.garage().level); };
+    auto switch_level = [&] {
+        auto next = drift::next_level(sim.garage().level);
+        if (planned && next == drift::Level::TokyoB2) next = drift::Level::OpenDeck;
+        start_run(next);
+    };
+    auto reset_run = [&] { start_run(planned ? drift::Level::OpenDeck : sim.garage().level); };
+    auto toggle_pause = [&] {
+        if (hud_state.run_end != gfx::RunEnd::None) reset_run();
+        else paused = !paused;
+    };
 
     auto poll_events = [&] {
         SDL_Event e;
@@ -996,7 +1037,7 @@ int run_game(const app::Options& options) {
                     switch (hud_state.hovered) {
                         case gfx::HudButton::Mute: audio.toggle_mute(); break;
                         case gfx::HudButton::Reset: reset_run(); break;
-                        case gfx::HudButton::Pause: paused = !paused; break;
+                        case gfx::HudButton::Pause: toggle_pause(); break;
                         case gfx::HudButton::Camera: camera.cycle(); break;
                         case gfx::HudButton::NextFloor: switch_level(); break;
                         case gfx::HudButton::Controls: hud_state.show_help = !hud_state.show_help; break;
@@ -1019,7 +1060,7 @@ int run_game(const app::Options& options) {
                         case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: pending_shift = -1; break;
                         case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: pending_shift = 1; break;
                         case SDL_CONTROLLER_BUTTON_BACK: audio.toggle_mute(); break;
-                        case SDL_CONTROLLER_BUTTON_START: paused = !paused; break;
+                        case SDL_CONTROLLER_BUTTON_START: toggle_pause(); break;
                         case SDL_CONTROLLER_BUTTON_DPAD_UP: switch_level(); break;
                         default: break;
                     }
@@ -1027,7 +1068,7 @@ int run_game(const app::Options& options) {
                 case SDL_KEYDOWN:
                     if (e.key.repeat != 0) break;
                     switch (e.key.keysym.sym) {
-                        case SDLK_ESCAPE: paused = !paused; break;
+                        case SDLK_ESCAPE: toggle_pause(); break;
                         case SDLK_r: reset_run(); break;
                         case SDLK_m: audio.toggle_mute(); break;
                         case SDLK_c: camera.cycle(); break;
@@ -1038,21 +1079,23 @@ int run_game(const app::Options& options) {
                                 pending_shift = -1;
                             }
                             break;
-                        case SDLK_x: toggle_assist(); break;
+                        case SDLK_x: if (!planned) toggle_assist(); break;
                         case SDLK_e: pending_shift = 1; break;
                         case SDLK_t: pending_toggle_auto = true; break;
-                        case SDLK_p: paused = !paused; break;
+                        case SDLK_p: toggle_pause(); break;
                         case SDLK_h: hud_state.show_help = !hud_state.show_help; break;
                         case SDLK_g: hud_state.show_telemetry = !hud_state.show_telemetry; break;
                         case SDLK_l: headlights = !headlights; break;
                         case SDLK_k: paint_index = (paint_index + 1) % kFactoryPaints.size(); break;
                         case SDLK_n: switch_level(); break;
                         case SDLK_b:
+                            if (planned) break;
                             sim.set_engine_map(sim.params().engine.map == drift::EngineMap::Stock
                                                    ? drift::EngineMap::StreetTune
                                                    : drift::EngineMap::Stock);
                             break;
                         case SDLK_v:
+                            if (planned) break;
                             diff_index = (diff_index + 1) % kDiffCycle.size();
                             sim.set_diff(drift::make_diff_preset(kDiffCycle[diff_index]));
                             break;
@@ -1114,7 +1157,14 @@ int run_game(const app::Options& options) {
 
         // ---- fixed-step physics -------------------------------------------------------------
         double max_impact = 0.0;
-        if (!paused) {
+        if (route.result.valid() && route.result.wait_for(std::chrono::seconds(0)) != std::future_status::timeout) {
+            if (!route.result.get()) {
+                hud_state.run_end = gfx::RunEnd::NoRoute;
+                paused = true;
+            }
+        }
+        hud_state.planning = route.result.valid();
+        if (!paused && !hud_state.planning) {
             const drift::ControlInput sampled =
                 (window_smoke.enabled() || options.ai) ? drift::ControlInput{} : sample_input(pad.get());
             const std::uint32_t steps = clock.advance(frame_ns);
@@ -1132,7 +1182,8 @@ int run_game(const app::Options& options) {
                 drift::ControlInput in =
                     window_smoke.enabled()
                         ? window_smoke.controls()
-                        : (options.ai ? ai_driver.next_control(sim, camera.physics_camera()) : sampled);
+                        : planned ? route.driver.next_control()
+                        : options.ai ? ai_driver.next_control(sim, camera.physics_camera()) : sampled;
                 if (i == 0 && !options.ai) {  // edge-triggered events apply to exactly one step
                     in.shift = pending_shift;
                     in.toggle_auto = pending_toggle_auto;
@@ -1153,6 +1204,18 @@ int run_game(const app::Options& options) {
                 }
                 if (sim.score().early_ramp_penalty) {
                     early_ramp_at = elapsed;
+                }
+                // The scripted window test deliberately drives into a wall
+                // before exercising its other inputs. Playable runs end here.
+                if (!window_smoke.enabled()) {
+                    if (sim.score().crashed) hud_state.run_end = gfx::RunEnd::Crash;
+                    else if (planned && sim.state().floor_index == 0 && sim.score().gate_banked_this_tick)
+                        hud_state.run_end = gfx::RunEnd::Finish;
+                    else if (planned && route.driver.exhausted()) hud_state.run_end = gfx::RunEnd::NoRoute;
+                    if (hud_state.run_end != gfx::RunEnd::None) {
+                        paused = true;
+                        break;
+                    }
                 }
             }
             elapsed += static_cast<double>(frame_dt);
@@ -1194,7 +1257,7 @@ int run_game(const app::Options& options) {
                          on_limiter, static_cast<float>(car.boost));
         audio.set_tires(paused ? 0.0f : slide.screech, slide.pitch);
         audio.set_motion(static_cast<float>(speed_ms), static_cast<float>(car.yaw_rate));
-        audio.set_suspended(paused);
+        audio.set_suspended(paused || hud_state.planning);
 
         // ---- camera & frame uniforms ------------------------------------------------------
         if (window_smoke.enabled()) {
@@ -1213,7 +1276,7 @@ int run_game(const app::Options& options) {
         }
         const int dw = cached_dw;
         const int dh = cached_dh;
-        if (!options.ai) {
+        if (!options.ai || planned) {
             const Uint8* ks = SDL_GetKeyboardState(nullptr);
             float cam_look_x = (ks[SDL_SCANCODE_PERIOD] ? 1.0f : 0.0f) -
                                (ks[SDL_SCANCODE_COMMA] ? 1.0f : 0.0f);

@@ -17,11 +17,12 @@ struct Recovery {
 
     bool terminate(const CarState& st, bool crash, bool stall, bool drifting, bool scraping,
                    double& reward) noexcept {
-        if (remaining < 0 && (crash || stall)) {
+        if (crash) return true;
+        if (remaining < 0 && stall) {
             start(st.pos);
             return false;
         }
-        if (remaining <= 0 || crash) return crash || stall;
+        if (remaining <= 0) return stall;
         if (!scraping && st.gear > 0 && length(st.vel) >= 4.5 && length(st.pos - origin) >= 4.0) {
             // Less than the hit penalty, so hitting a wall to earn this loses points.
             reward += drifting ? 3.0 : 1.5;
