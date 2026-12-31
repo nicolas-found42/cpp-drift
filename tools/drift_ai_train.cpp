@@ -138,6 +138,7 @@ struct Config {
     bool curriculum{true};
     bool descent_reward{false};
     bool descent_curriculum{false};
+    bool drift_style{false};
     bool plr{true};
     bool init_pretrained{false};
     bool sym_distill{false};
@@ -2013,6 +2014,7 @@ struct DriftEnv {
     bool use_curriculum{true};
     bool descent_reward{false};
     bool descent_curriculum{false};
+    bool drift_style{false};
     bool is_skidpad{false};
     double jitter_pos{2.0};
     double jitter_yaw{0.30};
@@ -2421,6 +2423,7 @@ struct DriftEnv {
         for (int sub = 0; sub < kAiControlSubsteps; ++sub) {
             const double prev_total = sim.score().total;
             const double prev_combo = sim.score().combo;
+            const double prev_mult = sim.score().multiplier;
             const double prev_pts = prev_total + prev_combo;
             const int prev_ramp = sim.state().ramp_index;
             const int prev_fl = sim.state().floor_index;
@@ -2467,13 +2470,22 @@ struct DriftEnv {
             const double delta = now_pts - prev_pts;
             step_reward += delta / (descent_reward ? 250.0 : 50.0);
             if (sc.pickup_collected_this_tick) {
-                step_reward += sc.drifting ? 2.5 : 1.5;
+                if (drift_style) step_reward += sc.drifting ? 6.0 : 0.5;
+                else step_reward += sc.drifting ? 2.5 : 1.5;
             }
             step_reward += progress.reward(sc, st.floor_index != prev_fl, fresh_descent);
             // Strongly favor descending the tower over banking upward or looping.
             if (sc.gate_banked_this_tick && st.floor_index != prev_fl) {
-                if (progress.follow_through) step_reward += (descent_reward ? 64.0 : 16.0);
-                else if (st.floor_index > prev_fl) step_reward -= (descent_reward ? 36.0 : 24.0);
+                if (progress.follow_through) {
+                    if (drift_style) {
+                        const double ms = std::clamp((prev_mult - 1.0) * 0.5, 0.0, 1.0);
+                        step_reward += (24.0 + 72.0 * ms) - 32.0;
+                    } else {
+                        step_reward += (descent_reward ? 64.0 : 16.0);
+                    }
+                } else if (st.floor_index > prev_fl) {
+                    step_reward -= (descent_reward ? 36.0 : 24.0);
+                }
             }
             if (sc.early_ramp_penalty) {
                 step_reward -= 18.0;
@@ -2547,6 +2559,11 @@ struct DriftEnv {
                                                    sim.score().scraping, step_reward);
         if (!crashed && descent_reward && speed < 1.0 && !sim.score().drifting && step_count > 30) {
             step_reward -= 0.04;
+        }
+        if (!crashed && drift_style && sim.score().drifting && speed >= 5.0 &&
+            !sim.score().scraping && !sim.score().circling && !sim.score().zigzagging) {
+            const double ab_deg = std::abs(body_slip_angle(sim.state())) * (180.0 / kPi);
+            if (ab_deg >= 15.0 && ab_deg <= 60.0) step_reward += 0.06;
         }
         const double phi_after = terminated ? 0.0 : potential(sim);
         step_reward += gamma * phi_after - phi_before;
@@ -3121,6 +3138,8 @@ bool parse_args(int argc, char** argv, Config& cfg) {
             cfg.descent_reward = true;
         } else if (a == "--descent-curriculum") {
             cfg.descent_curriculum = true;
+        } else if (a == "--drift-style") {
+            cfg.drift_style = true;
         } else if (a == "--init-pretrained") {
             cfg.init_pretrained = true;
         } else if (a == "--out-bin") {
@@ -4078,6 +4097,7 @@ int drift_main(int argc, char** argv) {
             scfg.use_curriculum = cfg.curriculum;
             scfg.descent_reward = cfg.descent_reward;
             scfg.descent_curriculum = cfg.descent_curriculum;
+            scfg.drift_style = cfg.drift_style;
             scfg.use_plr = cfg.plr;
             scfg.allow_jitter = true;
             scfg.allow_shift = cfg.allow_shift;
@@ -4288,6 +4308,7 @@ int drift_main(int argc, char** argv) {
                                  cfg.mode == TrainMode::Skidpad, cfg.seed + 1009ULL * (e + 1));
                     envs[e].descent_reward = cfg.descent_reward;
                     envs[e].descent_curriculum = cfg.descent_curriculum;
+                    envs[e].drift_style = cfg.drift_style;
                     if (skidpad_upds > 0) envs[e].reset_with_level(lv, true);
                 }
             }
@@ -5649,6 +5670,7 @@ int drift_main(int argc, char** argv) {
                      cfg.mode == TrainMode::Skidpad, cfg.seed + 1009ULL * (e + 1));
         envs[e].descent_reward = cfg.descent_reward;
         envs[e].descent_curriculum = cfg.descent_curriculum;
+        envs[e].drift_style = cfg.drift_style;
         if (skidpad_upds > 0) {
             envs[e].reset_with_level(lv, /*skidpad_stage=*/true);
         }

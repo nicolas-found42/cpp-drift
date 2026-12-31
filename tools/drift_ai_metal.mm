@@ -2402,6 +2402,7 @@ void fill_gpu_sim_config(GpuSimConfig& out, const GpuSimInitConfig& in) noexcept
     out.gae_lambda = in.gae_lambda;
     out.descent_reward = in.descent_reward ? 1u : 0u;
     out.descent_curriculum = in.descent_curriculum ? 1u : 0u;
+    out.drift_style = in.drift_style ? 1u : 0u;
     if (in.descent_curriculum) {
         float sum = 0.0f;
         for (int i = 0; i < 7; ++i) {
