@@ -13,16 +13,16 @@ inline constexpr std::size_t kObsDim = kAiObsDim;          // 256 (4 x 64)
 inline constexpr std::size_t kActH1 = kAiHidden1;          // 384 (6 x 64)
 inline constexpr std::size_t kActH2 = kAiHidden2;          // 256 (4 x 64)
 inline constexpr std::size_t kActOut = kAiActDim;          // 10
-inline constexpr std::size_t kActOutPad = 64;              // padded to 64 for MPP matmul2d
+inline constexpr std::size_t kActOutPad = 16;              // compact 16-col tile for MPP matmul2d
 inline constexpr std::size_t kContActs = 5;                // steer, gas, brake, cam_x, cam_y
 
 inline constexpr std::size_t kCritObsDim = 320;            // 256 ego + 64 privileged
 inline constexpr std::size_t kPrivDim = 64;                // privileged-only tail [256..319]
 inline constexpr std::size_t kCritInPad = 384;             // 320 crit + 10 act + 54 pad (6 x 64)
-inline constexpr std::size_t kCritH1 = 512;                // 8 x 64
-inline constexpr std::size_t kCritH2 = 384;                // 6 x 64
-inline constexpr std::size_t kNumBins = 51;                // 51-bin Symlog HL-Gauss [-4, +9]
-inline constexpr std::size_t kBinPad = 64;                 // padded to 64 for MPP matmul2d
+inline constexpr std::size_t kCritH1 = 256;                // 4 x 64 (lean HL-Gauss+LN+SiLU critic)
+inline constexpr std::size_t kCritH2 = 256;                // 4 x 64
+inline constexpr std::size_t kNumBins = 31;                // 31-bin Symlog HL-Gauss [-4, +9]
+inline constexpr std::size_t kBinPad = 32;                 // compact 32-col tile for MPP matmul2d
 inline constexpr float kHlMin = -4.0f;
 inline constexpr float kHlMax = 9.0f;
 
@@ -104,9 +104,52 @@ struct GpuFastSacStats {
 };
 
 enum class MetalTrainMode : std::uint8_t {
-    Ppo = 0,      // allocates only on-policy PPO critic, rollout and SGD buffers
-    FastSac = 1,  // allocates only twin Q critics, replay ring and FastSAC scratch
-    Both = 2,     // allocates both tracks (self-test / compatibility)
+    Ppo = 0,       // allocates only on-policy PPO critic, CPU-rollout and SGD buffers
+    FastSac = 1,   // allocates only twin Q critics, replay ring and FastSAC scratch
+    Both = 2,      // allocates both tracks (self-test / compatibility)
+    GpuSimPpo = 3, // 100% GPU-resident RX-7 sim + obs + GAE + exact on-policy single-CB PPO!
+};
+
+struct GpuSimInitConfig {
+    DriverSetup setup{};
+    int train_mode{1};  // 0=Tokyo, 1=All, 2=Hybrid, 3=Skidpad
+    int n_envs{768};
+    int horizon{32};
+    int max_steps{1800};
+    bool use_curriculum{true};
+    bool use_plr{true};
+    bool allow_jitter{true};
+    bool allow_shift{false};
+    bool allow_cam_switch{false};
+    bool skidpad_stage{false};
+    float jitter_pos{2.0f};
+    float jitter_yaw{0.30f};
+    float gamma{0.996f};
+    float gae_lambda{0.95f};
+    std::uint64_t seed{42};
+};
+
+struct GpuSimPpoResult {
+    GpuPpoStats ppo{};
+    double ev{0.0};
+    double ret_mean{0.0};
+    double ret_std{0.0};
+    int crashes{0};
+    int ramps{0};
+    int floor_changes{0};
+    int zz_flips{0};
+    double zz_frac{0.0};
+    double circ_frac{0.0};
+    double drift_frac{0.0};
+    double mean_kmh{0.0};
+    double mean_beta{0.0};
+    double steer_rms{0.0};
+    double act_mean[4]{0.0, 0.0, 0.0, 0.0};
+    double gpu_ms{0.0};
+    std::array<float, kContActs> log_std{};
+    std::array<float, kObsDim> obs_sum{};
+    std::array<float, kObsDim> obs_sq{};
+    std::uint64_t obs_stats_count{0};
 };
 
 // Apple Metal 4 Neural Accelerator GPU Trainer (zero-copy MTLResourceStorageModeShared).
@@ -121,8 +164,11 @@ public:
 
     static bool is_supported() noexcept;
 
+    // ppo_slots is 1 for synchronous PPO and 2 for async PPO. CPU-only PPO rollouts can
+    // disable the otherwise double-buffered rollout-inference allocations.
     bool init(int max_half_envs, int max_ppo_steps, int max_batch_size, int replay_capacity,
-              std::uint64_t seed, MetalTrainMode mode = MetalTrainMode::Both);
+              std::uint64_t seed, MetalTrainMode mode = MetalTrainMode::Both,
+              int ppo_slots = 2, bool allocate_rollout_infer = true);
     const char* device_name() const noexcept;
     std::size_t allocated_bytes() const noexcept;
     MetalTrainMode mode() const noexcept;
@@ -177,6 +223,13 @@ public:
     float fastsac_alpha() const noexcept;
     void launch_fastsac_updates(const GpuFastSacConfig& cfg);
     GpuFastSacStats wait_fastsac_updates();
+
+    // Track C: 100% GPU-Resident 240 Hz RX-7 Simulator + Obs + GAE + Exact On-Policy Single-CB PPO
+    bool init_gpu_sim(const GpuSimInitConfig& sim_cfg);
+    void reset_gpu_sim(bool skidpad_stage, std::uint64_t seed);
+    void update_gpu_sim_plr(const float plr_probs[7]);
+    GpuSimPpoResult run_gpu_sim_ppo_update(const GpuPpoConfig& cfg, bool collect_obs_stats);
+    bool run_sim_parity_test();
 
     // Exact GPU-vs-CPU parity & gradient self-test.
     bool run_self_test();

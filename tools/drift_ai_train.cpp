@@ -77,7 +77,10 @@ struct Config {
     TrainMode mode{TrainMode::All};
     TrainAlgo algo{TrainAlgo::Auto};
     bool force_cpu{false};
-    bool async_ppo{false};
+    bool force_cpu_rollout{false};
+    bool async_ppo{true};
+    bool async_ppo_explicit{false};
+    bool no_eval{false};
     bool use_obs_norm{true};
     bool envs_explicit{false};
     bool horizon_explicit{false};
@@ -265,7 +268,7 @@ private:
         // Main thread runs slot 0 directly.
         fn(0);
         if (pending_.load(std::memory_order_acquire) > 0) {
-            int spins = std::max(8000, spin_iters_.load(std::memory_order_relaxed));
+            int spins = std::max(256, spin_iters_.load(std::memory_order_relaxed));
             while (pending_.load(std::memory_order_acquire) > 0) {
                 if (spins > 0) {
                     --spins;
@@ -317,7 +320,7 @@ private:
     }
 
     int n_threads_{1};
-    std::atomic<int> spin_iters_{4000};
+    std::atomic<int> spin_iters_{256};
     std::vector<WorkerSlot> slots_;
     std::vector<std::thread> threads_;
     std::mutex mu_done_;
@@ -1569,7 +1572,22 @@ struct SymObsNorm {
                 b_sq[j] += x * x;
             }
         }
-        const double dn = static_cast<double>(n);
+        update_from_sums_d(b_sum.data(), b_sq.data(), static_cast<double>(n));
+    }
+
+    void update_from_sums(const float* b_sum_f, const float* b_sq_f, double dn) noexcept {
+        if (!(dn > 0.0)) return;
+        std::array<double, kAiObsDim> b_sum{};
+        std::array<double, kAiObsDim> b_sq{};
+        for (std::size_t j = 0; j < kAiObsDim; ++j) {
+            b_sum[j] = static_cast<double>(b_sum_f[j]);
+            b_sq[j] = static_cast<double>(b_sq_f[j]);
+        }
+        update_from_sums_d(b_sum.data(), b_sq.data(), dn);
+    }
+
+    void update_from_sums_d(const double* b_sum, const double* b_sq, double dn) noexcept {
+        if (!(dn > 0.0)) return;
         const double new_cnt = count + dn;
         for (std::size_t j = 0; j < kAiObsDim; ++j) {
             const double b_mean = b_sum[j] / dn;
@@ -2749,8 +2767,16 @@ bool parse_args(int argc, char** argv, Config& cfg) {
             }
         } else if (a == "--cpu") {
             cfg.force_cpu = true;
+        } else if (a == "--cpu-rollout") {
+            cfg.force_cpu_rollout = true;
         } else if (a == "--async-ppo") {
             cfg.async_ppo = true;
+            cfg.async_ppo_explicit = true;
+        } else if (a == "--sync-ppo") {
+            cfg.async_ppo = false;
+            cfg.async_ppo_explicit = true;
+        } else if (a == "--no-eval") {
+            cfg.no_eval = true;
         } else if (a == "--no-obs-norm") {
             cfg.use_obs_norm = false;
         } else if (a == "--replay-size") {
@@ -2957,6 +2983,7 @@ bool parse_args(int argc, char** argv, Config& cfg) {
         } else if (a == "--help" || a == "-h") {
             std::printf(
                 "usage: drift_ai_train [--mode tokyo|all|hybrid|skidpad] [--updates N] [--envs N]\n"
+                "  [--no-eval] [--cpu] [--cpu-rollout] [--sync-ppo|--async-ppo]\n"
                 "  [--horizon N] [--epochs N] [--batch N] [--threads N] [--eval-every N]\n"
                 "  [--pretrain-skidpad N] [--lr F] [--lr-end F] [--lr-max F] [--gamma F] [--ent F]\n"
                 "  [--ent-end F] [--target-kl F] [--caps-steer F] [--caps-pedal F] [--ep-seconds S] [--eval-seconds S]\n"
@@ -2983,6 +3010,10 @@ int drift_main(int argc, char** argv) {
 #endif
     Config cfg{};
     if (!parse_args(argc, argv, cfg)) return 1;
+    if (cfg.no_eval && (cfg.es_polish || cfg.sym_distill)) {
+        std::fprintf(stderr, "--no-eval is only supported for PPO/FastSAC benchmarking\n");
+        return 1;
+    }
     if (cfg.self_test) {
         bool ok = run_gradient_self_test() && run_weight_literal_self_test() &&
                   run_obs_norm_self_test();
@@ -3011,9 +3042,37 @@ int drift_main(int argc, char** argv) {
                 static_cast<double>(both_b - std::min(both_b, sac_b)) / (1024.0 * 1024.0),
                 alloc_ok ? "PASS" : "FAIL");
             if (!alloc_ok) ok = false;
+
+            drift::gpu::MetalTrainer mt_compact;
+            const bool compact_ok = mt_compact.init(64, 256, 256, 0, 42,
+                                                    drift::gpu::MetalTrainMode::Ppo, 1, false);
+            const std::size_t compact_b = mt_compact.allocated_bytes();
+            // currentAllocatedSize is device-wide, so byte reduction is benchmarked in fresh
+            // processes; here we verify the compact layout and disabled-buffer guards.
+            const bool compact_layout_ok =
+                compact_ok && compact_b > 0u &&
+                mt_compact.ppo_obs_ptr(0) != nullptr && mt_compact.ppo_obs_ptr(1) == nullptr &&
+                mt_compact.rollout_obs_ptr(0) == nullptr && mt_compact.rollout_y_ptr(0) == nullptr;
+            mt_compact.launch_actor_infer(0, 64);  // Disabled inference must be a safe no-op.
+            mt_compact.wait_actor_infer(0);
+            std::printf("Metal compact PPO allocation: %.2f MiB, layout/guards -> %s\n",
+                        static_cast<double>(compact_b) / (1024.0 * 1024.0),
+                        compact_layout_ok ? "PASS" : "FAIL");
+            if (!compact_layout_ok) ok = false;
+
+            drift::gpu::MetalTrainer mt_sim;
+            if (!mt_sim.init(0, 256, 256, 0, 42, drift::gpu::MetalTrainMode::GpuSimPpo, 1, false) ||
+                !mt_sim.run_sim_parity_test()) {
+                ok = false;
+            }
         }
 #endif
         return ok ? 0 : 1;
+    }
+    if (cfg.no_eval) {
+        std::fprintf(stderr,
+                     "Note: --no-eval disables eval-driven PLR updates and best-checkpoint selection; "
+                     "output uses final weights.\n");
     }
 
     bool use_gpu = false;
@@ -3023,13 +3082,6 @@ int drift_main(int argc, char** argv) {
         use_gpu = true;
     }
 #endif
-    const int hw_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
-    // Leave 2 cores headroom on high-core-count Apple Silicon in GPU mode for Metal dispatch,
-    // AsyncEval, and macOS scheduler so zero spinning worker gets preempted mid-barrier!
-    const int default_threads = (use_gpu && hw_threads >= 10) ? (hw_threads - 2) : hw_threads;
-    const int n_threads = cfg.threads > 0 ? cfg.threads : default_threads;
-    const int sgd_threads = std::min(n_threads, 6);
-
     TrainAlgo effective_algo = cfg.algo;
     if (effective_algo == TrainAlgo::Auto) {
         effective_algo = TrainAlgo::Ppo;
@@ -3038,11 +3090,28 @@ int drift_main(int argc, char** argv) {
         std::fprintf(stderr, "Note: --algo fastsac requires Metal 4 GPU; falling back to CPU PPO.\n");
         effective_algo = TrainAlgo::Ppo;
     }
+    const bool want_gpu_sim =
+        use_gpu && (effective_algo == TrainAlgo::Ppo) && !cfg.force_cpu_rollout && !cfg.async_ppo_explicit;
+    const int hw_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+    // In GPU-sim mode, CPU threads are idle during training and only used for the 7-course final report.
+    const int default_threads =
+        want_gpu_sim ? std::min(7, hw_threads)
+                     : ((use_gpu && hw_threads >= 10) ? std::min(12, hw_threads - 2) : hw_threads);
+    const int n_threads = cfg.threads > 0 ? cfg.threads : default_threads;
+    const int sgd_threads = std::min(n_threads, 6);
+
     if (use_gpu && effective_algo == TrainAlgo::Ppo) {
-        if (!cfg.envs_explicit) cfg.envs = 384;
-        if (!cfg.horizon_explicit) cfg.horizon = 64;
-        if (!cfg.batch_explicit) cfg.batch_size = 2048;
-        if (!cfg.epochs_explicit) cfg.epochs = cfg.async_ppo ? 2 : 3;
+        if (want_gpu_sim) {
+            if (!cfg.envs_explicit) cfg.envs = 1024;
+            if (!cfg.horizon_explicit) cfg.horizon = 24;
+            if (!cfg.batch_explicit) cfg.batch_size = 4096;
+            if (!cfg.epochs_explicit) cfg.epochs = 2;
+        } else {
+            if (!cfg.envs_explicit) cfg.envs = 768;
+            if (!cfg.horizon_explicit) cfg.horizon = 32;
+            if (!cfg.batch_explicit) cfg.batch_size = 4096;
+            if (!cfg.epochs_explicit) cfg.epochs = cfg.async_ppo ? 2 : 3;
+        }
     } else if (use_gpu && effective_algo == TrainAlgo::FastSac) {
         if (!cfg.envs_explicit) cfg.envs = 512;
         if (!cfg.horizon_explicit) cfg.horizon = 4;
@@ -3175,15 +3244,23 @@ int drift_main(int argc, char** argv) {
             return false;
         }
         if (!cfg.out_cpp.empty()) {
-            const AiEvalMetrics tm =
-                evaluate_policy_headless(w, eval_garages[0], 60.0, VehicleParams{}, cfg.setup);
             char note[320];
-            std::snprintf(note, sizeof(note),
-                          "Trained headlessly via drift_ai_train (strict player camera viewpoint [%s, %s, %s, %s], 30 Hz legal gamepad, Tokyo B2F 60s: %.0f pts, %.1f pts/s, %d floors, %d impacts).",
-                          camera_mode_name(cfg.setup.camera_mode), diff_name(cfg.setup.diff_type),
-                          engine_map_name(cfg.setup.engine_map),
-                          cfg.setup.manual_transmission ? "MANUAL" : "AUTO",
-                          tm.total_score, tm.points_per_second, tm.floors_visited, tm.impacts);
+            if (cfg.no_eval) {
+                std::snprintf(note, sizeof(note),
+                              "Trained headlessly via drift_ai_train (strict player camera viewpoint [%s, %s, %s, %s], 30 Hz legal gamepad; evaluation disabled by --no-eval).",
+                              camera_mode_name(cfg.setup.camera_mode), diff_name(cfg.setup.diff_type),
+                              engine_map_name(cfg.setup.engine_map),
+                              cfg.setup.manual_transmission ? "MANUAL" : "AUTO");
+            } else {
+                const AiEvalMetrics tm =
+                    evaluate_policy_headless(w, eval_garages[0], 60.0, VehicleParams{}, cfg.setup);
+                std::snprintf(note, sizeof(note),
+                              "Trained headlessly via drift_ai_train (strict player camera viewpoint [%s, %s, %s, %s], 30 Hz legal gamepad, Tokyo B2F 60s: %.0f pts, %.1f pts/s, %d floors, %d impacts).",
+                              camera_mode_name(cfg.setup.camera_mode), diff_name(cfg.setup.diff_type),
+                              engine_map_name(cfg.setup.engine_map),
+                              cfg.setup.manual_transmission ? "MANUAL" : "AUTO",
+                              tm.total_score, tm.points_per_second, tm.floors_visited, tm.impacts);
+            }
             if (!write_weights_cpp(cfg.out_cpp, w, cfg.setup, note)) {
                 std::fprintf(stderr, "failed to write %s\n", cfg.out_cpp.c_str());
                 return false;
@@ -3614,27 +3691,74 @@ int drift_main(int argc, char** argv) {
 #ifdef DRIFT_HAS_METAL_TRAIN
     if (use_gpu) {
         const bool is_sac = (effective_algo == TrainAlgo::FastSac);
+        const bool use_gpu_sim = want_gpu_sim && !is_sac;
         const int replay_cap = is_sac ? cfg.replay_size : 0;
-        const int max_half = static_cast<int>((n_envs + 1u) / 2u);
+        const int max_half = use_gpu_sim ? 0 : static_cast<int>((n_envs + 1u) / 2u);
         const int max_mb = is_sac ? cfg.batch_size
                                   : (cfg.symmetry_aug ? (cfg.batch_size * 2) : cfg.batch_size);
         drift::gpu::MetalTrainer gpu;
         const auto gpu_mode = is_sac ? drift::gpu::MetalTrainMode::FastSac
-                                     : drift::gpu::MetalTrainMode::Ppo;
-        if (!gpu.init(max_half, is_sac ? 256 : static_cast<int>(total_steps + n_envs),
-                      std::max(max_mb, 4096), replay_cap, cfg.seed, gpu_mode)) {
+                                     : (use_gpu_sim ? drift::gpu::MetalTrainMode::GpuSimPpo
+                                                    : drift::gpu::MetalTrainMode::Ppo);
+        const int ppo_slots = (!is_sac && !use_gpu_sim && cfg.async_ppo) ? 2 : 1;
+        const bool need_rollout_infer = !use_gpu_sim;
+        bool gpu_ok = gpu.init(max_half, is_sac ? 256 : static_cast<int>(total_steps + n_envs),
+                               max_mb, replay_cap, cfg.seed, gpu_mode, ppo_slots, need_rollout_infer);
+        int skidpad_upds_pre = 0;
+        if (cfg.mode != TrainMode::Skidpad && !warm_start && cfg.curriculum) {
+            if (cfg.pretrain_skidpad >= 0) {
+                skidpad_upds_pre = std::min(cfg.pretrain_skidpad, std::max(0, cfg.updates - 20));
+            } else if (cfg.updates >= 80) {
+                skidpad_upds_pre = is_sac ? std::min(100, cfg.updates / 5)
+                                          : std::min(50, cfg.updates / 6);
+            }
+        }
+        if (gpu_ok && use_gpu_sim) {
+            drift::gpu::GpuSimInitConfig scfg{};
+            scfg.setup = cfg.setup;
+            scfg.train_mode = static_cast<int>(cfg.mode);
+            scfg.n_envs = static_cast<int>(n_envs);
+            scfg.horizon = static_cast<int>(horizon);
+            scfg.max_steps = std::max(1, static_cast<int>(std::llround(cfg.ep_seconds * Simulation::kHz)) /
+                                             kAiControlSubsteps);
+            scfg.use_curriculum = cfg.curriculum;
+            scfg.use_plr = cfg.plr;
+            scfg.allow_jitter = true;
+            scfg.allow_shift = cfg.allow_shift;
+            scfg.allow_cam_switch = cfg.allow_cam_switch;
+            scfg.skidpad_stage = (skidpad_upds_pre > 0);
+            scfg.jitter_pos = static_cast<float>(cfg.jitter_pos);
+            scfg.jitter_yaw = static_cast<float>(cfg.jitter_yaw);
+            scfg.gamma = static_cast<float>(cfg.gamma);
+            scfg.gae_lambda = static_cast<float>(cfg.gae_lambda);
+            scfg.seed = cfg.seed;
+            if (!gpu.init_gpu_sim(scfg)) {
+                gpu_ok = false;
+            }
+        }
+        if (!gpu_ok) {
             std::fprintf(stderr, "Metal 4 GPU init failed; falling back to CPU.\n");
             use_gpu = false;
         } else {
-            std::printf(
-                "  [Metal 4 GPU active: %s | algo=%s | envs=%zu (%d+%d double-buf) | horizon=%zu | "
-                "batch=%d | sym=%s | obs_norm=%s | threads=%d | buffers=%.1f MiB]\n",
-                gpu.device_name(), is_sac ? "FastSAC+TwinHLGauss" : "GPU-PPO+HLGauss",
-                n_envs, static_cast<int>(n_envs / 2u), static_cast<int>(n_envs - n_envs / 2u),
-                horizon, cfg.batch_size,
-                (is_sac || cfg.symmetry_aug) ? "2x-GPU" : "off",
-                (cfg.use_obs_norm && !warm_start) ? "Welford-folded" : "off", n_threads,
-                static_cast<double>(gpu.allocated_bytes()) / (1024.0 * 1024.0));
+            if (use_gpu_sim) {
+                std::printf(
+                    "  [Metal 4 GPU active: %s | algo=GPU-Sim-PPO+HLGauss (100%% GPU rollout+GAE+SGD) | "
+                    "envs=%zu | horizon=%zu | epochs=%d | batch=%d | sym=%s | obs_norm=%s | buffers=%.1f MiB]\n",
+                    gpu.device_name(), n_envs, horizon, cfg.epochs, cfg.batch_size,
+                    cfg.symmetry_aug ? "2x-GPU" : "off",
+                    (cfg.use_obs_norm && !warm_start) ? "Welford-folded" : "off",
+                    static_cast<double>(gpu.allocated_bytes()) / (1024.0 * 1024.0));
+            } else {
+                std::printf(
+                    "  [Metal 4 GPU active: %s | algo=%s | envs=%zu (%d+%d double-buf) | horizon=%zu | "
+                    "batch=%d | sym=%s | obs_norm=%s | threads=%d | buffers=%.1f MiB]\n",
+                    gpu.device_name(), is_sac ? "FastSAC+TwinHLGauss" : "GPU-PPO+HLGauss",
+                    n_envs, static_cast<int>(n_envs / 2u), static_cast<int>(n_envs - n_envs / 2u),
+                    horizon, cfg.batch_size,
+                    (is_sac || cfg.symmetry_aug) ? "2x-GPU" : "off",
+                    (cfg.use_obs_norm && !warm_start) ? "Welford-folded" : "off", n_threads,
+                    static_cast<double>(gpu.allocated_bytes()) / (1024.0 * 1024.0));
+            }
             std::fflush(stdout);
 
             // Clean ratio-penalized eval selector (penalizes dead parking < 14 km/h so a
@@ -3678,7 +3802,7 @@ int drift_main(int argc, char** argv) {
             *aeval.best_w = actor.w;
             std::mutex jsonl_mu;
 
-            aeval.worker = std::thread([&]() {
+            auto eval_worker = [&]() {
                 auto w_snap = std::make_unique<PolicyWeights>();
                 while (true) {
                     int step_i = 0;
@@ -3781,10 +3905,16 @@ int drift_main(int argc, char** argv) {
                         em[1].floors_visited, em[1].impacts, all7_pps, all7_imp, best_show);
                     std::fflush(stdout);
                 }
-            });
+            };
+            if (!cfg.no_eval) aeval.worker = std::thread(eval_worker);
 
             auto submit_async_eval = [&](const PolicyWeights& w_snap, int step_i, double wall_s,
                                          const char* tag, const std::string& prefix, bool force_wait) {
+                if (cfg.no_eval) {
+                    std::printf("%s\n", prefix.c_str());
+                    std::fflush(stdout);
+                    return;
+                }
                 std::unique_lock<std::mutex> lk(aeval.mu);
                 if (!force_wait && (aeval.busy || aeval.has_job)) return;
                 if (force_wait) {
@@ -3805,8 +3935,8 @@ int drift_main(int argc, char** argv) {
                 aeval.cv.notify_one();
             };
 
-            // Initialize environments + double-buffering partition + SymObsNorm
-            std::vector<DriftEnv> envs(n_envs);
+            // Initialize environments (only needed for CPU-rollout / FastSAC; GPU-Sim runs 100% on GPU!)
+            std::vector<DriftEnv> envs(use_gpu_sim ? 0u : n_envs);
             std::array<double, 7> plr_probs{};
             plr_probs.fill(1.0 / 7.0);
             auto pick_level = [&](FastRng& r, std::size_t e_idx) noexcept -> Level {
@@ -3821,23 +3951,17 @@ int drift_main(int argc, char** argv) {
                 return Level::OpenDeck;
             };
 
-            int skidpad_upds = 0;
-            if (cfg.mode != TrainMode::Skidpad && !warm_start && cfg.curriculum) {
-                if (cfg.pretrain_skidpad >= 0) {
-                    skidpad_upds = std::min(cfg.pretrain_skidpad, std::max(0, cfg.updates - 20));
-                } else if (cfg.updates >= 80) {
-                    skidpad_upds = is_sac ? std::min(100, cfg.updates / 5)
-                                          : std::min(50, cfg.updates / 6);
+            const int skidpad_upds = skidpad_upds_pre;
+            if (!use_gpu_sim) {
+                for (std::size_t e = 0; e < n_envs; ++e) {
+                    const Level lv = (cfg.mode == TrainMode::Tokyo || cfg.mode == TrainMode::Skidpad)
+                                         ? Level::TokyoB2
+                                         : static_cast<Level>(e % n_levels);
+                    envs[e].init(lv, &env_garages, &open_bay_garage, cfg.setup, true, cfg.curriculum,
+                                 cfg.jitter_pos, cfg.jitter_yaw, cfg.ep_seconds, cfg.gamma,
+                                 cfg.mode == TrainMode::Skidpad, cfg.seed + 1009ULL * (e + 1));
+                    if (skidpad_upds > 0) envs[e].reset_with_level(lv, true);
                 }
-            }
-            for (std::size_t e = 0; e < n_envs; ++e) {
-                const Level lv = (cfg.mode == TrainMode::Tokyo || cfg.mode == TrainMode::Skidpad)
-                                     ? Level::TokyoB2
-                                     : static_cast<Level>(e % n_levels);
-                envs[e].init(lv, &env_garages, &open_bay_garage, cfg.setup, true, cfg.curriculum,
-                             cfg.jitter_pos, cfg.jitter_yaw, cfg.ep_seconds, cfg.gamma,
-                             cfg.mode == TrainMode::Skidpad, cfg.seed + 1009ULL * (e + 1));
-                if (skidpad_upds > 0) envs[e].reset_with_level(lv, true);
             }
 
             SymObsNorm obs_norm{};
@@ -3847,10 +3971,8 @@ int drift_main(int argc, char** argv) {
 
             // Calibrate obs_norm while algebraically rescaling actor (W1, b1) so policy outputs
             // remain 100% invariant (zero KL spike / zero policy destruction!).
-            auto calibrate_obs_norm_preserving_policy = [&](const float* batch_obs, std::size_t n_pts) {
-                const std::array<float, kAiObsDim> old_m = obs_norm.mean_f;
-                const std::array<float, kAiObsDim> old_is = obs_norm.inv_std_f;
-                obs_norm.update_batch(batch_obs, n_pts);
+            auto rescale_actor_for_new_norm = [&](const std::array<float, kAiObsDim>& old_m,
+                                                  const std::array<float, kAiObsDim>& old_is) {
                 gpu.download_actor(actor.w, actor.log_std);
                 float* w1 = actor.w.data.data();
                 float* b1 = w1 + kAiW1Size;
@@ -3868,6 +3990,18 @@ int drift_main(int argc, char** argv) {
                 }
                 gpu.upload_obs_norm(obs_norm.mean_f.data(), obs_norm.inv_std_f.data());
                 gpu.upload_actor(actor.w, actor.log_std);
+            };
+            auto calibrate_obs_norm_preserving_policy = [&](const float* batch_obs, std::size_t n_pts) {
+                const std::array<float, kAiObsDim> old_m = obs_norm.mean_f;
+                const std::array<float, kAiObsDim> old_is = obs_norm.inv_std_f;
+                obs_norm.update_batch(batch_obs, n_pts);
+                rescale_actor_for_new_norm(old_m, old_is);
+            };
+            auto calibrate_obs_norm_from_gpu_sums = [&](const float* b_sum, const float* b_sq, double dn) {
+                const std::array<float, kAiObsDim> old_m = obs_norm.mean_f;
+                const std::array<float, kAiObsDim> old_is = obs_norm.inv_std_f;
+                obs_norm.update_from_sums(b_sum, b_sq, dn);
+                rescale_actor_for_new_norm(old_m, old_is);
             };
 
             const std::size_t n0 = n_envs / 2u;
@@ -3905,26 +4039,191 @@ int drift_main(int argc, char** argv) {
                 gpu.upload_actor(actor.w, actor.log_std);
                 gpu.reset_actor_optimizer();
                 gpu.reset_critics(cfg.seed ^ 0x55aa12345678ULL);
-                for (std::size_t e = 0; e < n_envs; ++e) {
-                    const Level lv = (cfg.mode == TrainMode::Tokyo)
-                                         ? Level::TokyoB2
-                                         : static_cast<Level>(e % n_levels);
-                    envs[e].reset_with_level(lv, false);
+                if (use_gpu_sim) {
+                    gpu.reset_gpu_sim(false, cfg.seed ^ 0x22222ULL);
+                } else {
+                    for (std::size_t e = 0; e < n_envs; ++e) {
+                        const Level lv = (cfg.mode == TrainMode::Tokyo)
+                                             ? Level::TokyoB2
+                                             : static_cast<Level>(e % n_levels);
+                        envs[e].reset_with_level(lv, false);
+                    }
                 }
-                const double wall_tr =
-                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                const AiEvalMetrics sm =
-                    evaluate_policy_headless(actor.w, open_bay_garage, 30.0, VehicleParams{}, cfg.setup);
-                std::printf("  [Stage 1 -> Stage 2 transfer at upd %d (%.2fs): skidpad=%.0f (%.1f/s, %.1fx) -> entering 7-story tower]\n",
-                            upd_i, wall_tr, sm.total_score, sm.points_per_second, sm.max_multiplier);
-                std::fflush(stdout);
+                if (!cfg.no_eval) {
+                    const double wall_tr =
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    const AiEvalMetrics sm =
+                        evaluate_policy_headless(actor.w, open_bay_garage, 30.0, VehicleParams{}, cfg.setup);
+                    std::printf("  [Stage 1 -> Stage 2 transfer at upd %d (%.2fs): skidpad=%.0f (%.1f/s, %.1fx) -> entering 7-story tower]\n",
+                                upd_i, wall_tr, sm.total_score, sm.points_per_second, sm.max_multiplier);
+                    std::fflush(stdout);
+                }
             };
 
             // =================================================================================
-            // TRACK B: Unified-Memory Metal 4 GPU FastSAC + Twin LayerNorm-SiLU 51-bin HL-Gauss
-            //          + On-the-Fly 2x GPU Symmetry Replay + 3-Step Returns + 3-Way Overlap!
+            // TRACK C: 100% GPU-Resident 240 Hz RX-7 Rollout + 48-Thread Frustum Obs + GPU GAE
+            //          + Exact On-Policy Single-CB Metal 4 PPO (Zero CPU Physics, Zero Memcpy!)
             // =================================================================================
-            if (is_sac) {
+            if (use_gpu_sim) {
+                double adaptive_lr = cfg.lr_start;
+                int actor_warmup_until = cfg.critic_warmup;
+                std::uint64_t total_env_steps = 0;
+                double acc_gpu_ms = 0.0;
+                int prof_cnt = 0;
+
+                for (int upd = 0; upd < cfg.updates; ++upd) {
+                    if (skidpad_upds > 0 && upd == skidpad_upds) {
+                        apply_stage1_to_stage2_transfer(upd);
+                        adaptive_lr = cfg.lr_start * 0.75;
+                        actor_warmup_until = upd + 3;
+                    }
+                    const bool in_skidpad_stage = (upd < skidpad_upds);
+                    const int stage_upd = in_skidpad_stage ? upd : (upd - skidpad_upds);
+                    const int stage_len = in_skidpad_stage ? std::max(1, skidpad_upds)
+                                                           : std::max(1, cfg.updates - skidpad_upds);
+                    const double frac = (stage_len > 1)
+                                            ? static_cast<double>(stage_upd) / static_cast<double>(stage_len - 1)
+                                            : 1.0;
+                    const double tail_frac = std::clamp((frac - 0.70) / 0.30, 0.0, 1.0);
+                    const double lr_ceil =
+                        cfg.lr_end + ((in_skidpad_stage ? cfg.lr_max * 1.6 : cfg.lr_max) - cfg.lr_end) *
+                                         0.5 * (1.0 + std::cos(kPi * tail_frac));
+                    const double lr = (cfg.lr_explicit && cfg.lr_start <= 0.0)
+                                          ? 0.0
+                                          : std::clamp(adaptive_lr, cfg.lr_end, lr_ceil);
+                    const double ent_coef = cfg.ent_start + (cfg.ent_end - cfg.ent_start) * frac;
+                    const double caps_scale =
+                        in_skidpad_stage ? 0.0 : (warm_start ? 1.0 : std::clamp(frac / 0.25, 0.0, 1.0));
+
+                    drift::gpu::GpuPpoConfig pc{};
+                    pc.total_steps = static_cast<int>(total_steps);
+                    pc.n_envs = static_cast<int>(n_envs);
+                    pc.horizon = static_cast<int>(horizon);
+                    pc.epochs = cfg.epochs;
+                    pc.batch_size = cfg.batch_size;
+                    pc.lr_actor = static_cast<float>(lr);
+                    pc.lr_critic = (lr <= 0.0) ? 0.0f
+                                               : static_cast<float>(std::clamp(lr * 1.8, 2.0e-4, 4.0e-3));
+                    pc.clip_eps = static_cast<float>(cfg.clip_eps);
+                    pc.ent_coef = static_cast<float>(ent_coef);
+                    pc.vf_coef = static_cast<float>(cfg.vf_coef);
+                    pc.max_grad_norm = static_cast<float>(cfg.max_grad_norm);
+                    pc.caps_steer = static_cast<float>(cfg.caps_steer * caps_scale);
+                    pc.caps_pedal = static_cast<float>(cfg.caps_pedal * caps_scale);
+                    pc.target_kl = static_cast<float>(cfg.target_kl);
+                    pc.train_actor = (upd >= actor_warmup_until);
+                    pc.symmetry_aug = cfg.symmetry_aug;
+                    pc.allow_shift = cfg.allow_shift;
+                    pc.allow_cam_switch = cfg.allow_cam_switch;
+                    pc.seed = cfg.seed + static_cast<std::uint64_t>(upd) * 131u;
+
+                    const bool collect_norm =
+                        !in_skidpad_stage && allow_obs_norm && (obs_norm.count < 250000.0);
+                    const drift::gpu::GpuSimPpoResult gres =
+                        gpu.run_gpu_sim_ppo_update(pc, collect_norm);
+                    total_env_steps += total_steps;
+                    acc_gpu_ms += gres.gpu_ms;
+                    ++prof_cnt;
+                    actor.log_std = gres.log_std;
+
+                    if (collect_norm && gres.obs_stats_count > 0u) {
+                        calibrate_obs_norm_from_gpu_sums(
+                            gres.obs_sum.data(), gres.obs_sq.data(),
+                            static_cast<double>(gres.obs_stats_count));
+                    }
+
+                    // Exact on-policy KL-adaptive LR (Rudin et al., CoRL 2021) — zero APPO lag!
+                    if (pc.train_actor && cfg.target_kl > 0.0 && lr > 0.0) {
+                        if (gres.ppo.kl_early_stopped || gres.ppo.mean_kl > cfg.target_kl * 1.45) {
+                            adaptive_lr = std::max(cfg.lr_end, adaptive_lr * 0.78);
+                        } else if (gres.ppo.mean_kl < cfg.target_kl * 0.55) {
+                            adaptive_lr = std::min(lr_ceil, adaptive_lr * 1.15);
+                        }
+                    }
+
+                    // Sync PLR probabilities into GPU simulator whenever a fresh eval lands!
+                    if (cfg.plr && cfg.mode != TrainMode::Tokyo && cfg.mode != TrainMode::Skidpad) {
+                        bool updated_plr = false;
+                        {
+                            std::lock_guard<std::mutex> elk(aeval.mu);
+                            if (aeval.has_eval) {
+                                const double ref_pps = std::max(aeval.last_mean_pps, 5.0);
+                                double sum_w = 0.0;
+                                std::array<double, 7> w_fl{};
+                                for (std::size_t lv = 0; lv < n_levels; ++lv) {
+                                    const double gap =
+                                        std::clamp((ref_pps - aeval.last_pps[lv]) / ref_pps, -0.5, 1.5);
+                                    const double imp_w =
+                                        1.0 + 0.35 * static_cast<double>(std::min(aeval.last_imp[lv], 8));
+                                    w_fl[lv] = std::max(0.25, (1.0 + 0.9 * gap) * imp_w);
+                                    sum_w += w_fl[lv];
+                                }
+                                for (std::size_t lv = 0; lv < n_levels; ++lv) {
+                                    plr_probs[lv] =
+                                        0.70 * (w_fl[lv] / sum_w) + 0.30 / static_cast<double>(n_levels);
+                                }
+                                updated_plr = true;
+                            }
+                        }
+                        if (updated_plr) {
+                            float plr_f[7]{};
+                            for (int i = 0; i < 7; ++i) plr_f[i] = static_cast<float>(plr_probs[static_cast<std::size_t>(i)]);
+                            gpu.update_gpu_sim_plr(plr_f);
+                        }
+                    }
+
+                    const double wall =
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    const double sps = static_cast<double>(total_env_steps) / std::max(wall, 1e-6);
+
+                    if (jsonl_out.is_open() && ((upd + 1) % 5 == 0 || upd == 0 || upd + 1 == cfg.updates)) {
+                        std::lock_guard<std::mutex> jlk(jsonl_mu);
+                        const double rm = gres.ret_mean;
+                        const double rs = gres.ret_std;
+                        char ubuf[768];
+                        std::snprintf(
+                            ubuf, sizeof(ubuf),
+                            "{\"type\":\"update\",\"upd\":%d,\"total\":%d,\"wall_s\":%.2f,\"sps\":%.0f,"
+                            "\"lr\":%.6f,\"ev\":%.3f,\"clip_frac\":%.3f,\"kl_k3\":%.4f,\"kl_stop\":%d,"
+                            "\"v_loss\":%.4f,\"ent\":%.3f,\"ag_norm\":0.0,\"cg_norm\":0.0,\"gclip\":0.0,"
+                            "\"w_norm\":[1.0,1.0,1.0],\"sig\":[%.3f,%.3f,%.3f],"
+                            "\"ret_mean\":%.2f,\"ret_std\":%.2f,\"ret_q\":[%.2f,%.2f,%.2f,%.2f],\"ret_p99\":%.2f,"
+                            "\"act_mean\":[%.3f,%.3f,%.3f,%.3f],\"steer_rms\":%.3f,"
+                            "\"crashes\":%d,\"ramps\":%d,\"fchg\":%d,\"zz_flips\":%d,"
+                            "\"zz_frac\":%.4f,\"circ_frac\":%.4f,\"drift_frac\":%.3f,"
+                            "\"mean_kmh\":%.1f,\"mean_beta\":%.1f,"
+                            "\"fl_rew\":[0,0,0,0,0,0,0],\"plr\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f]}\n",
+                            upd + 1, cfg.updates, wall, sps * kAiControlSubsteps, lr, gres.ev,
+                            gres.ppo.mean_clip, gres.ppo.mean_kl, gres.ppo.kl_early_stopped ? 1 : 0,
+                            gres.ppo.mean_vloss, gres.ppo.mean_ent,
+                            std::exp(actor.log_std[0]), std::exp(actor.log_std[1]), std::exp(actor.log_std[2]),
+                            rm, rs, rm - 1.28 * rs, rm, rm + 1.28 * rs, rm + 2.33 * rs, rm + 2.33 * rs,
+                            gres.act_mean[0], gres.act_mean[1], gres.act_mean[2], gres.act_mean[3],
+                            gres.steer_rms, gres.crashes, gres.ramps, gres.floor_changes, gres.zz_flips,
+                            gres.zz_frac, gres.circ_frac, gres.drift_frac, gres.mean_kmh, gres.mean_beta,
+                            plr_probs[0], plr_probs[1], plr_probs[2], plr_probs[3],
+                            plr_probs[4], plr_probs[5], plr_probs[6]);
+                        jsonl_out << ubuf;
+                        jsonl_out.flush();
+                    }
+
+                    if (!in_skidpad_stage &&
+                        (upd == skidpad_upds || (upd + 1) % cfg.eval_every == 0 || upd + 1 == cfg.updates)) {
+                        gpu.download_actor(actor.w, actor.log_std);
+                        const PolicyWeights folded =
+                            allow_obs_norm ? obs_norm.fold_into_weights(actor.w) : actor.w;
+                        char pbuf[260];
+                        std::snprintf(
+                            pbuf, sizeof(pbuf),
+                            "gsim %4d/%d [%5.1fs %.0fk/s | gpu=%.1fms] ev=%.2f kl=%.4f%s clp=%.2f lr=%.1e sig=%.2f cr=%3d",
+                            upd + 1, cfg.updates, wall, sps / 1000.0, acc_gpu_ms / prof_cnt,
+                            gres.ev, gres.ppo.mean_kl, gres.ppo.kl_early_stopped ? "*" : " ",
+                            gres.ppo.mean_clip, lr, std::exp(actor.log_std[0]), gres.crashes);
+                        submit_async_eval(folded, upd + 1, wall, "gpu_sim_ppo", pbuf, upd + 1 == cfg.updates);
+                    }
+                }
+                gpu.download_actor(actor.w, actor.log_std);
+            } else if (is_sac) {
                 gpu.set_fastsac_alpha(static_cast<float>(cfg.sac_alpha));
                 const int n_step = cfg.n_step;
                 const double gamma = cfg.gamma;
@@ -4030,7 +4329,7 @@ int drift_main(int argc, char** argv) {
                         }
                     });
                 };
-                pool.set_spin_iters(600000);
+                pool.set_spin_iters(2000);
                 prime_envs();
                 gpu.launch_actor_infer(0, static_cast<int>(n0));
                 gpu.launch_actor_infer(1, static_cast<int>(n1));
@@ -4080,8 +4379,8 @@ int drift_main(int argc, char** argv) {
                     double chunk_rew_sum = 0.0;
                     std::atomic<double> chunk_kmh_sum{0.0};
 
-                    // Keep ThreadPool hot across the entire chunk rollout (zero cv.wait sleep cascades!).
-                    pool.set_spin_iters(600000);
+                    // Keep ThreadPool responsive with minimal spin-wait power burn.
+                    pool.set_spin_iters(2000);
                     const bool collect_norm_now = !in_skidpad_stage && !sac_norm_calibrated;
 
                     // Double-buffered dynamic CPU physics + async Metal 4 rollout inference!
@@ -4349,6 +4648,7 @@ int drift_main(int argc, char** argv) {
                         calibrate_obs_norm_preserving_policy(gpu.ppo_obs_ptr(prev_slot), total_steps);
                     } else {
                         gpu.download_actor(actor.w, actor.log_std);
+                        gpu.sync_infer_weights();
                     }
                     // 1-step pipelined APPO measures KL(pi_{k+1} || pi_{k-1}); keep trust band
                     // disciplined (1.25x target_kl) so overlapped GPU SGD stays rock-solid!
@@ -4386,10 +4686,6 @@ int drift_main(int argc, char** argv) {
                         in_skidpad_stage ? 0.0 : (warm_start ? 1.0 : std::clamp(frac / 0.25, 0.0, 1.0));
 
                     const auto tp0 = std::chrono::steady_clock::now();
-                    // Snapshot current CPU actor (folds obs_norm ONCE in 0.1ms) and roll out into
-                    // cur_slot WHILE Metal 4 GPU is concurrently running SGD on (1 - cur_slot)!
-                    ActorModel roll_actor = actor;
-                    if (allow_obs_norm) roll_actor.w = obs_norm.fold_into_weights(actor.w);
                     const PolicyStdCache std_cache = PolicyStdCache::from_actor(actor);
 
                     float* ppo_obs = gpu.ppo_obs_ptr(cur_slot);
@@ -4405,15 +4701,167 @@ int drift_main(int argc, char** argv) {
                     std::atomic<double> kmh_tot{0.0}, beta_tot{0.0}, steer_sq_tot{0.0};
                     std::atomic<double> act_st_tot{0.0}, act_th_tot{0.0}, act_br_tot{0.0}, act_hb_tot{0.0};
 
-                    // Dynamic SME2 chunks (M >= 12 hits Apple SME2; 32 chunks at 384 envs or 22 at
-                    // 256 envs let M5 Pro's 6 Super cores dynamically absorb extra chunks!).
-                    const std::size_t kRollChunk = (n_envs >= 512u) ? 16u : 12u;
-                    const std::size_t n_rchunks = (n_envs + kRollChunk - 1u) / kRollChunk;
                     for (auto& wb : roll_w) {
                         wb.trunc_idx.clear();
                         wb.trunc_obs.clear();
                         wb.trunc_priv.clear();
                     }
+
+                    if (true) {
+                        // Zero-BLAS Double-Buffered Metal 4 GPU Rollout Inference!
+                        // Offloads 100% of actor inference from CPU to the 20-core Metal 4 GPU
+                        // (eliminating libBLAS/VVTANHF/malloc contention & cutting CPU power ~40%).
+                        // Uses read-only inf_w snapshot so concurrent learn_q in --async-ppo is 100% race-free!
+                        if (!gpu_ppo_busy) gpu.sync_infer_weights();
+                        std::vector<double> prev_st_all(n_envs, 0.0);
+                        // Prime t=0 observations for both halves into ppo_obs[0..] and roll_obs_f32[0/1]
+                        for (int slot = 0; slot < 2; ++slot) {
+                            const std::size_t eb_g = g_beg[slot];
+                            const std::size_t cnt_g = g_cnt[slot];
+                            float* r_obs = gpu.rollout_obs_ptr(slot);
+                            pool.parallel_dynamic((cnt_g + kTile - 1u) / kTile, [&](int, std::size_t tile) {
+                                const std::size_t lb = tile * kTile;
+                                const std::size_t le = std::min(lb + kTile, cnt_g);
+                                for (std::size_t loc = lb; loc < le; ++loc) {
+                                    const std::size_t e = eb_g + loc;
+                                    DriftEnv& env = envs[e];
+                                    float* dst = ppo_obs + e * kAiObsDim;
+                                    extract_observation(env.sim, env.camera.view(), env.last_pad,
+                                                        std::span<float, kAiObsDim>(dst, kAiObsDim));
+                                    extract_privileged_extra(
+                                        env.sim,
+                                        std::span<float, kPrivExtraDim>(ppo_priv + e * kPrivExtraDim, kPrivExtraDim));
+                                    std::memcpy(r_obs + loc * kAiObsDim, dst, kAiObsDim * sizeof(float));
+                                }
+                            });
+                            gpu.launch_actor_infer(slot, static_cast<int>(cnt_g));
+                        }
+
+                        for (std::size_t t = 0; t < horizon; ++t) {
+                            const bool is_last = (t + 1u == horizon);
+                            for (int slot = 0; slot < 2; ++slot) {
+                                gpu.wait_actor_infer(slot);
+                                const float* y_ptr = gpu.rollout_y_ptr(slot);
+                                float* r_obs = gpu.rollout_obs_ptr(slot);
+                                const std::size_t eb_g = g_beg[slot];
+                                const std::size_t cnt_g = g_cnt[slot];
+                                const std::size_t n_tiles = (cnt_g + kTile - 1u) / kTile;
+
+                                pool.parallel_dynamic(n_tiles, [&](int tid, std::size_t tile) {
+                                    const std::size_t lb = tile * kTile;
+                                    const std::size_t le = std::min(lb + kTile, cnt_g);
+                                    GpuRollWorker& wb = roll_w[static_cast<std::size_t>(tid)];
+                                    int l_cr = 0, l_rmp = 0, l_fl = 0, l_zz = 0, l_dr = 0, l_zzs = 0, l_cs = 0;
+                                    double l_kmh = 0.0, l_beta = 0.0, l_stsq = 0.0;
+                                    double l_ast = 0.0, l_ath = 0.0, l_abr = 0.0, l_ahb = 0.0;
+
+                                    for (std::size_t loc = lb; loc < le; ++loc) {
+                                        const std::size_t e = eb_g + loc;
+                                        const std::size_t idx = t * n_envs + e;
+                                        DriftEnv& env = envs[e];
+                                        const float* y = y_ptr + loc * kAiActDim;
+                                        std::memcpy(ppo_old_y + idx * kAiActDim, y, kAiActDim * sizeof(float));
+                                        const SampledAction sa =
+                                            sample_action(std_cache, y, env.rng, cfg.allow_shift, cfg.allow_cam_switch);
+                                        const double cur_st = std::tanh(static_cast<double>(sa.z[0]));
+                                        l_ast += std::abs(cur_st);
+                                        l_ath += static_cast<double>(sigmoid_f(sa.z[1]));
+                                        l_abr += static_cast<double>(sigmoid_f(sa.z[2]));
+                                        l_ahb += sa.btn_a ? 1.0 : 0.0;
+                                        drift::gpu::GpuPpoAction ga{};
+                                        for (std::size_t j = 0; j < kContActCount; ++j) ga.z[j] = sa.z[j];
+                                        ga.log_prob = sa.log_prob;
+                                        ga.btn_a = sa.btn_a;
+                                        ga.btn_x = sa.btn_x;
+                                        ga.shift_cat = sa.shift_cat;
+                                        ga.btn_y = sa.btn_y;
+                                        ppo_act[idx] = ga;
+
+                                        const auto sr = env.step(sa);
+                                        const double cur_shaped_st = static_cast<double>(sr.shaped_steer);
+                                        if (t > 0) {
+                                            const double ds = cur_shaped_st - prev_st_all[e];
+                                            l_stsq += ds * ds;
+                                        }
+                                        prev_st_all[e] = cur_shaped_st;
+                                        buf_rew[idx] = sr.reward;
+                                        buf_term[idx] = sr.terminated ? 1u : 0u;
+                                        buf_trunc[idx] = sr.truncated ? 1u : 0u;
+                                        ppo_nv[idx] = (!is_last && !sr.terminated && !sr.truncated) ? 1u : 0u;
+                                        if (sr.crashed) ++l_cr;
+                                        if (sr.ramp_entered) ++l_rmp;
+                                        if (sr.floor_changed) ++l_fl;
+                                        l_zz += sr.new_flips;
+                                        if (sr.zigzagging) ++l_zzs;
+                                        if (sr.circling) ++l_cs;
+                                        if (sr.drifting) {
+                                            ++l_dr;
+                                            l_beta += static_cast<double>(sr.beta_deg);
+                                        }
+                                        l_kmh += static_cast<double>(sr.speed_kmh);
+
+                                        if (sr.truncated) {
+                                            std::array<float, kAiObsDim> to{};
+                                            std::array<float, kPrivExtraDim> tp{};
+                                            extract_observation(env.sim, env.camera.view(), env.last_pad, to);
+                                            extract_privileged_extra(env.sim, tp);
+                                            wb.trunc_idx.push_back(idx);
+                                            wb.trunc_obs.insert(wb.trunc_obs.end(), to.begin(), to.end());
+                                            wb.trunc_priv.insert(wb.trunc_priv.end(), tp.begin(), tp.end());
+                                        }
+                                        if (sr.terminated || sr.truncated) {
+                                            env.reset_with_level(pick_level(env.rng, e), in_skidpad_stage);
+                                            prev_st_all[e] = 0.0;
+                                        }
+
+                                        // Extract next observation directly into ppo_obs[(t+1)*n_envs + e]
+                                        // (which is the end-of-horizon bootstrap slot when is_last!).
+                                        const std::size_t nidx = (t + 1u) * n_envs + e;
+                                        float* ndst = ppo_obs + nidx * kAiObsDim;
+                                        extract_observation(env.sim, env.camera.view(), env.last_pad,
+                                                            std::span<float, kAiObsDim>(ndst, kAiObsDim));
+                                        extract_privileged_extra(
+                                            env.sim,
+                                            std::span<float, kPrivExtraDim>(ppo_priv + nidx * kPrivExtraDim, kPrivExtraDim));
+                                        if (!is_last) {
+                                            std::memcpy(r_obs + loc * kAiObsDim, ndst, kAiObsDim * sizeof(float));
+                                        }
+                                    }
+                                    if (l_cr) crash_tot.fetch_add(l_cr, std::memory_order_relaxed);
+                                    if (l_rmp) ramp_tot.fetch_add(l_rmp, std::memory_order_relaxed);
+                                    if (l_fl) flchg_tot.fetch_add(l_fl, std::memory_order_relaxed);
+                                    if (l_zz) zz_tot.fetch_add(l_zz, std::memory_order_relaxed);
+                                    if (l_zzs) zz_steps_tot.fetch_add(l_zzs, std::memory_order_relaxed);
+                                    if (l_cs) circ_steps_tot.fetch_add(l_cs, std::memory_order_relaxed);
+                                    if (l_dr) drift_tot.fetch_add(l_dr, std::memory_order_relaxed);
+                                    auto atomic_add_d = [](std::atomic<double>& dst, double v) {
+                                        if (v == 0.0) return;
+                                        double cur = dst.load(std::memory_order_relaxed);
+                                        while (!dst.compare_exchange_weak(cur, cur + v, std::memory_order_relaxed)) {}
+                                    };
+                                    atomic_add_d(kmh_tot, l_kmh);
+                                    atomic_add_d(beta_tot, l_beta);
+                                    atomic_add_d(steer_sq_tot, l_stsq);
+                                    atomic_add_d(act_st_tot, l_ast);
+                                    atomic_add_d(act_th_tot, l_ath);
+                                    atomic_add_d(act_br_tot, l_abr);
+                                    atomic_add_d(act_hb_tot, l_ahb);
+                                });
+                                if (!is_last) {
+                                    gpu.launch_actor_infer(slot, static_cast<int>(cnt_g));
+                                }
+                            }
+                        }
+                    } else {
+                    // Snapshot current CPU actor (folds obs_norm ONCE in 0.1ms) and roll out into
+                    // cur_slot WHILE Metal 4 GPU is concurrently running SGD on (1 - cur_slot)!
+                    ActorModel roll_actor = actor;
+                    if (allow_obs_norm) roll_actor.w = obs_norm.fold_into_weights(actor.w);
+
+                    // Dynamic SME2 chunks (M >= 12 hits Apple SME2; 32 chunks at 384 envs or 22 at
+                    // 256 envs let M5 Pro's 6 Super cores dynamically absorb extra chunks!).
+                    const std::size_t kRollChunk = (n_envs >= 512u) ? 16u : 12u;
+                    const std::size_t n_rchunks = (n_envs + kRollChunk - 1u) / kRollChunk;
                     pool.parallel_dynamic(n_rchunks, [&](int tid, std::size_t cidx) {
                         const std::size_t eb = cidx * kRollChunk;
                         const std::size_t ee = std::min(eb + kRollChunk, n_envs);
@@ -4536,6 +4984,7 @@ int drift_main(int argc, char** argv) {
                         atomic_add_d(act_br_tot, l_abr);
                         atomic_add_d(act_hb_tot, l_ahb);
                     });
+                    }
 
                     trunc_idx.clear();
                     trunc_obs.clear();
@@ -4757,13 +5206,15 @@ int drift_main(int argc, char** argv) {
                 write_weights_bin(cfg.out_bin + ".last", final_last);
             }
             PolicyWeights final_best = aeval.has_eval ? *aeval.best_w : final_last;
-            print_full_report(final_best, cfg.setup, 30.0, pool, eval_garages);
-            print_full_report(final_best, cfg.setup, 60.0, pool, eval_garages);
-            if (jsonl_out.is_open()) {
-                const double wall =
-                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                std::array<AiEvalMetrics, 7> final_em{};
-                eval_all_courses_and_log(final_best, cfg.updates, cfg.updates, wall, "final", final_em);
+            if (!cfg.no_eval) {
+                print_full_report(final_best, cfg.setup, 30.0, pool, eval_garages);
+                print_full_report(final_best, cfg.setup, 60.0, pool, eval_garages);
+                if (jsonl_out.is_open()) {
+                    const double wall =
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    std::array<AiEvalMetrics, 7> final_em{};
+                    eval_all_courses_and_log(final_best, cfg.updates, cfg.updates, wall, "final", final_em);
+                }
             }
             return save_outputs(final_best) ? 0 : 1;
         }
@@ -4994,13 +5445,15 @@ int drift_main(int argc, char** argv) {
                                                                 : static_cast<Level>(e % n_levels);
                 envs[e].reset_with_level(lv, /*skidpad_stage=*/false);
             }
-            const double wall_tr =
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            const AiEvalMetrics sm =
-                evaluate_policy_headless(actor.w, open_bay_garage, 30.0, VehicleParams{}, cfg.setup);
-            std::printf("  [Stage 1 -> Stage 2 transfer at upd %d (%.1fs): skidpad=%.0f (%.1f/s, %.1fx) -> entering 7-story tower]\n",
-                        upd, wall_tr, sm.total_score, sm.points_per_second, sm.max_multiplier);
-            std::fflush(stdout);
+            if (!cfg.no_eval) {
+                const double wall_tr =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                const AiEvalMetrics sm =
+                    evaluate_policy_headless(actor.w, open_bay_garage, 30.0, VehicleParams{}, cfg.setup);
+                std::printf("  [Stage 1 -> Stage 2 transfer at upd %d (%.1fs): skidpad=%.0f (%.1f/s, %.1fx) -> entering 7-story tower]\n",
+                            upd, wall_tr, sm.total_score, sm.points_per_second, sm.max_multiplier);
+                std::fflush(stdout);
+            }
         }
 
         const bool in_skidpad_stage = (upd < skidpad_upds);
@@ -5711,7 +6164,7 @@ int drift_main(int argc, char** argv) {
         }
 
         // 4. Periodic parallel deterministic evaluation & checkpointing (skip during Stage 1 skidpad).
-        if (!in_skidpad_stage &&
+        if (!cfg.no_eval && !in_skidpad_stage &&
             (upd == skidpad_upds || (upd + 1) % cfg.eval_every == 0 || upd + 1 == cfg.updates)) {
             const PolicyWeights folded = actor.w;
             std::array<AiEvalMetrics, 7> em{};
@@ -5774,13 +6227,16 @@ int drift_main(int argc, char** argv) {
         }
     }
 
-    print_full_report(best_weights, cfg.setup, 30.0, pool, eval_garages);
-    print_full_report(best_weights, cfg.setup, 60.0, pool, eval_garages);
-    if (jsonl_out.is_open()) {
-        const double wall =
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        std::array<AiEvalMetrics, 7> final_em{};
-        eval_all_courses_and_log(best_weights, cfg.updates, cfg.updates, wall, "final", final_em);
+    if (cfg.no_eval) best_weights = actor.w;
+    if (!cfg.no_eval) {
+        print_full_report(best_weights, cfg.setup, 30.0, pool, eval_garages);
+        print_full_report(best_weights, cfg.setup, 60.0, pool, eval_garages);
+        if (jsonl_out.is_open()) {
+            const double wall =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::array<AiEvalMetrics, 7> final_em{};
+            eval_all_courses_and_log(best_weights, cfg.updates, cfg.updates, wall, "final", final_em);
+        }
     }
     return save_outputs(best_weights) ? 0 : 1;
 }

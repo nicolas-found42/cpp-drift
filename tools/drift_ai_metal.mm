@@ -6,9 +6,15 @@
 #import <Metal/Metal.h>
 
 #include "drift_ai_metal.hpp"
+#include "drift_ai_metal_sim.hpp"
+
+#include "drift/camera.hpp"
+#include "drift/garage.hpp"
+#include "drift/simulation.hpp"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -19,8 +25,9 @@ namespace drift::gpu {
 namespace {
 
 // Mirror table matching physics/src/drift_ai.cpp::mirror_observation() bit-for-bit.
-// Encoded cleanly in MSL so GPU on-the-fly 2x symmetry mirroring has zero CPU cost.
-static const char* const kMetalShaders = R"MSL(
+// Encoded cleanly in MSL (split into ISO-compliant chunks <= 65536 bytes each).
+static const char* const kMetalShaderParts[] = {
+R"MSL(
 #include <metal_stdlib>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -29,16 +36,16 @@ using namespace mpp::tensor_ops;
 
 constant uint kObsDim = 256;
 constant uint kActOut = 10;
-constant uint kActOutPad = 64;
+constant uint kActOutPad = 16;
 constant uint kCritObsDim = 320;
 constant uint kPrivDim = 64;
 constant uint kCritInPad = 384;
-constant uint kNumBins = 51;
-constant uint kBinPad = 64;
+constant uint kNumBins = 31;
+constant uint kBinPad = 32;
 constant float kHlMin = -4.0f;
 constant float kHlMax = 9.0f;
-constant float kHlDelta = (kHlMax - kHlMin) / 50.0f;     // 0.26
-constant float kHlSigma = 0.75f * kHlDelta;              // 0.195
+constant float kHlDelta = (kHlMax - kHlMin) / float(kNumBins - 1u); // 0.4333...
+constant float kHlSigma = 0.75f * kHlDelta;                         // 0.325
 constant float kHalfLog2Pi = 0.9189385332f;
 constant uint kContIdx[5] = {0u, 1u, 2u, 7u, 8u};
 
@@ -173,6 +180,274 @@ kernel void mpp_tn(device bfloat* A [[buffer(0)]],
     op.run(sA, sB, sC);
 }
 
+// Compact narrow-output MPP GEMMs for Actor L3 (N=16) and 31-bin HL-Gauss Critic L3 (N=32).
+kernel void mpp_nt_n16(device bfloat* A [[buffer(0)]],
+                       device bfloat* B [[buffer(1)]],
+                       device float*  C [[buffer(2)]],
+                       constant uint4& dims [[buffer(3)]],
+                       uint2 tgid [[threadgroup_position_in_grid]]) {
+    int M = (int)dims.x, N = (int)dims.y, K = (int)dims.z;
+    auto tA = tensor<device bfloat, dextents<int, 2>, tensor_inline>(A, dextents<int, 2>(K, M));
+    auto tB = tensor<device bfloat, dextents<int, 2>, tensor_inline>(B, dextents<int, 2>(K, N));
+    auto tC = tensor<device float,  dextents<int, 2>, tensor_inline>(C, dextents<int, 2>(N, M));
+    constexpr auto desc = matmul2d_descriptor(64, 16, dynamic_length_v<int>, false, true, true);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    int r = (int)tgid.y * 64, c = (int)tgid.x * 16;
+    if (r >= M || c >= N) return;
+    auto sA = tA.slice(0, r); auto sB = tB.slice(0, c); auto sC = tC.slice(c, r);
+    op.run(sA, sB, sC);
+}
+
+kernel void mpp_nt_n32(device bfloat* A [[buffer(0)]],
+                       device bfloat* B [[buffer(1)]],
+                       device float*  C [[buffer(2)]],
+                       constant uint4& dims [[buffer(3)]],
+                       uint2 tgid [[threadgroup_position_in_grid]]) {
+    int M = (int)dims.x, N = (int)dims.y, K = (int)dims.z;
+    auto tA = tensor<device bfloat, dextents<int, 2>, tensor_inline>(A, dextents<int, 2>(K, M));
+    auto tB = tensor<device bfloat, dextents<int, 2>, tensor_inline>(B, dextents<int, 2>(K, N));
+    auto tC = tensor<device float,  dextents<int, 2>, tensor_inline>(C, dextents<int, 2>(N, M));
+    constexpr auto desc = matmul2d_descriptor(64, 32, dynamic_length_v<int>, false, true, true);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    int r = (int)tgid.y * 64, c = (int)tgid.x * 32;
+    if (r >= M || c >= N) return;
+    auto sA = tA.slice(0, r); auto sB = tB.slice(0, c); auto sC = tC.slice(c, r);
+    op.run(sA, sB, sC);
+}
+
+kernel void mpp_tn_m16(device bfloat* A [[buffer(0)]],
+                       device bfloat* B [[buffer(1)]],
+                       device float*  C [[buffer(2)]],
+                       constant uint4& dims [[buffer(3)]],
+                       uint2 tgid [[threadgroup_position_in_grid]]) {
+    int M = (int)dims.x, N = (int)dims.y, K = (int)dims.z;
+    auto tA = tensor<device bfloat, dextents<int, 2>, tensor_inline>(A, dextents<int, 2>(M, K));
+    auto tB = tensor<device bfloat, dextents<int, 2>, tensor_inline>(B, dextents<int, 2>(N, K));
+    auto tC = tensor<device float,  dextents<int, 2>, tensor_inline>(C, dextents<int, 2>(N, M));
+    constexpr auto desc = matmul2d_descriptor(16, 64, dynamic_length_v<int>, true, false, true);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    int r = (int)tgid.y * 16, c = (int)tgid.x * 64;
+    if (r >= M || c >= N) return;
+    auto sA = tA.slice(r, 0); auto sB = tB.slice(c, 0); auto sC = tC.slice(c, r);
+    op.run(sA, sB, sC);
+}
+
+kernel void mpp_tn_m32(device bfloat* A [[buffer(0)]],
+                       device bfloat* B [[buffer(1)]],
+                       device float*  C [[buffer(2)]],
+                       constant uint4& dims [[buffer(3)]],
+                       uint2 tgid [[threadgroup_position_in_grid]]) {
+    int M = (int)dims.x, N = (int)dims.y, K = (int)dims.z;
+    auto tA = tensor<device bfloat, dextents<int, 2>, tensor_inline>(A, dextents<int, 2>(M, K));
+    auto tB = tensor<device bfloat, dextents<int, 2>, tensor_inline>(B, dextents<int, 2>(N, K));
+    auto tC = tensor<device float,  dextents<int, 2>, tensor_inline>(C, dextents<int, 2>(N, M));
+    constexpr auto desc = matmul2d_descriptor(32, 64, dynamic_length_v<int>, true, false, true);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    int r = (int)tgid.y * 32, c = (int)tgid.x * 64;
+    if (r >= M || c >= N) return;
+    auto sA = tA.slice(r, 0); auto sB = tB.slice(c, 0); auto sC = tC.slice(c, r);
+    op.run(sA, sB, sC);
+}
+
+kernel void mpp_tn_m16_splitk(device bfloat* A [[buffer(0)]],
+                              device bfloat* B [[buffer(1)]],
+                              device atomic_float* C [[buffer(2)]],
+                              constant uint4& dims [[buffer(3)]],
+                              uint3 tgid [[threadgroup_position_in_grid]]) {
+    int M = (int)dims.x, N = (int)dims.y, K = (int)dims.z, split_k = (int)dims.w;
+    int r = (int)tgid.y * 16, c = (int)tgid.x * 64;
+    if (r >= M || c >= N) return;
+    int k_chunk = K / split_k, k_start = (int)tgid.z * k_chunk;
+    auto tA = tensor<device bfloat, dextents<int, 2>, tensor_inline>(A + (uint)k_start * (uint)M, dextents<int, 2>(M, k_chunk));
+    auto tB = tensor<device bfloat, dextents<int, 2>, tensor_inline>(B + (uint)k_start * (uint)N, dextents<int, 2>(N, k_chunk));
+    constexpr auto desc = matmul2d_descriptor(16, 64, dynamic_length_v<int>, true, false, true);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto sA = tA.slice(r, 0); auto sB = tB.slice(c, 0);
+    auto cT = op.get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    op.run(sA, sB, cT);
+    #pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto idx = cT.get_multidimensional_index(i);
+            int gr = r + idx[1], gc = c + idx[0];
+            if (gr < M && gc < N) atomic_fetch_add_explicit(&C[(uint)gr * (uint)N + (uint)gc], cT[i], memory_order_relaxed);
+        }
+    }
+}
+
+kernel void mpp_tn_m32_splitk(device bfloat* A [[buffer(0)]],
+                              device bfloat* B [[buffer(1)]],
+                              device atomic_float* C [[buffer(2)]],
+                              constant uint4& dims [[buffer(3)]],
+                              uint3 tgid [[threadgroup_position_in_grid]]) {
+    int M = (int)dims.x, N = (int)dims.y, K = (int)dims.z, split_k = (int)dims.w;
+    int r = (int)tgid.y * 32, c = (int)tgid.x * 64;
+    if (r >= M || c >= N) return;
+    int k_chunk = K / split_k, k_start = (int)tgid.z * k_chunk;
+    auto tA = tensor<device bfloat, dextents<int, 2>, tensor_inline>(A + (uint)k_start * (uint)M, dextents<int, 2>(M, k_chunk));
+    auto tB = tensor<device bfloat, dextents<int, 2>, tensor_inline>(B + (uint)k_start * (uint)N, dextents<int, 2>(N, k_chunk));
+    constexpr auto desc = matmul2d_descriptor(32, 64, dynamic_length_v<int>, true, false, true);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto sA = tA.slice(r, 0); auto sB = tB.slice(c, 0);
+    auto cT = op.get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    op.run(sA, sB, cT);
+    #pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto idx = cT.get_multidimensional_index(i);
+            int gr = r + idx[1], gc = c + idx[0];
+            if (gr < M && gc < N) atomic_fetch_add_explicit(&C[(uint)gr * (uint)N + (uint)gc], cT[i], memory_order_relaxed);
+        }
+    }
+}
+
+// High-occupancy Split-K BF16 -> FP32 GEMM: C[M, N] += A[K, M]^T @ B[K, N].
+// Eliminates GPU core underutilization on backward weight-gradient GEMMs (small M,N, large K=B).
+kernel void mpp_tn_splitk(device bfloat* A [[buffer(0)]],
+                          device bfloat* B [[buffer(1)]],
+                          device atomic_float* C [[buffer(2)]],
+                          constant uint4& dims [[buffer(3)]], // M, N, K, split_k
+                          uint3 tgid [[threadgroup_position_in_grid]]) {
+    int M = (int)dims.x, N = (int)dims.y, K = (int)dims.z;
+    int split_k = (int)dims.w;
+    int r = (int)tgid.y * 64, c = (int)tgid.x * 64;
+    if (r >= M || c >= N) return;
+    int k_chunk = K / split_k;
+    int k_start = (int)tgid.z * k_chunk;
+    auto tA = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+        A + (uint)k_start * (uint)M, dextents<int, 2>(M, k_chunk));
+    auto tB = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+        B + (uint)k_start * (uint)N, dextents<int, 2>(N, k_chunk));
+    constexpr auto desc = matmul2d_descriptor(64, 64, dynamic_length_v<int>, true, false, true);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto sA = tA.slice(r, 0);
+    auto sB = tB.slice(c, 0);
+    auto cT = op.get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    }
+    op.run(sA, sB, cT);
+    #pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto idx = cT.get_multidimensional_index(i);
+            int gr = r + idx[1];
+            int gc = c + idx[0];
+            if (gr < M && gc < N) {
+                atomic_fetch_add_explicit(&C[(uint)gr * (uint)N + (uint)gc], cT[i], memory_order_relaxed);
+            }
+        }
+    }
+}
+
+// BF16-output NN GEMM: C_bf16[M, N] = A[M, K] @ B[K, N] (halves backward dh1/dh2 DRAM traffic!)
+kernel void mpp_nn_bf16(device bfloat* A [[buffer(0)]],
+                        device bfloat* B [[buffer(1)]],
+                        device bfloat* C [[buffer(2)]],
+                        constant uint4& dims [[buffer(3)]], // M, N, K, unused
+                        uint2 tgid [[threadgroup_position_in_grid]]) {
+    int M = (int)dims.x, N = (int)dims.y, K = (int)dims.z;
+    int r = (int)tgid.y * 64, c = (int)tgid.x * 64;
+    if (r >= M || c >= N) return;
+    auto tA = tensor<device bfloat, dextents<int, 2>, tensor_inline>(A, dextents<int, 2>(K, M));
+    auto tB = tensor<device bfloat, dextents<int, 2>, tensor_inline>(B, dextents<int, 2>(N, K));
+    constexpr auto desc = matmul2d_descriptor(64, 64, dynamic_length_v<int>, false, false, true);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto sA = tA.slice(0, r);
+    auto sB = tB.slice(c, 0);
+    auto cT = op.get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    }
+    op.run(sA, sB, cT);
+    #pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto idx = cT.get_multidimensional_index(i);
+            int gr = r + idx[1];
+            int gc = c + idx[0];
+            if (gr < M && gc < N) {
+                C[(uint)gr * (uint)N + (uint)gc] = bfloat(cT[i]);
+            }
+        }
+    }
+}
+
+// BF16-output GEMM: C_bf16[M, N] = A[M, K] @ B[N, K]^T (halves Critic z1/z2 DRAM bandwidth!)
+kernel void mpp_nt_bf16(device bfloat* A [[buffer(0)]],
+                        device bfloat* B [[buffer(1)]],
+                        device bfloat* C [[buffer(2)]],
+                        constant uint4& dims [[buffer(3)]], // M, N, K, unused
+                        uint2 tgid [[threadgroup_position_in_grid]]) {
+    int M = (int)dims.x, N = (int)dims.y, K = (int)dims.z;
+    int r = (int)tgid.y * 64, c = (int)tgid.x * 64;
+    if (r >= M || c >= N) return;
+    auto tA = tensor<device bfloat, dextents<int, 2>, tensor_inline>(A, dextents<int, 2>(K, M));
+    auto tB = tensor<device bfloat, dextents<int, 2>, tensor_inline>(B, dextents<int, 2>(K, N));
+    constexpr auto desc = matmul2d_descriptor(64, 64, dynamic_length_v<int>, false, true, true);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto sA = tA.slice(0, r);
+    auto sB = tB.slice(0, c);
+    auto cT = op.get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    }
+    op.run(sA, sB, cT);
+    #pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto idx = cT.get_multidimensional_index(i);
+            int gr = r + idx[1];
+            int gc = c + idx[0];
+            if (gr < M && gc < N) {
+                C[(uint)gr * (uint)N + (uint)gc] = bfloat(cT[i]);
+            }
+        }
+    }
+}
+
+// Fused Metal 4 Neural Accelerator GEMM + Bias + tanh -> BF16 (eliminates intermediate FP32 z DRAM pass!)
+kernel void mpp_nt_bias_tanh(device bfloat* A [[buffer(0)]],
+                             device bfloat* B [[buffer(1)]],
+                             device const float* bias [[buffer(2)]],
+                             device bfloat* H [[buffer(3)]],
+                             constant uint4& dims [[buffer(4)]], // M, N, K, 0
+                             uint2 tgid [[threadgroup_position_in_grid]]) {
+    int M = (int)dims.x, N = (int)dims.y, K = (int)dims.z;
+    int r = (int)tgid.y * 64, c = (int)tgid.x * 64;
+    if (r >= M || c >= N) return;
+    auto tA = tensor<device bfloat, dextents<int, 2>, tensor_inline>(A, dextents<int, 2>(K, M));
+    auto tB = tensor<device bfloat, dextents<int, 2>, tensor_inline>(B, dextents<int, 2>(K, N));
+    constexpr auto desc = matmul2d_descriptor(64, 64, dynamic_length_v<int>, false, true, true);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto sA = tA.slice(0, r);
+    auto sB = tB.slice(0, c);
+    auto cT = op.get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    }
+    op.run(sA, sB, cT);
+    #pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto idx = cT.get_multidimensional_index(i);
+            int gr = r + idx[1];
+            int gc = c + idx[0];
+            if (gr < M && gc < N) {
+                H[(uint)gr * (uint)N + (uint)gc] = bfloat(precise::tanh(cT[i] + bias[gc]));
+            }
+        }
+    }
+}
+
 // ============================================================================================
 // 2. Rollout Obs Norm, Activation, LayerNorm+SiLU, Column Reduction & HL-Gauss Eval Kernels
 // ============================================================================================
@@ -201,11 +476,11 @@ kernel void crit_pair_to_bf16(device const float* raw_obs  [[buffer(0)]],
                               device bfloat* out_bf16      [[buffer(4)]],
                               constant uint4& dims         [[buffer(5)]], // n_valid, n_pad, row_offset, 0
                               uint gid [[thread_position_in_grid]]) {
-    uint total = dims.y * kCritInPad;
+    uint total = dims.y * kCritObsDim;
     if (gid >= total) return;
-    uint r = gid / kCritInPad;
-    uint c = gid % kCritInPad;
-    if (r >= dims.x || c >= kCritObsDim) {
+    uint r = gid / kCritObsDim;
+    uint c = gid % kCritObsDim;
+    if (r >= dims.x) {
         out_bf16[gid] = bfloat(0.0f);
         return;
     }
@@ -241,7 +516,104 @@ kernel void bias_copy_out10(device const float* z  [[buffer(0)]],
     out_y[gid] = z[r * dims.y + c] + b[c];
 }
 
-kernel void tanh_bwd(device const float* dh   [[buffer(0)]],
+// Fused tanh backward + bias column sum (eliminates separate reduce_col_sum_bf16 pass & DRAM re-read!)
+kernel void tanh_bwd_fused(device const bfloat4* dh [[buffer(0)]],
+                           device const bfloat4* h  [[buffer(1)]],
+                           device bfloat4* dz_bf16  [[buffer(2)]],
+                           device atomic_float* db  [[buffer(3)]],
+                           constant uint4& dims     [[buffer(4)]], // M, D, 0, 0
+                           uint tgid [[threadgroup_position_in_grid]],
+                           uint ntg  [[threadgroups_per_grid]],
+                           uint tid  [[thread_index_in_threadgroup]]) {
+    uint M = dims.x;
+    uint D4 = dims.y >> 2u;
+    if (tid >= D4) return;
+    float4 acc = float4(0.0f);
+    for (uint r = tgid; r < M; r += ntg) {
+        uint idx = r * D4 + tid;
+        float4 hv = float4(h[idx]);
+        float4 dz = float4(dh[idx]) * (float4(1.0f) - hv * hv);
+        dz_bf16[idx] = bfloat4(dz);
+        acc += dz;
+    }
+    uint c = tid << 2u;
+    atomic_fetch_add_explicit(&db[c + 0u], acc.x, memory_order_relaxed);
+    atomic_fetch_add_explicit(&db[c + 1u], acc.y, memory_order_relaxed);
+    atomic_fetch_add_explicit(&db[c + 2u], acc.z, memory_order_relaxed);
+    atomic_fetch_add_explicit(&db[c + 3u], acc.w, memory_order_relaxed);
+}
+
+// Fused LayerNorm + SiLU backward with in-register v = g * zh + n recompute AND fused dg/dn accumulation!
+// Eliminates v1/v2, dv1/dv2, dvzh1/dvzh2 DRAM buffers (~790 MB/update saved!) and 4 col-reduce dispatches/MB!
+kernel void ln_silu_bwd_fused(device const bfloat4* dh     [[buffer(0)]],
+                              device const float4* g       [[buffer(1)]],
+                              device const float4* n       [[buffer(2)]],
+                              device const bfloat4* z_hat  [[buffer(3)]],
+                              device const float*   inv_s  [[buffer(4)]],
+                              device bfloat4* du_bf16      [[buffer(5)]],
+                              device atomic_float* dg_out  [[buffer(6)]],
+                              device atomic_float* dn_out  [[buffer(7)]],
+                              constant uint4& dims         [[buffer(8)]], // M, D, 0, 0
+                              uint tgid [[threadgroup_position_in_grid]],
+                              uint ntg  [[threadgroups_per_grid]],
+                              uint tid  [[thread_index_in_threadgroup]],
+                              uint simd_id [[simdgroup_index_in_threadgroup]],
+                              uint simd_lane [[thread_index_in_simdgroup]]) {
+    uint M = dims.x;
+    uint D = dims.y;
+    uint D4 = D >> 2u;
+    bool active = (tid < D4);
+    float4 gv = active ? g[tid] : float4(0.0f);
+    float4 nv = active ? n[tid] : float4(0.0f);
+    float4 acc_dg = float4(0.0f);
+    float4 acc_dn = float4(0.0f);
+    threadgroup float tg_m1[4];
+    threadgroup float tg_m2[4];
+    if (tid < 4u) { tg_m1[tid] = 0.0f; tg_m2[tid] = 0.0f; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint r = tgid; r < M; r += ntg) {
+        uint base4 = r * D4;
+        float4 dxh = float4(0.0f);
+        float4 zh = float4(0.0f);
+        if (active) {
+            float4 dhv = float4(dh[base4 + tid]);
+            zh = float4(z_hat[base4 + tid]);
+            float4 vv = gv * zh + nv;
+            float4 sig = float4(sigmoid_f(vv.x), sigmoid_f(vv.y), sigmoid_f(vv.z), sigmoid_f(vv.w));
+            float4 dsilu = sig * (float4(1.0f) + vv * (float4(1.0f) - sig));
+            float4 dv = dhv * dsilu;
+            acc_dn += dv;
+            acc_dg += dv * zh;
+            dxh = dv * gv;
+        }
+        float s1 = simd_sum(dxh.x + dxh.y + dxh.z + dxh.w);
+        float s2 = simd_sum(dot(dxh, zh));
+        if (simd_lane == 0u) { tg_m1[simd_id] = s1; tg_m2[simd_id] = s2; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float m1 = (tg_m1[0] + tg_m1[1] + tg_m1[2] + tg_m1[3]) / float(D);
+        float m2 = (tg_m2[0] + tg_m2[1] + tg_m2[2] + tg_m2[3]) / float(D);
+        if (active) {
+            float istd = inv_s[r];
+            du_bf16[base4 + tid] = bfloat4(istd * (dxh - float4(m1) - zh * m2));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (active) {
+        uint c = tid << 2u;
+        atomic_fetch_add_explicit(&dg_out[c + 0u], acc_dg.x, memory_order_relaxed);
+        atomic_fetch_add_explicit(&dg_out[c + 1u], acc_dg.y, memory_order_relaxed);
+        atomic_fetch_add_explicit(&dg_out[c + 2u], acc_dg.z, memory_order_relaxed);
+        atomic_fetch_add_explicit(&dg_out[c + 3u], acc_dg.w, memory_order_relaxed);
+        atomic_fetch_add_explicit(&dn_out[c + 0u], acc_dn.x, memory_order_relaxed);
+        atomic_fetch_add_explicit(&dn_out[c + 1u], acc_dn.y, memory_order_relaxed);
+        atomic_fetch_add_explicit(&dn_out[c + 2u], acc_dn.z, memory_order_relaxed);
+        atomic_fetch_add_explicit(&dn_out[c + 3u], acc_dn.w, memory_order_relaxed);
+    }
+}
+
+kernel void tanh_bwd(device const bfloat* dh  [[buffer(0)]],
                      device const bfloat* h   [[buffer(1)]],
                      device bfloat* dz_bf16   [[buffer(2)]],
                      constant uint4& dims     [[buffer(3)]], // M, N, 0, 0
@@ -249,12 +621,12 @@ kernel void tanh_bwd(device const float* dh   [[buffer(0)]],
     uint total = dims.x * dims.y;
     if (gid >= total) return;
     float hv = float(h[gid]);
-    dz_bf16[gid] = bfloat(dh[gid] * (1.0f - hv * hv));
+    dz_bf16[gid] = bfloat(float(dh[gid]) * (1.0f - hv * hv));
 }
 
-// Single-pass vectorized float4 LayerNorm + SiLU forward (128 threads/row, 1 float4/thread, ZERO second DRAM read!).
-// Supports D <= 512 (D = 512 -> 128 active lanes, D = 384 -> 96 active lanes).
-kernel void ln_silu_fwd(device const float4* z_raw [[buffer(0)]],
+// Single-pass vectorized bfloat4 LayerNorm + SiLU forward (128 threads/row, 2x less DRAM read!).
+// Supports D <= 512 (D = 512 -> 128 active lanes, D = 384 -> 96 active lanes, D = 256 -> 64 active lanes).
+kernel void ln_silu_fwd(device const bfloat4* z_raw [[buffer(0)]],
                         device const float4* g     [[buffer(1)]],
                         device const float4* n     [[buffer(2)]],
                         device bfloat4* h_bf16     [[buffer(3)]],
@@ -273,8 +645,10 @@ kernel void ln_silu_fwd(device const float4* z_raw [[buffer(0)]],
     uint base4 = r * D4;
     bool active = (tid < D4);
 
-    float4 xv = active ? z_raw[base4 + tid] : float4(0.0f);
+    float4 xv = active ? float4(z_raw[base4 + tid]) : float4(0.0f);
     threadgroup float tg_sum[4];
+    if (tid < 4u) tg_sum[tid] = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     float s = simd_sum(xv.x + xv.y + xv.z + xv.w);
     if (simd_lane == 0u) tg_sum[simd_id] = s;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -295,13 +669,13 @@ kernel void ln_silu_fwd(device const float4* z_raw [[buffer(0)]],
         h_bf16[base4 + tid] = bfloat4(hv);
         if (dims.z != 0u) {
             z_hat_out[base4 + tid] = bfloat4(zh);
-            v_out[base4 + tid] = bfloat4(vv);
+            if (dims.z == 1u) v_out[base4 + tid] = bfloat4(vv);
         }
     }
 }
 
-// Single-pass vectorized float4 LayerNorm + SiLU backward (128 threads/row, register-cached dv4/zh4!).
-kernel void ln_silu_bwd(device const float4* dh      [[buffer(0)]],
+// Single-pass vectorized bfloat4 LayerNorm + SiLU backward (128 threads/row, 2x less dh read!).
+kernel void ln_silu_bwd(device const bfloat4* dh     [[buffer(0)]],
                         device const float4* g       [[buffer(1)]],
                         device const bfloat4* z_hat  [[buffer(2)]],
                         device const bfloat4* v_in   [[buffer(3)]],
@@ -324,7 +698,7 @@ kernel void ln_silu_bwd(device const float4* dh      [[buffer(0)]],
     float4 dxh = float4(0.0f);
     float4 zh = float4(0.0f);
     if (active) {
-        float4 dhv = dh[base4 + tid];
+        float4 dhv = float4(dh[base4 + tid]);
         float4 vv = float4(v_in[base4 + tid]);
         zh = float4(z_hat[base4 + tid]);
         float4 sig = float4(sigmoid_f(vv.x), sigmoid_f(vv.y), sigmoid_f(vv.z), sigmoid_f(vv.w));
@@ -337,6 +711,8 @@ kernel void ln_silu_bwd(device const float4* dh      [[buffer(0)]],
 
     threadgroup float tg_m1[4];
     threadgroup float tg_m2[4];
+    if (tid < 4u) { tg_m1[tid] = 0.0f; tg_m2[tid] = 0.0f; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     float s1 = simd_sum(dxh.x + dxh.y + dxh.z + dxh.w);
     float s2 = simd_sum(dot(dxh, zh));
     if (simd_lane == 0u) { tg_m1[simd_id] = s1; tg_m2[simd_id] = s2; }
@@ -428,6 +804,8 @@ kernel void hl_gauss_eval(device const float* logits [[buffer(0)]],
 // ============================================================================================
 // 3. Track A (PPO) Gather + Fused PPO / CAPS / 51-Bin HL-Gauss Loss Kernels
 // ============================================================================================
+)MSL",
+R"MSL(
 struct GpuPpoActionMSL {
     float z[5];
     float log_prob;
@@ -470,7 +848,7 @@ kernel void ppo_gather_batch(device const uint* perm           [[buffer(0)]],
                              uint2 gid [[thread_position_in_grid]]) {
     uint r = gid.y;
     uint c = gid.x;
-    if (r >= p.B || c >= kCritInPad) return;
+    if (r >= p.B || c >= kCritObsDim) return;
 
     uint half_b = (p.sym_aug != 0u) ? (p.B >> 1u) : p.B;
     bool is_mir = (p.sym_aug != 0u) && (r >= half_b);
@@ -484,12 +862,10 @@ kernel void ppo_gather_batch(device const uint* perm           [[buffer(0)]],
         float raw = all_obs[idx * kObsDim + src_c] * sgn;
         float norm = clamp((raw - obs_mean[c]) * obs_inv_std[c], -10.0f, 10.0f);
         b_obs[r * kObsDim + c] = bfloat(norm);
-        b_crit[r * kCritInPad + c] = bfloat(norm);
-    } else if (c < kCritObsDim) {
-        // Privileged channels [256..319] stored compactly in all_priv [total_steps * 64]
-        b_crit[r * kCritInPad + c] = bfloat(all_priv[idx * kPrivDim + (c - kObsDim)]);
+        b_crit[r * kCritObsDim + c] = bfloat(norm);
     } else {
-        b_crit[r * kCritInPad + c] = bfloat(0.0f);
+        // Privileged channels [256..319] stored compactly in all_priv [total_steps * 64]
+        b_crit[r * kCritObsDim + c] = bfloat(all_priv[idx * kPrivDim + (c - kObsDim)]);
     }
 
     if (c == 0u) {
@@ -512,6 +888,114 @@ kernel void ppo_gather_batch(device const uint* perm           [[buffer(0)]],
     }
 }
 
+// Unbalanced 4-round cycle-walking Feistel bijection on [0, N): exact 1-to-1 GPU permutation
+// with zero collisions, zero skipped samples, and zero CPU Fisher-Yates shuffle overhead.
+inline uint feistel_perm(uint k, uint N, uint seed, uint lb, uint rb) {
+    uint lmask = (1u << lb) - 1u;
+    uint rmask = (1u << rb) - 1u;
+    uint x = k;
+    for (uint iter = 0u; iter < 16u; ++iter) {
+        uint L = (x >> rb) & lmask;
+        uint R = x & rmask;
+        // 4 rounds (2 pairs of unbalanced Feistel -> exact bijection on [0, 2^(lb+rb)))
+        { uint f = hash_u32(R ^ (seed + 0x9e3779b9u)) & lmask; uint nL = R; uint nR = L ^ f; L = nL; R = nR; }
+        { uint f = hash_u32(R ^ (seed + 0x3c6ef372u)) & rmask; uint nL = R; uint nR = L ^ f; L = nL; R = nR; }
+        { uint f = hash_u32(R ^ (seed + 0xdaa66d2bu)) & lmask; uint nL = R; uint nR = L ^ f; L = nL; R = nR; }
+        { uint f = hash_u32(R ^ (seed + 0x78dde6e4u)) & rmask; uint nL = R; uint nR = L ^ f; L = nL; R = nR; }
+        x = (L << rb) | R;
+        if (x < N) return x;
+    }
+    return x % max(N, 1u);
+}
+
+struct PpoGatherBf16Params {
+    uint B;
+    uint total_steps;
+    uint n_envs;
+    uint sym_aug;
+    uint perm_offset;
+    uint seed;
+    uint lb;
+    uint rb;
+};
+
+// Vectorized 1-TG-per-row (80 threads x bfloat4) BF16 gather with 1 Feistel perm/row (320x fewer hashes!).
+kernel void ppo_gather_batch_bf16(device const bfloat* all_obs_bf16   [[buffer(0)]],
+                                  device const bfloat* all_priv_bf16  [[buffer(1)]],
+                                  device const float*  all_old_y      [[buffer(2)]],
+                                  device const GpuPpoActionMSL* all_act [[buffer(3)]],
+                                  device const float*  all_adv        [[buffer(4)]],
+                                  device const float*  all_ret        [[buffer(5)]],
+                                  device const uchar*  all_next_v     [[buffer(6)]],
+                                  device const float*  gae_norm       [[buffer(7)]],
+                                  device bfloat4* b_obs4              [[buffer(8)]],
+                                  device bfloat4* b_crit4             [[buffer(9)]],
+                                  device GpuPpoActionMSL* b_act       [[buffer(10)]],
+                                  device float* b_adv                 [[buffer(11)]],
+                                  device float* b_ret                 [[buffer(12)]],
+                                  device float* b_next_y              [[buffer(13)]],
+                                  device uchar* b_flags               [[buffer(14)]],
+                                  constant PpoGatherBf16Params& p     [[buffer(15)]],
+                                  uint tgid [[threadgroup_position_in_grid]],
+                                  uint tid  [[thread_index_in_threadgroup]]) {
+    uint r = tgid;
+    if (r >= p.B || tid >= 80u) return;
+
+    uint half_b = (p.sym_aug != 0u) ? (p.B >> 1u) : p.B;
+    bool is_mir = (p.sym_aug != 0u) && (r >= half_b);
+
+    threadgroup uint tg_idx;
+    if (tid == 0u) {
+        uint k_local = is_mir ? (r - half_b) : r;
+        uint slot_k = (p.perm_offset + k_local) % p.total_steps;
+        uint idx = feistel_perm(slot_k, p.total_steps, p.seed, p.lb, p.rb);
+        tg_idx = idx;
+
+        GpuPpoActionMSL a = all_act[idx];
+        if (is_mir) {
+            a.z[0] = -a.z[0];
+            a.z[3] = -a.z[3];
+        }
+        b_act[r] = a;
+        b_adv[r] = (all_adv[idx] - gae_norm[0]) * gae_norm[1];
+        b_ret[r] = all_ret[idx];
+        uint next_idx = idx + p.n_envs;
+        bool nv = (all_next_v[idx] != 0u) && (next_idx < p.total_steps);
+        b_flags[r] = (is_mir ? 1u : 0u) | (nv ? 2u : 0u);
+        for (uint j = 0; j < kActOut; ++j) {
+            float yn = nv ? all_old_y[next_idx * kActOut + j] : 0.0f;
+            if (is_mir && (j == 0u || j == 7u)) yn = -yn;
+            b_next_y[r * kActOut + j] = yn;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint idx = tg_idx;
+
+    if (tid < 64u) {
+        bfloat4 v4;
+        if (!is_mir) {
+            v4 = reinterpret_cast<device const bfloat4*>(all_obs_bf16)[idx * 64u + tid];
+        } else {
+            uint base = idx * kObsDim;
+            uint c0 = tid * 4u;
+            uint s0, s1, s2, s3;
+            float g0, g1, g2, g3;
+            mirror_obs_src(c0 + 0u, s0, g0);
+            mirror_obs_src(c0 + 1u, s1, g1);
+            mirror_obs_src(c0 + 2u, s2, g2);
+            mirror_obs_src(c0 + 3u, s3, g3);
+            v4 = bfloat4(float4(float(all_obs_bf16[base + s0]) * g0,
+                                float(all_obs_bf16[base + s1]) * g1,
+                                float(all_obs_bf16[base + s2]) * g2,
+                                float(all_obs_bf16[base + s3]) * g3));
+        }
+        b_obs4[r * 64u + tid] = v4;
+        b_crit4[r * 80u + tid] = v4;
+    } else {
+        b_crit4[r * 80u + tid] = reinterpret_cast<device const bfloat4*>(all_priv_bf16)[idx * 16u + (tid - 64u)];
+    }
+}
+
 struct PpoLossParams {
     uint B;
     uint sym_aug;
@@ -527,6 +1011,20 @@ struct PpoLossParams {
     float pad1;
 };
 
+kernel void ppo_check_kl_stop(device float* red_stats       [[buffer(0)]],
+                              device uint* kl_stop_flag     [[buffer(1)]],
+                              constant float& kl_limit      [[buffer(2)]],
+                              uint gid [[thread_position_in_grid]]) {
+    if (gid != 0u) return;
+    float ep_kl_sum = red_stats[0] - red_stats[10];
+    float ep_cnt = red_stats[9] - red_stats[11];
+    red_stats[10] = red_stats[0];
+    red_stats[11] = red_stats[9];
+    if (ep_cnt > 0.0f && (ep_kl_sum / ep_cnt) > kl_limit) {
+        kl_stop_flag[0] = 1u;
+    }
+}
+
 kernel void ppo_loss_and_grad(device const float* actor_z       [[buffer(0)]],
                               device const float* actor_b3      [[buffer(1)]],
                               device const float* crit_z        [[buffer(2)]],
@@ -537,16 +1035,19 @@ kernel void ppo_loss_and_grad(device const float* actor_z       [[buffer(0)]],
                               device const float* next_y        [[buffer(7)]],
                               device const uchar* flags         [[buffer(8)]],
                               device bfloat* dy_act_bf16        [[buffer(9)]],
-                              device float*  dy_act_f32         [[buffer(10)]],
+                              device atomic_float* a_b3_grad    [[buffer(10)]],
                               device bfloat* dz_crit_bf16       [[buffer(11)]],
-                              device float*  dz_crit_f32        [[buffer(12)]],
-                              device float*  row_stats          [[buffer(13)]], // [B * 10]: kl,ent,clip,vloss,dls[5],cnt
+                              device atomic_float* c_b3_grad    [[buffer(12)]],
+                              device atomic_float* red_stats    [[buffer(13)]], // [16]: kl,ent,clip,vloss,...,cnt
                               device const float* log_std_buf   [[buffer(14)]],
                               constant PpoLossParams& p         [[buffer(15)]],
+                              device const uint* kl_stop_flag   [[buffer(16)]],
+                              device atomic_float* a_ls_grad    [[buffer(17)]],
                               uint r [[thread_position_in_grid]]) {
-    if (r >= p.B) return;
-    bool is_mir = (flags[r] & 1u) != 0u;
-    bool next_valid = (flags[r] & 2u) != 0u;
+    bool in_bounds = (r < p.B);
+    bool kl_stopped = (kl_stop_flag[0] != 0u);
+    bool is_mir = in_bounds && ((flags[r] & 1u) != 0u);
+    bool next_valid = in_bounds && ((flags[r] & 2u) != 0u);
     uint half_b = (p.sym_aug != 0u) ? (p.B >> 1u) : p.B;
     float inv_ppo_b = 1.0f / float(half_b);
     float inv_b = 1.0f / float(p.B);
@@ -554,14 +1055,18 @@ kernel void ppo_loss_and_grad(device const float* actor_z       [[buffer(0)]],
     // 1. Actor logits + optional twin logits for mirror equivariance
     float y[10];
     uint abase = r * kActOutPad;
-    for (uint j = 0; j < kActOut; ++j) y[j] = actor_z[abase + j] + actor_b3[j];
+    if (in_bounds) {
+        for (uint j = 0; j < kActOut; ++j) y[j] = actor_z[abase + j] + actor_b3[j];
+    } else {
+        for (uint j = 0; j < kActOut; ++j) y[j] = 0.0f;
+    }
 
     float dy[10];
     for (uint j = 0; j < kActOut; ++j) dy[j] = 0.0f;
     float dls[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     float kl_v = 0.0f, ent_v = 0.0f, clip_v = 0.0f, cnt_v = 0.0f;
 
-    if (!is_mir) {
+    if (in_bounds && !is_mir && !kl_stopped) {
         GpuPpoActionMSL a = act[r];
         float adv = adv_in[r];
         float lp = 0.0f;
@@ -661,10 +1166,7 @@ kernel void ppo_loss_and_grad(device const float* actor_z       [[buffer(0)]],
         }
     }
 
-    // Bounded-action mirror equivariance regularizer on paired twins (r <-> r ^ half_b).
-    // Matches actual bounded gamepad controls (tanh/sigmoid) rather than unbounded logits so
-    // inactive button logits (e.g. -3 vs -6) never fight while steering/camera stay symmetric.
-    if (p.sym_aug != 0u) {
+    if (in_bounds && p.sym_aug != 0u && !kl_stopped) {
         uint twin = is_mir ? (r - half_b) : (r + half_b);
         uint tbase = twin * kActOutPad;
         float w_sym = is_mir ? (0.12f * 1.5f) : (0.12f * 0.5f);
@@ -688,17 +1190,17 @@ kernel void ppo_loss_and_grad(device const float* actor_z       [[buffer(0)]],
         }
     }
 
-    // Soft logit saturation guard past |y| > 3.5
-    for (uint i = 0; i < 5u; ++i) {
-        uint li = kContIdx[i];
-        if (fabs(y[li]) > 3.5f) {
-            float ex = y[li] - copysign(3.5f, y[li]);
-            dy[li] -= 0.004f * ex * inv_b;
+    if (in_bounds && !kl_stopped) {
+        for (uint i = 0; i < 5u; ++i) {
+            uint li = kContIdx[i];
+            if (fabs(y[li]) > 3.5f) {
+                float ex = y[li] - copysign(3.5f, y[li]);
+                dy[li] -= 0.004f * ex * inv_b;
+            }
         }
     }
 
-    // Zero-extra-forward CAPS temporal smoothness against cached next_y
-    if (next_valid && (p.caps_steer > 0.0f || p.caps_pedal > 0.0f)) {
+    if (in_bounds && !kl_stopped && next_valid && (p.caps_steer > 0.0f || p.caps_pedal > 0.0f)) {
         uint nbase = r * kActOut;
         float a0 = precise::tanh(y[0]), a0n = precise::tanh(next_y[nbase + 0]);
         dy[0] -= p.caps_steer * (a0 - a0n) * (1.0f - a0 * a0) * inv_b;
@@ -712,57 +1214,82 @@ kernel void ppo_loss_and_grad(device const float* actor_z       [[buffer(0)]],
         dy[8] -= p.caps_pedal * (a8 - a8n) * (1.0f - a8 * a8) * inv_b;
     }
 
-    for (uint j = 0; j < kActOutPad; ++j) {
-        float v = (j < kActOut) ? dy[j] : 0.0f;
-        dy_act_bf16[abase + j] = bfloat(v);
-        dy_act_f32[abase + j] = v;
+    if (in_bounds) {
+        for (uint j = 0; j < kActOutPad; ++j) {
+            dy_act_bf16[abase + j] = bfloat((j < kActOut) ? dy[j] : 0.0f);
+        }
+    }
+    // Fused warp-reduced actor b3 & log_std grads (eliminates dy3_f32 + 2 reduce_col_sum kernels!)
+    for (uint j = 0; j < kActOut; ++j) {
+        float sj = simd_sum(dy[j]);
+        if (simd_is_first() && sj != 0.0f) atomic_fetch_add_explicit(&a_b3_grad[j], sj, memory_order_relaxed);
+    }
+    for (uint i = 0; i < 5u; ++i) {
+        float sl = simd_sum(dls[i]);
+        if (simd_is_first() && sl != 0.0f) atomic_fetch_add_explicit(&a_ls_grad[i], sl, memory_order_relaxed);
     }
 
-    // 2. 51-bin Symlog HL-Gauss Cross-Entropy Critic Loss & Gradient
+    // 2. 51-bin Symlog HL-Gauss Cross-Entropy Critic Loss & Gradient (sparse +-5.5 sigma + fused b3.grad!)
     uint cbase = r * kBinPad;
-    float y_sym = clamp(symlog_f(ret_in[r]), kHlMin, kHlMax);
-    float inv_s_sqrt2 = 1.0f / (kHlSigma * 1.414213562f);
-
-    float mx = -1e30f;
-    for (uint k = 0; k < kNumBins; ++k) mx = max(mx, crit_z[cbase + k] + crit_b3[k]);
-    float sum_e = 0.0f;
-    float probs[51];
-    for (uint k = 0; k < kNumBins; ++k) {
-        float e = exp((crit_z[cbase + k] + crit_b3[k]) - mx);
-        probs[k] = e;
-        sum_e += e;
-    }
-    float inv_se = 1.0f / max(sum_e, 1e-20f);
-
-    float c_lo = 0.5f * (1.0f + erf_approx(((kHlMin - 0.5f * kHlDelta) - y_sym) * inv_s_sqrt2));
-    float c_hi = 0.5f * (1.0f + erf_approx(((kHlMax + 0.5f * kHlDelta) - y_sym) * inv_s_sqrt2));
-    float norm_q = 1.0f / max(c_hi - c_lo, 1e-7f);
-
-    float prev_cdf = c_lo;
     float ce_loss = 0.0f;
-    for (uint k = 0; k < kNumBins; ++k) {
-        float edge_r = (kHlMin - 0.5f * kHlDelta) + float(k + 1u) * kHlDelta;
-        float cur_cdf = 0.5f * (1.0f + erf_approx((edge_r - y_sym) * inv_s_sqrt2));
-        float qk = max(0.0f, cur_cdf - prev_cdf) * norm_q;
-        prev_cdf = cur_cdf;
-        float pk = probs[k] * inv_se;
-        ce_loss -= qk * log(max(pk, 1e-8f));
-        float gz = p.vf_coef * (pk - qk) * inv_b;
-        dz_crit_bf16[cbase + k] = bfloat(gz);
-        dz_crit_f32[cbase + k] = gz;
-    }
-    for (uint k = kNumBins; k < kBinPad; ++k) {
-        dz_crit_bf16[cbase + k] = bfloat(0.0f);
-        dz_crit_f32[cbase + k] = 0.0f;
+    float inv_se = 0.0f;
+    float probs[kNumBins];
+    int k_lo = 0, k_hi = -1;
+    float y_sym = 0.0f, inv_s_sqrt2 = 1.0f / (kHlSigma * 1.414213562f), prev_cdf = 0.0f, norm_q = 0.0f;
+    if (in_bounds) {
+        y_sym = clamp(symlog_f(ret_in[r]), kHlMin, kHlMax);
+        float mx = -1e30f;
+        for (uint k = 0; k < kNumBins; ++k) mx = max(mx, crit_z[cbase + k] + crit_b3[k]);
+        float sum_e = 0.0f;
+        for (uint k = 0; k < kNumBins; ++k) {
+            float e = exp((crit_z[cbase + k] + crit_b3[k]) - mx);
+            probs[k] = e;
+            sum_e += e;
+        }
+        inv_se = 1.0f / max(sum_e, 1e-20f);
+        k_lo = clamp(int(floor((y_sym - 5.5f * kHlSigma - kHlMin) / kHlDelta)), 0, int(kNumBins) - 1);
+        k_hi = clamp(int(ceil((y_sym + 5.5f * kHlSigma - kHlMin) / kHlDelta)), 0, int(kNumBins) - 1);
+        float edge_lo = (kHlMin - 0.5f * kHlDelta) + float(k_lo) * kHlDelta;
+        float edge_hi = (kHlMin - 0.5f * kHlDelta) + float(k_hi + 1) * kHlDelta;
+        float c_lo = 0.5f * (1.0f + erf_approx((edge_lo - y_sym) * inv_s_sqrt2));
+        float c_hi = 0.5f * (1.0f + erf_approx((edge_hi - y_sym) * inv_s_sqrt2));
+        norm_q = 1.0f / max(c_hi - c_lo, 1e-7f);
+        prev_cdf = c_lo;
     }
 
-    uint sbase = r * 10u;
-    row_stats[sbase + 0] = kl_v;
-    row_stats[sbase + 1] = ent_v;
-    row_stats[sbase + 2] = clip_v;
-    row_stats[sbase + 3] = ce_loss;
-    for (uint i = 0; i < 5u; ++i) row_stats[sbase + 4u + i] = dls[i];
-    row_stats[sbase + 9] = cnt_v;
+    for (uint k = 0; k < kNumBins; ++k) {
+        float gz = 0.0f;
+        if (in_bounds) {
+            float qk = 0.0f;
+            if (int(k) >= k_lo && int(k) <= k_hi) {
+                float edge_r = (kHlMin - 0.5f * kHlDelta) + float(k + 1u) * kHlDelta;
+                float cur_cdf = 0.5f * (1.0f + erf_approx((edge_r - y_sym) * inv_s_sqrt2));
+                qk = max(0.0f, cur_cdf - prev_cdf) * norm_q;
+                prev_cdf = cur_cdf;
+            }
+            float pk = probs[k] * inv_se;
+            if (qk > 0.0f) ce_loss -= qk * log(max(pk, 1e-8f));
+            gz = p.vf_coef * (pk - qk) * inv_b;
+            dz_crit_bf16[cbase + k] = bfloat(gz);
+        }
+        float sg = simd_sum(gz);
+        if (simd_is_first() && sg != 0.0f) atomic_fetch_add_explicit(&c_b3_grad[k], sg, memory_order_relaxed);
+    }
+    if (in_bounds) {
+        for (uint k = kNumBins; k < kBinPad; ++k) {
+            dz_crit_bf16[cbase + k] = bfloat(0.0f);
+        }
+    }
+
+    float s_kl = simd_sum(kl_v), s_ent = simd_sum(ent_v), s_clp = simd_sum(clip_v);
+    float s_vl = simd_sum(ce_loss), s_cnt = simd_sum(cnt_v);
+    if (simd_is_first()) {
+        if (s_kl != 0.0f) atomic_fetch_add_explicit(&red_stats[0], s_kl, memory_order_relaxed);
+        if (s_ent != 0.0f) atomic_fetch_add_explicit(&red_stats[1], s_ent, memory_order_relaxed);
+        if (s_clp != 0.0f) atomic_fetch_add_explicit(&red_stats[2], s_clp, memory_order_relaxed);
+        if (s_vl != 0.0f) atomic_fetch_add_explicit(&red_stats[3], s_vl, memory_order_relaxed);
+        if (s_cnt != 0.0f) atomic_fetch_add_explicit(&red_stats[9], s_cnt, memory_order_relaxed);
+    }
 }
 
 // ============================================================================================
@@ -974,7 +1501,7 @@ kernel void fastsac_critic_loss_hl(device const float* q1_z      [[buffer(0)]],
     float c_hi = 0.5f * (1.0f + erf_approx(((kHlMax + 0.5f * kHlDelta) - y_sym) * inv_s_sqrt2));
     float norm_q = 1.0f / max(c_hi - c_lo, 1e-7f);
 
-    float q_hist[51];
+    float q_hist[kNumBins];
     float prev_cdf = c_lo;
     for (uint k = 0; k < kNumBins; ++k) {
         float edge_r = (kHlMin - 0.5f * kHlDelta) + float(k + 1u) * kHlDelta;
@@ -988,7 +1515,7 @@ kernel void fastsac_critic_loss_hl(device const float* q1_z      [[buffer(0)]],
         float mx = -1e30f;
         for (uint k = 0; k < kNumBins; ++k) mx = max(mx, z[base + k] + b[k]);
         float se = 0.0f;
-        float pr[51];
+        float pr[kNumBins];
         for (uint k = 0; k < kNumBins; ++k) {
             float e = exp((z[base + k] + b[k]) - mx);
             pr[k] = e;
@@ -1034,7 +1561,7 @@ kernel void fastsac_actor_q_top(device const float* q_z   [[buffer(0)]],
     float mx = -1e30f;
     for (uint k = 0; k < kNumBins; ++k) mx = max(mx, q_z[base + k] + q_b3[k]);
     float se = 0.0f;
-    float pr[51];
+    float pr[kNumBins];
     for (uint k = 0; k < kNumBins; ++k) {
         float e = exp((q_z[base + k] + q_b3[k]) - mx);
         pr[k] = e;
@@ -1203,10 +1730,10 @@ struct AdamWParams {
     float inv_bc2;
     float beta1;
     float beta2;
-    float sign_dir;    // +1.0 for ascent (actor), -1.0 for descent (critic)
+    float sign_dir;         // +1.0 for ascent (actor), -1.0 for descent (critic)
     uint  write_bf16;
-    uint  clamp_ls;    // 1 if updating log_std[5]
-    uint  pad;
+    uint  clamp_ls;         // 1 if updating log_std[5]
+    uint  respect_kl_stop;  // 1 for PPO actor params so KL early-stop halts momentum & weight decay
 };
 
 kernel void adamw_step_f32(device float* param        [[buffer(0)]],
@@ -1216,8 +1743,10 @@ kernel void adamw_step_f32(device float* param        [[buffer(0)]],
                            device float* v_buf        [[buffer(4)]],
                            device const float* gsq    [[buffer(5)]],
                            constant AdamWParams& p    [[buffer(6)]],
+                           device const uint* kl_stop [[buffer(7)]],
                            uint gid [[thread_position_in_grid]]) {
-    if (gid >= p.n) return;
+    if (gid >= p.n || p.lr == 0.0f) return;
+    if (p.respect_kl_stop != 0u && kl_stop[0] != 0u) return;
     float nsq = gsq[0];
     if (!isfinite(nsq)) return;
     float gnorm = sqrt(nsq);
@@ -1260,7 +1789,16 @@ kernel void zero_padded_rows(device float* W [[buffer(0)]],
         if (dims.w != 0u) W_bf16[gid] = bfloat(0.0f);
     }
 }
-)MSL";
+)MSL"
+};
+
+NSString* join_shader_parts(const char* const* parts, std::size_t count) {
+    NSMutableString* src = [NSMutableString stringWithCapacity:65536];
+    for (std::size_t i = 0; i < count; ++i) {
+        [src appendString:[NSString stringWithUTF8String:parts[i]]];
+    }
+    return src;
+}
 
 // Lightweight RNG for critic initialization & minibatch permutation on host.
 struct FastRng64 {
@@ -1342,12 +1880,14 @@ struct ParamTensor {
 };
 
 struct CriticNet {
-    // 384 (320 crit + 10 act/pad) -> 512 (LN+SiLU) -> 384 (LN+SiLU) -> 64 (51 HL-Gauss bins)
+    // in_dim (320 PPO or 384 FastSAC) -> kCritH1 (LN+SiLU) -> kCritH2 (LN+SiLU) -> 64 (51 HL-Gauss bins)
+    std::size_t in_dim{kCritInPad};
     ParamTensor w1, g1, n1, w2, g2, n2, w3, b3;
     int adam_step{0};
 
-    void alloc(id<MTLDevice> dev, bool with_opt) {
-        w1.alloc(dev, kCritH1 * kCritInPad, true, true);
+    void alloc(id<MTLDevice> dev, bool with_opt, std::size_t in_d = kCritInPad) {
+        in_dim = in_d;
+        w1.alloc(dev, kCritH1 * in_dim, true, true);
         g1.alloc(dev, kCritH1, false, false);
         n1.alloc(dev, kCritH1, false, false);
         w2.alloc(dev, kCritH2 * kCritH1, true, true);
@@ -1360,7 +1900,7 @@ struct CriticNet {
 
     void init_weights(FastRng64& rng, std::size_t active_in) {
         fill_he_matrix(static_cast<float*>(w1.f32.contents), static_cast<std::uint16_t*>(w1.bf16.contents),
-                       kCritH1, kCritH1, kCritInPad, active_in, std::sqrt(2.0f), rng);
+                       kCritH1, kCritH1, in_dim, active_in, std::sqrt(2.0f), rng);
         fill_he_matrix(static_cast<float*>(w2.f32.contents), static_cast<std::uint16_t*>(w2.bf16.contents),
                        kCritH2, kCritH2, kCritH1, kCritH1, std::sqrt(2.0f), rng);
         fill_he_matrix(static_cast<float*>(w3.f32.contents), static_cast<std::uint16_t*>(w3.bf16.contents),
@@ -1374,7 +1914,7 @@ struct CriticNet {
         // Zero-centered Gaussian HL-Gauss prior on b3 so initial E[b_k] = 0.0 (Q_raw = 0.0, not +11.2!)
         float* pb3 = static_cast<float*>(b3.f32.contents);
         std::memset(pb3, 0, b3.f32.length);
-        constexpr float kDelta = (kHlMax - kHlMin) / 50.0f;
+        constexpr float kDelta = (kHlMax - kHlMin) / static_cast<float>(kNumBins - 1u);
         for (std::size_t k = 0; k < kNumBins; ++k) {
             const float bk = kHlMin + static_cast<float>(k) * kDelta;
             pb3[k] = -0.5f * (bk / 0.65f) * (bk / 0.65f);
@@ -1410,7 +1950,7 @@ struct CriticScratch {
     id<MTLBuffer> dh1{nil}, du1_bf16{nil}, dv1{nil}, dvzh1{nil};
     id<MTLBuffer> din{nil}; // [B, 384] for FastSAC dQ/da
 
-    void alloc(id<MTLDevice> dev, std::size_t max_b) {
+    void alloc(id<MTLDevice> dev, std::size_t max_b, bool alloc_unfused_bwd = true) {
         auto mkf = [&](std::size_t n) {
             return [dev newBufferWithLength:static_cast<NSUInteger>(n * sizeof(float))
                                     options:MTLResourceStorageModePrivate];
@@ -1419,41 +1959,43 @@ struct CriticScratch {
             return [dev newBufferWithLength:static_cast<NSUInteger>(n * sizeof(std::uint16_t))
                                     options:MTLResourceStorageModePrivate];
         };
-        z1 = mkf(max_b * kCritH1);
+        z1 = mkb(max_b * kCritH1);
         h1_bf16 = mkb(max_b * kCritH1);
         zh1 = mkb(max_b * kCritH1);
-        v1 = mkb(max_b * kCritH1);
         is1 = mkf(max_b);
-        z2 = mkf(max_b * kCritH2);
+        z2 = mkb(max_b * kCritH2);
         h2_bf16 = mkb(max_b * kCritH2);
         zh2 = mkb(max_b * kCritH2);
-        v2 = mkb(max_b * kCritH2);
         is2 = mkf(max_b);
         z3 = mkf(max_b * kBinPad);
 
         dz3_bf16 = mkb(max_b * kBinPad);
-        dz3_f32 = mkf(max_b * kBinPad);
-        dh2 = mkf(max_b * kCritH2);
+        dh2 = mkb(max_b * kCritH2);
         du2_bf16 = mkb(max_b * kCritH2);
-        dv2 = mkb(max_b * kCritH2);
-        dvzh2 = mkb(max_b * kCritH2);
-        dh1 = mkf(max_b * kCritH1);
+        dh1 = mkb(max_b * kCritH1);
         du1_bf16 = mkb(max_b * kCritH1);
-        dv1 = mkb(max_b * kCritH1);
-        dvzh1 = mkb(max_b * kCritH1);
-        din = mkf(max_b * kCritInPad);
+        if (alloc_unfused_bwd) {
+            dz3_f32 = mkf(max_b * kBinPad);
+            v1 = mkb(max_b * kCritH1);
+            v2 = mkb(max_b * kCritH2);
+            dv2 = mkb(max_b * kCritH2);
+            dvzh2 = mkb(max_b * kCritH2);
+            dv1 = mkb(max_b * kCritH1);
+            dvzh1 = mkb(max_b * kCritH1);
+            din = mkf(max_b * kCritInPad);
+        }
     }
 };
 
 struct ActorScratch {
-    id<MTLBuffer> z1{nil}, h1_bf16{nil};
-    id<MTLBuffer> z2{nil}, h2_bf16{nil};
+    id<MTLBuffer> h1_bf16{nil};
+    id<MTLBuffer> h2_bf16{nil};
     id<MTLBuffer> z3{nil};
     id<MTLBuffer> dy3_bf16{nil}, dy3_f32{nil};
     id<MTLBuffer> dh2{nil}, dz2_bf16{nil};
     id<MTLBuffer> dh1{nil}, dz1_bf16{nil};
 
-    void alloc(id<MTLDevice> dev, std::size_t max_b, bool train_bufs) {
+    void alloc(id<MTLDevice> dev, std::size_t max_b, bool train_bufs, bool alloc_dy3_f32 = false) {
         auto mkf = [&](std::size_t n) {
             return [dev newBufferWithLength:static_cast<NSUInteger>(n * sizeof(float))
                                     options:MTLResourceStorageModePrivate];
@@ -1462,17 +2004,15 @@ struct ActorScratch {
             return [dev newBufferWithLength:static_cast<NSUInteger>(n * sizeof(std::uint16_t))
                                     options:MTLResourceStorageModePrivate];
         };
-        z1 = mkf(max_b * kActH1);
         h1_bf16 = mkb(max_b * kActH1);
-        z2 = mkf(max_b * kActH2);
         h2_bf16 = mkb(max_b * kActH2);
         z3 = mkf(max_b * kActOutPad);
         if (train_bufs) {
             dy3_bf16 = mkb(max_b * kActOutPad);
-            dy3_f32 = mkf(max_b * kActOutPad);
-            dh2 = mkf(max_b * kActH2);
+            if (alloc_dy3_f32) dy3_f32 = mkf(max_b * kActOutPad);
+            dh2 = mkb(max_b * kActH2);
             dz2_bf16 = mkb(max_b * kActH2);
-            dh1 = mkf(max_b * kActH1);
+            dh1 = mkb(max_b * kActH1);
             dz1_bf16 = mkb(max_b * kActH1);
         }
     }
@@ -1487,6 +2027,17 @@ struct alignas(16) PpoGatherParamsHost {
     float inv_adv_std;
     std::uint32_t perm_offset;
     std::uint32_t pad;
+};
+
+struct alignas(16) PpoGatherBf16ParamsHost {
+    std::uint32_t B;
+    std::uint32_t total_steps;
+    std::uint32_t n_envs;
+    std::uint32_t sym_aug;
+    std::uint32_t perm_offset;
+    std::uint32_t seed;
+    std::uint32_t lb;
+    std::uint32_t rb;
 };
 
 struct alignas(16) PpoLossParamsHost {
@@ -1552,8 +2103,281 @@ struct alignas(16) AdamWParamsHost {
     float sign_dir;
     std::uint32_t write_bf16;
     std::uint32_t clamp_ls;
-    std::uint32_t pad;
+    std::uint32_t respect_kl_stop;
 };
+
+void compute_feistel_bits(std::uint32_t n, std::uint32_t& lb, std::uint32_t& rb) noexcept {
+    std::uint32_t tb = 2u;
+    while ((1u << tb) < std::max(n, 2u)) ++tb;
+    lb = tb / 2u;
+    rb = tb - lb;
+}
+
+float diff_norm_for_gpu(DiffType t) noexcept {
+    switch (t) {
+        case DiffType::TwoWayLsd: return 0.0f;
+        case DiffType::OnePointFiveWayLsd: return 0.33333334f;
+        case DiffType::Torsen: return 0.66666669f;
+        case DiffType::Spool: return 1.0f;
+        case DiffType::Open: return -0.33333334f;
+        default: return 0.0f;
+    }
+}
+
+bool obs_blocks_upper_high(const Garage& g, const ParkingTower* tower,
+                           const Obstacle& o) noexcept {
+    if (o.kind == ObstacleKind::Pillar) return true;
+    if (!g.connected_tower || g.open_air || tower == nullptr) return false;
+    if (std::abs(o.box.center.x) < kRampInnerEdgeX - 1.5 || std::abs(o.box.angle) >= 1e-4) {
+        return false;
+    }
+    const int dn = tower->down_ramp_for_floor(g.floor_index);
+    if (dn >= 0) {
+        const Ramp& r = tower->ramps[static_cast<std::size_t>(dn)];
+        const bool same_side = (r.on_east && o.box.center.x > 0.0) ||
+                               (!r.on_east && o.box.center.x < 0.0);
+        if (same_side) return false;
+    }
+    return true;
+}
+
+bool fill_gpu_tower_data(GpuTowerData& tw) noexcept {
+    std::memset(&tw, 0, sizeof(tw));
+    const auto tower = shared_parking_tower();
+    if (!tower || tower->ramps.size() > kGpuMaxRamps) return false;
+
+    auto copy_floor = [&](std::uint32_t slot, const Garage& g, const ParkingTower* pt) -> bool {
+        if (g.walls.size() > kGpuMaxWallsPerFloor || g.obstacles.size() > kGpuMaxObsPerFloor) {
+            return false;
+        }
+        GpuFloorMeta& fm = tw.floors[slot];
+        fm.floor_index = g.floor_index;
+        fm.n_walls = static_cast<std::uint32_t>(g.walls.size());
+        fm.n_obs = static_cast<std::uint32_t>(g.obstacles.size());
+        const bool has_grid = (g.obstacle_grid != nullptr && g.obstacle_grid->matches(g.obstacles) &&
+                               g.obstacle_grid->obs_indices.size() <= kGpuMaxGridIndices &&
+                               g.obstacle_grid->pillar_indices.size() <= kGpuMaxGridIndices);
+        fm.flags = (g.connected_tower ? 1u : 0u) | (g.open_air ? 2u : 0u) |
+                   (g.surface_variation ? 4u : 0u) | (has_grid ? 8u : 0u);
+        fm.up_ramp = (pt != nullptr) ? pt->up_ramp_for_floor(g.floor_index) : -1;
+        fm.down_ramp = (pt != nullptr) ? pt->down_ramp_for_floor(g.floor_index) : -1;
+        fm.base_z = static_cast<float>(g.base_z);
+        fm.combo_crash_speed = static_cast<float>(g.combo_crash_speed);
+        fm.min_x = static_cast<float>(g.min_x);
+        fm.max_x = static_cast<float>(g.max_x);
+        fm.min_y = static_cast<float>(g.min_y);
+        fm.max_y = static_cast<float>(g.max_y);
+        fm.spawn_x = static_cast<float>(g.spawn_pos.x);
+        fm.spawn_y = static_cast<float>(g.spawn_pos.y);
+        fm.spawn_yaw = static_cast<float>(g.spawn_yaw);
+        fm.inv_cell_x = has_grid ? static_cast<float>(g.obstacle_grid->inv_cell_x) : 0.2f;
+        fm.inv_cell_y = has_grid ? static_cast<float>(g.obstacle_grid->inv_cell_y) : 0.2f;
+
+        const std::uint32_t w_base = slot * kGpuMaxWallsPerFloor;
+        for (std::size_t wi = 0; wi < g.walls.size(); ++wi) {
+            tw.walls[w_base + wi] = {static_cast<float>(g.walls[wi].normal.x),
+                                     static_cast<float>(g.walls[wi].normal.y),
+                                     static_cast<float>(g.walls[wi].offset), 0.0f};
+        }
+        const std::uint32_t o_base = slot * kGpuMaxObsPerFloor;
+        for (std::size_t oi = 0; oi < g.obstacles.size(); ++oi) {
+            const Obstacle& o = g.obstacles[oi];
+            const bool rot = (o.box.angle != 0.0);
+            std::uint32_t flg = 0u;
+            if (o.kind == ObstacleKind::Pillar) flg |= kGpuObsFlagPillar;
+            if (obs_blocks_upper_high(g, pt, o)) flg |= kGpuObsFlagBlocksUpperHigh;
+            if (rot) flg |= kGpuObsFlagRotated;
+            tw.obstacles[o_base + oi] = {
+                static_cast<float>(o.box.center.x), static_cast<float>(o.box.center.y),
+                static_cast<float>(o.box.half.x), static_cast<float>(o.box.half.y),
+                static_cast<float>(o.box.angle),
+                rot ? static_cast<float>(std::cos(o.box.angle)) : 1.0f,
+                rot ? static_cast<float>(std::sin(o.box.angle)) : 0.0f,
+                flg};
+        }
+        if (has_grid) {
+            const ObstacleGrid& gr = *g.obstacle_grid;
+            const std::uint32_t off_base = slot * (kGpuGridCells + 1u);
+            const std::uint32_t idx_base = slot * kGpuMaxGridIndices;
+            std::memcpy(tw.cell_offsets + off_base, gr.cell_offsets.data(),
+                        (kGpuGridCells + 1u) * sizeof(std::uint16_t));
+            std::memcpy(tw.pillar_offsets + off_base, gr.pillar_offsets.data(),
+                        (kGpuGridCells + 1u) * sizeof(std::uint16_t));
+            if (!gr.obs_indices.empty()) {
+                std::memcpy(tw.grid_obs_indices + idx_base, gr.obs_indices.data(),
+                            gr.obs_indices.size() * sizeof(std::uint16_t));
+            }
+            if (!gr.pillar_indices.empty()) {
+                std::memcpy(tw.grid_pil_indices + idx_base, gr.pillar_indices.data(),
+                            gr.pillar_indices.size() * sizeof(std::uint16_t));
+            }
+        }
+        return true;
+    };
+
+    for (int f = 0; f < ParkingTower::kFloorCount; ++f) {
+        if (!copy_floor(static_cast<std::uint32_t>(f), tower->floors[static_cast<std::size_t>(f)],
+                        tower.get())) {
+            return false;
+        }
+    }
+    Garage open_bay = make_garage(Level::TokyoB2);
+    open_bay.walls.clear();
+    open_bay.obstacles.clear();
+    open_bay.obstacle_grid.reset();
+    open_bay.tower.reset();
+    open_bay.tower_ref = nullptr;
+    open_bay.connected_tower = false;
+    open_bay.surface_variation = false;
+    open_bay.spawn_pos = {0.0, 0.0};
+    open_bay.spawn_yaw = 0.0;
+    if (!copy_floor(7u, open_bay, nullptr)) return false;
+
+    for (std::size_t ri = 0; ri < tower->ramps.size(); ++ri) {
+        const Ramp& r = tower->ramps[ri];
+        const double span = r.high_y - r.low_y;
+        tw.ramps[ri] = {
+            r.lower_floor, r.upper_floor, r.on_east ? 1 : 0, 0,
+            static_cast<float>(r.min_x), static_cast<float>(r.max_x),
+            static_cast<float>(r.low_y), static_cast<float>(r.high_y),
+            static_cast<float>(r.low_z), static_cast<float>(r.high_z),
+            (std::abs(span) > 1e-9) ? static_cast<float>(1.0 / span) : 0.0f, 0.0f};
+    }
+    for (int lv = 0; lv < ParkingTower::kFloorCount; ++lv) {
+        tw.level_to_floor[lv] = floor_index_for_level(static_cast<Level>(lv));
+    }
+    tw.level_to_floor[7] = 0;
+    return true;
+}
+
+void fill_gpu_sim_config(GpuSimConfig& out, const GpuSimInitConfig& in) noexcept {
+    std::memset(&out, 0, sizeof(out));
+    const VehicleParams vp = apply_driver_setup(VehicleParams{}, in.setup);
+    const AiInputShaperConfig sh{};
+
+    out.mass = static_cast<float>(vp.mass);
+    out.yaw_inertia = static_cast<float>(vp.yaw_inertia);
+    out.wheelbase = static_cast<float>(vp.wheelbase);
+    out.cg_to_front = static_cast<float>(vp.cg_to_front);
+    out.cg_height = static_cast<float>(vp.cg_height);
+    out.track_front = static_cast<float>(vp.track_front);
+    out.track_rear = static_cast<float>(vp.track_rear);
+    out.front_roll_share = static_cast<float>(vp.front_roll_share);
+    out.rc_height_front = static_cast<float>(vp.rc_height_front);
+    out.rc_height_rear = static_cast<float>(vp.rc_height_rear);
+    out.roll_omega = static_cast<float>(vp.roll_omega);
+    out.roll_zeta = static_cast<float>(vp.roll_zeta);
+    out.pitch_omega = static_cast<float>(vp.pitch_omega);
+    out.pitch_zeta = static_cast<float>(vp.pitch_zeta);
+    out.wheel_radius = static_cast<float>(vp.wheel_radius);
+    out.front_wheel_inertia = static_cast<float>(vp.front_wheel_inertia);
+    out.rear_wheel_inertia = static_cast<float>(vp.rear_wheel_inertia);
+    out.max_steer = static_cast<float>(vp.max_steer);
+    out.steer_rate = static_cast<float>(vp.steer_rate);
+    out.ackermann_factor = static_cast<float>(vp.ackermann_factor);
+    out.caster_trail = static_cast<float>(vp.caster_trail);
+    out.high_speed_steer_scale = static_cast<float>(vp.high_speed_steer_scale);
+    out.countersteer_assist = static_cast<float>(vp.countersteer_assist);
+    out.stability_assist = static_cast<float>(vp.stability_assist);
+    out.brake_front_nm = static_cast<float>(vp.brake_front_nm);
+    out.brake_rear_nm = static_cast<float>(vp.brake_rear_nm);
+    out.handbrake_nm = static_cast<float>(vp.handbrake_nm);
+    out.drag_coeff = static_cast<float>(vp.drag_coeff);
+    out.rolling_resistance = static_cast<float>(vp.rolling_resistance);
+    out.half_length = static_cast<float>(vp.half_length);
+    out.half_width = static_cast<float>(vp.half_width);
+    out.box_center_x = static_cast<float>(vp.box_center_x);
+
+    auto copy_tire = [](GpuTireParams& dst, const TireParams& src) noexcept {
+        dst.mu = static_cast<float>(src.mu);
+        dst.mu_long_scale = static_cast<float>(src.mu_long_scale);
+        dst.shape_c = static_cast<float>(src.shape_c);
+        dst.shape_e = static_cast<float>(src.shape_e);
+        dst.magic_b = static_cast<float>(magic_b(src));
+        dst.kappa_peak = static_cast<float>(src.kappa_peak);
+        dst.tan_alpha_peak = static_cast<float>(src.tan_alpha_peak);
+        dst.nominal_load = static_cast<float>(src.nominal_load);
+        dst.load_sensitivity = static_cast<float>(src.load_sensitivity);
+        dst.mu_load_floor = static_cast<float>(src.mu_load_floor);
+        dst.mu_load_ceil = static_cast<float>(src.mu_load_ceil);
+        dst.peak_slip_load_gain = static_cast<float>(src.peak_slip_load_gain);
+        dst.relax_length_y = static_cast<float>(src.relax_length_y);
+        dst.pneumatic_trail = static_cast<float>(src.pneumatic_trail);
+        dst.v_low = static_cast<float>(src.v_low);
+        dst.pad = 0.0f;
+    };
+    copy_tire(out.tire_front, vp.tire_front);
+    copy_tire(out.tire_rear, vp.tire_rear);
+
+    out.idle_rpm = static_cast<float>(vp.engine.idle_rpm);
+    out.launch_rpm = static_cast<float>(vp.engine.launch_rpm);
+    out.redline_rpm = static_cast<float>(vp.engine.redline_rpm);
+    out.limiter_rpm = static_cast<float>(vp.engine.limiter_rpm);
+    out.limiter_cut_time = static_cast<float>(vp.engine.limiter_cut_time);
+    out.limiter_cut_scale = static_cast<float>(vp.engine.limiter_cut_scale);
+    out.limiter_full_cut_rpm = static_cast<float>(vp.engine.limiter_full_cut_rpm);
+    out.upshift_rpm = static_cast<float>(vp.engine.upshift_rpm);
+    out.downshift_rpm = static_cast<float>(vp.engine.downshift_rpm);
+    out.shift_time = static_cast<float>(vp.engine.shift_time);
+    out.engine_inertia = static_cast<float>(vp.engine.engine_inertia);
+    out.clutch_torque_nm = static_cast<float>(vp.engine.clutch_torque_nm);
+    out.engine_brake_nm = static_cast<float>(vp.engine.engine_brake_nm);
+    out.free_rev_drag_nm = static_cast<float>(vp.engine.free_rev_drag_nm);
+    out.free_rev_drag_per_rpm = static_cast<float>(vp.engine.free_rev_drag_per_rpm);
+    out.drivetrain_efficiency = static_cast<float>(vp.engine.drivetrain_efficiency);
+    out.boost_spool_low = static_cast<float>(vp.engine.boost_spool_low);
+    out.boost_spool_high = static_cast<float>(vp.engine.boost_spool_high);
+    out.boost_bov_tau = static_cast<float>(vp.engine.boost_bov_tau);
+    out.reverse_gear = static_cast<float>(vp.engine.reverse_gear);
+    out.final_drive = static_cast<float>(vp.engine.final_drive);
+    for (std::size_t i = 0; i < 5u; ++i) out.gears[i] = static_cast<float>(vp.engine.gears[i]);
+    for (std::size_t i = 0; i < 10u; ++i) {
+        out.curve_rpm[i] = static_cast<float>(vp.engine.curve_rpm[i]);
+        out.curve_nm[i] = static_cast<float>(vp.engine.curve_nm[i]);
+        out.curve_na_nm[i] = static_cast<float>(vp.engine.curve_na_nm[i]);
+    }
+    out.engine_map = (vp.engine.map == EngineMap::Stock) ? 1u : 0u;
+    out.abs_enabled = vp.abs_enabled ? 1u : 0u;
+
+    out.diff_type = static_cast<std::uint32_t>(vp.diff.type);
+    out.diff_preload_nm = static_cast<float>(vp.diff.preload_nm);
+    out.diff_accel_lock = static_cast<float>(vp.diff.accel_lock);
+    out.diff_decel_lock = static_cast<float>(vp.diff.decel_lock);
+    out.diff_torsen_tbr = static_cast<float>(vp.diff.torsen_tbr);
+    out.diff_norm_obs = diff_norm_for_gpu(vp.diff.type);
+
+    out.sh_steer_wind_rate = static_cast<float>(sh.steer_wind_rate);
+    out.sh_steer_return_rate = static_cast<float>(sh.steer_return_rate);
+    out.sh_steer_ema_alpha = sh.steer_ema_alpha;
+    out.sh_throttle_on_rate = static_cast<float>(sh.throttle_on_rate);
+    out.sh_throttle_off_rate = static_cast<float>(sh.throttle_off_rate);
+    out.sh_brake_on_rate = static_cast<float>(sh.brake_on_rate);
+    out.sh_brake_off_rate = static_cast<float>(sh.brake_off_rate);
+    out.sh_pedal_ema_alpha = sh.pedal_ema_alpha;
+    out.sh_pedal_deadband = static_cast<float>(sh.pedal_deadband);
+    out.sh_handbrake_min_on = static_cast<float>(sh.handbrake_min_on);
+    out.sh_handbrake_min_off = static_cast<float>(sh.handbrake_min_off);
+    out.sh_camera_rate = static_cast<float>(sh.camera_rate);
+    out.sh_camera_ema_alpha = sh.camera_ema_alpha;
+
+    out.camera_mode = static_cast<std::uint32_t>(in.setup.camera_mode) & 3u;
+    out.manual_transmission = in.setup.manual_transmission ? 1u : 0u;
+    out.allow_shift = in.allow_shift ? 1u : 0u;
+    out.allow_cam_switch = in.allow_cam_switch ? 1u : 0u;
+    out.train_mode = static_cast<std::uint32_t>(std::clamp(in.train_mode, 0, 3));
+    out.use_curriculum = in.use_curriculum ? 1u : 0u;
+    out.use_plr = in.use_plr ? 1u : 0u;
+    out.allow_jitter = in.allow_jitter ? 1u : 0u;
+    out.skidpad_stage = in.skidpad_stage ? 1u : 0u;
+    out.n_envs = static_cast<std::uint32_t>(std::max(1, in.n_envs));
+    out.horizon = static_cast<std::uint32_t>(std::max(1, in.horizon));
+    out.max_steps = std::max(1, in.max_steps);
+    out.jitter_pos = in.jitter_pos;
+    out.jitter_yaw = in.jitter_yaw;
+    out.gamma = in.gamma;
+    out.gae_lambda = in.gae_lambda;
+    for (int i = 0; i < 7; ++i) out.plr_probs[i] = 1.0f / 7.0f;
+}
 
 }  // namespace
 
@@ -1566,15 +2390,39 @@ struct MetalTrainer::Impl {
     std::string dev_name;
 
     // Pipelines
-    id<MTLComputePipelineState> p_nt{nil}, p_nn{nil}, p_tn{nil};
+    id<MTLComputePipelineState> p_nt{nil}, p_nt_n16{nil}, p_nt_n32{nil}, p_nt_bf16{nil};
+    id<MTLComputePipelineState> p_nn{nil}, p_nn_bf16{nil}, p_tn{nil}, p_tn_m16{nil}, p_tn_m32{nil};
+    id<MTLComputePipelineState> p_tn_splitk{nil}, p_tn_m16_splitk{nil}, p_tn_m32_splitk{nil};
+    id<MTLComputePipelineState> p_nt_bias_tanh{nil}, p_tanh_bwd_fused{nil}, p_ln_silu_bwd_fused{nil};
     id<MTLComputePipelineState> p_obs_norm{nil}, p_crit_pad{nil};
     id<MTLComputePipelineState> p_bias_tanh{nil}, p_copy_out10{nil}, p_tanh_bwd{nil};
     id<MTLComputePipelineState> p_ln_silu_fwd{nil}, p_ln_silu_bwd{nil};
     id<MTLComputePipelineState> p_reduce_col{nil}, p_reduce_col_bf16{nil}, p_hl_eval{nil};
-    id<MTLComputePipelineState> p_ppo_gather{nil}, p_ppo_loss{nil};
+    id<MTLComputePipelineState> p_ppo_gather{nil}, p_ppo_gather_bf16{nil}, p_ppo_loss{nil}, p_ppo_kl_stop{nil};
     id<MTLComputePipelineState> p_sac_gather{nil}, p_sac_sample{nil};
     id<MTLComputePipelineState> p_sac_closs{nil}, p_sac_qtop{nil}, p_sac_acomb{nil};
     id<MTLComputePipelineState> p_zero{nil}, p_norm_sq{nil}, p_adamw{nil}, p_ema{nil}, p_zpad{nil};
+
+    // Track C: GPU-resident 240 Hz RX-7 simulator + frustum obs + GPU GAE pipelines & buffers
+    bool sim_ready{false};
+    int sim_n_envs{0};
+    int sim_n_envs_pad{0};
+    int sim_horizon{0};
+    int sim_total_steps{0};
+    GpuSimConfig sim_cfg_host{};
+    id<MTLComputePipelineState> p_sim_reset{nil}, p_sim_obs{nil}, p_sim_trunc_obs{nil};
+    id<MTLComputePipelineState> p_sim_step{nil}, p_sim_scatter_trunc{nil}, p_sim_pack_crit{nil};
+    id<MTLComputePipelineState> p_sim_gae{nil}, p_sim_gae_norm{nil};
+    id<MTLBuffer> sim_tower{nil}, sim_cfg{nil}, sim_envs{nil}, sim_trails{nil};
+    id<MTLTexture> sim_grip_tex{nil};
+    id<MTLBuffer> sim_obs_bf16{nil}, sim_priv_bf16{nil};
+    id<MTLBuffer> sim_old_y{nil}, sim_act{nil}, sim_rew{nil}, sim_val{nil}, sim_trunc_v{nil};
+    id<MTLBuffer> sim_adv{nil}, sim_ret{nil}, sim_term{nil}, sim_trunc{nil}, sim_nv{nil};
+    id<MTLBuffer> sim_trunc_states{nil}, sim_trunc_idx{nil}, sim_trunc_cnt{nil}, sim_trunc_v_tmp{nil};
+    id<MTLBuffer> sim_roll_stats{nil}, sim_gae_stats{nil}, sim_gae_norm{nil};
+    id<MTLBuffer> sim_obs_sum{nil}, sim_obs_sq{nil}, sim_raw_debug{nil};
+    ActorScratch sim_roll_sc;
+    bool sim_use_own_roll_sc{false};
 
     // Obs norm buffers [256]
     id<MTLBuffer> obs_mean{nil}, obs_inv_std{nil};
@@ -1604,15 +2452,16 @@ struct MetalTrainer::Impl {
     id<MTLBuffer> b_obs_bf16{nil}, b_nobs_bf16{nil};
     id<MTLBuffer> b_crit_bf16{nil}, b_ncrit_bf16{nil};
     id<MTLBuffer> b_ppo_act{nil}, b_ppo_adv{nil}, b_ppo_ret{nil}, b_ppo_ny{nil}, b_ppo_flags{nil};
-    id<MTLBuffer> b_row_stats{nil}; // [max_batch * 10]
     id<MTLBuffer> b_red_stats{nil}; // [16] shared for host summary
+    id<MTLBuffer> b_kl_stop{nil};   // [1] uint32 GPU-side per-epoch KL early-stop flag
     id<MTLBuffer> b_sac_rew{nil}, b_sac_gnd{nil}, b_sac_prev_act{nil};
     id<MTLBuffer> b_sac_samp_cur{nil}, b_sac_samp_nxt{nil};
     id<MTLBuffer> b_sac_q1_sym{nil}, b_sac_q2_sym{nil};
     id<MTLBuffer> b_sac_closs{nil}, b_sac_astats{nil};
 
-    // Track A double-buffered shared PPO rollout buffers (Slot 0 & Slot 1 for CPU<->GPU APPO overlap!)
+    // Track A shared PPO rollout buffers (one slot for sync, two for CPU<->GPU APPO overlap).
     int max_ppo_steps{16384};
+    int ppo_slots{2};
     id<MTLBuffer> ppo_obs[2]{nil, nil}, ppo_priv[2]{nil, nil}, ppo_old_y[2]{nil, nil};
     id<MTLBuffer> ppo_act[2]{nil, nil}, ppo_adv[2]{nil, nil}, ppo_ret[2]{nil, nil}, ppo_next_valid[2]{nil, nil};
     id<MTLBuffer> ppo_perm{nil}; // [max_ppo_steps * 4] holds up to 4 epoch shuffles for async single-CB PPO!
@@ -1644,6 +2493,87 @@ struct MetalTrainer::Impl {
         [enc setBuffer:B offset:0 atIndex:1];
         [enc setBuffer:C offset:0 atIndex:2];
         [enc setBytes:dims length:16 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (M + 63u) / 64u, 1u)
+            threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+    }
+
+    // Dispatch MPP NT GEMM with exact compact narrow tiles for N=16 (Actor L3) and N=32 (Critic L3).
+    void enc_gemm_nt(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> A, id<MTLBuffer> B,
+                     id<MTLBuffer> C, std::uint32_t M, std::uint32_t N, std::uint32_t K) {
+        id<MTLComputePipelineState> pso = p_nt;
+        std::uint32_t tn = 64u;
+        if (N == 16u) { pso = p_nt_n16; tn = 16u; }
+        else if (N == 32u) { pso = p_nt_n32; tn = 32u; }
+        std::uint32_t dims[4] = {M, N, K, 0u};
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:A offset:0 atIndex:0];
+        [enc setBuffer:B offset:0 atIndex:1];
+        [enc setBuffer:C offset:0 atIndex:2];
+        [enc setBytes:dims length:16 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((N + tn - 1u) / tn, (M + 63u) / 64u, 1u)
+            threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+    }
+
+    // Dispatch MPP TN GEMM (non-split-K, supports M=16, 32, or 64*k).
+    void enc_gemm_tn(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> A, id<MTLBuffer> B,
+                     id<MTLBuffer> C, std::uint32_t M, std::uint32_t N, std::uint32_t K) {
+        id<MTLComputePipelineState> pso = p_tn;
+        std::uint32_t tm = 64u;
+        if (M == 16u) { pso = p_tn_m16; tm = 16u; }
+        else if (M == 32u) { pso = p_tn_m32; tm = 32u; }
+        std::uint32_t dims[4] = {M, N, K, 0u};
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:A offset:0 atIndex:0];
+        [enc setBuffer:B offset:0 atIndex:1];
+        [enc setBuffer:C offset:0 atIndex:2];
+        [enc setBytes:dims length:16 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (M + tm - 1u) / tm, 1u)
+            threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+    }
+
+    // High-occupancy Split-K TN GEMM (C must be pre-zeroed when split_k > 1).
+    std::uint32_t choose_split_k(std::uint32_t M, std::uint32_t N, std::uint32_t K) const noexcept {
+        if (K < 1024u) return 1u;
+        const std::uint32_t tm = (M == 16u) ? 16u : ((M == 32u) ? 32u : 64u);
+        const std::uint32_t tiles = ((M + tm - 1u) / tm) * ((N + 63u) / 64u);
+        for (std::uint32_t sk : {8u, 4u, 2u}) {
+            if ((K % (sk * 64u)) == 0u && tiles * sk <= 256u) return sk;
+        }
+        return 1u;
+    }
+
+    void enc_gemm_tn_fast(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> A, id<MTLBuffer> B,
+                          id<MTLBuffer> C, std::uint32_t M, std::uint32_t N, std::uint32_t K) {
+        const std::uint32_t sk = choose_split_k(M, N, K);
+        if (sk <= 1u) {
+            enc_gemm_tn(enc, A, B, C, M, N, K);
+            return;
+        }
+        id<MTLComputePipelineState> pso = p_tn_splitk;
+        std::uint32_t tm = 64u;
+        if (M == 16u) { pso = p_tn_m16_splitk; tm = 16u; }
+        else if (M == 32u) { pso = p_tn_m32_splitk; tm = 32u; }
+        std::uint32_t dims[4] = {M, N, K, sk};
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:A offset:0 atIndex:0];
+        [enc setBuffer:B offset:0 atIndex:1];
+        [enc setBuffer:C offset:0 atIndex:2];
+        [enc setBytes:dims length:16 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (M + tm - 1u) / tm, sk)
+            threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+    }
+
+    void enc_gemm_nt_bias_tanh(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> A, id<MTLBuffer> B,
+                               id<MTLBuffer> bias, id<MTLBuffer> H,
+                               std::uint32_t M, std::uint32_t N, std::uint32_t K,
+                               NSUInteger a_offset = 0) {
+        std::uint32_t dims[4] = {M, N, K, 0u};
+        [enc setComputePipelineState:p_nt_bias_tanh];
+        [enc setBuffer:A offset:a_offset atIndex:0];
+        [enc setBuffer:B offset:0 atIndex:1];
+        [enc setBuffer:bias offset:0 atIndex:2];
+        [enc setBuffer:H offset:0 atIndex:3];
+        [enc setBytes:dims length:16 atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (M + 63u) / 64u, 1u)
             threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
     }
@@ -1692,46 +2622,28 @@ struct MetalTrainer::Impl {
                                std::uint32_t M, ActorScratch& sc, bool /*save_train*/,
                                id<MTLBuffer> w1, id<MTLBuffer> b1,
                                id<MTLBuffer> w2, id<MTLBuffer> b2,
-                               id<MTLBuffer> w3, bool barrier = true) {
-        enc_gemm(enc, p_nt, obs_bf16, w1, sc.z1, M, kActH1, kObsDim);
+                               id<MTLBuffer> w3, bool barrier = true,
+                               NSUInteger obs_offset = 0) {
+        enc_gemm_nt_bias_tanh(enc, obs_bf16, w1, b1, sc.h1_bf16, M, kActH1, kObsDim, obs_offset);
         if (barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        {
-            std::uint32_t dims[4] = {M, kActH1, 0u, 0u};
-            [enc setComputePipelineState:p_bias_tanh];
-            [enc setBuffer:sc.z1 offset:0 atIndex:0];
-            [enc setBuffer:b1 offset:0 atIndex:1];
-            [enc setBuffer:sc.h1_bf16 offset:0 atIndex:2];
-            [enc setBytes:dims length:16 atIndex:3];
-            enc_1d(enc, p_bias_tanh, static_cast<std::size_t>(M) * kActH1);
-        }
+        enc_gemm_nt_bias_tanh(enc, sc.h1_bf16, w2, b2, sc.h2_bf16, M, kActH2, kActH1);
         if (barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        enc_gemm(enc, p_nt, sc.h1_bf16, w2, sc.z2, M, kActH2, kActH1);
-        if (barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        {
-            std::uint32_t dims[4] = {M, kActH2, 0u, 0u};
-            [enc setComputePipelineState:p_bias_tanh];
-            [enc setBuffer:sc.z2 offset:0 atIndex:0];
-            [enc setBuffer:b2 offset:0 atIndex:1];
-            [enc setBuffer:sc.h2_bf16 offset:0 atIndex:2];
-            [enc setBytes:dims length:16 atIndex:3];
-            enc_1d(enc, p_bias_tanh, static_cast<std::size_t>(M) * kActH2);
-        }
-        if (barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        enc_gemm(enc, p_nt, sc.h2_bf16, w3, sc.z3, M, kActOutPad, kActH2);
+        enc_gemm_nt(enc, sc.h2_bf16, w3, sc.z3, M, kActOutPad, kActH2);
     }
 
     void enc_actor_fwd(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> obs_bf16,
-                       std::uint32_t M, ActorScratch& sc, bool save_train) {
+                       std::uint32_t M, ActorScratch& sc, bool save_train,
+                       NSUInteger obs_offset = 0) {
         enc_actor_fwd_weights(enc, obs_bf16, M, sc, save_train,
-                              a_w1.bf16, a_b1.f32, a_w2.bf16, a_b2.f32, a_w3.bf16);
+                              a_w1.bf16, a_b1.f32, a_w2.bf16, a_b2.f32, a_w3.bf16, true, obs_offset);
     }
 
     void enc_actor_bwd(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> obs_bf16,
                        std::uint32_t M, ActorScratch& sc) {
         // Wave L3: dW3, db3, dH2 run CONCURRENTLY!
-        enc_gemm(enc, p_tn, sc.dy3_bf16, sc.h2_bf16, a_w3.grad, kActOutPad, kActH2, M);
+        enc_gemm_tn(enc, sc.dy3_bf16, sc.h2_bf16, a_w3.grad, kActOutPad, kActH2, M);
         enc_col_reduce(enc, sc.dy3_f32, a_b3.grad, M, kActOut, kActOutPad);
-        enc_gemm(enc, p_nn, sc.dy3_bf16, a_w3.bf16, sc.dh2, M, kActH2, kActOutPad);
+        enc_gemm(enc, p_nn_bf16, sc.dy3_bf16, a_w3.bf16, sc.dh2, M, kActH2, kActOutPad);
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         // Layer 2 tanh bwd (zero dz2_f32!)
         {
@@ -1764,7 +2676,7 @@ struct MetalTrainer::Impl {
             [enc dispatchThreadgroups:MTLSizeMake((kActH2 + 31u) / 32u, gy, 1u)
                 threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
         }
-        enc_gemm(enc, p_nn, sc.dz2_bf16, a_w2.bf16, sc.dh1, M, kActH1, kActH2);
+        enc_gemm(enc, p_nn_bf16, sc.dz2_bf16, a_w2.bf16, sc.dh1, M, kActH1, kActH2);
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         // Layer 1 tanh bwd + zero a_b1.grad concurrently!
         {
@@ -1801,7 +2713,8 @@ struct MetalTrainer::Impl {
     void enc_critic_fwd(id<MTLComputeCommandEncoder> enc, const CriticNet& cn,
                         id<MTLBuffer> in_bf16, std::uint32_t M, CriticScratch& sc, bool save_train,
                         id<MTLBuffer> out_z3 = nil) {
-        enc_gemm(enc, p_nt, in_bf16, cn.w1.bf16, sc.z1, M, kCritH1, kCritInPad);
+        const std::uint32_t c_in = static_cast<std::uint32_t>(cn.in_dim);
+        enc_gemm(enc, p_nt_bf16, in_bf16, cn.w1.bf16, sc.z1, M, kCritH1, c_in);
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         {
             std::uint32_t dims[4] = {M, kCritH1, save_train ? 1u : 0u, 0u};
@@ -1811,14 +2724,14 @@ struct MetalTrainer::Impl {
             [enc setBuffer:cn.n1.f32 offset:0 atIndex:2];
             [enc setBuffer:sc.h1_bf16 offset:0 atIndex:3];
             [enc setBuffer:sc.zh1 offset:0 atIndex:4];
-            [enc setBuffer:sc.v1 offset:0 atIndex:5];
+            [enc setBuffer:(sc.v1 ? sc.v1 : sc.zh1) offset:0 atIndex:5];
             [enc setBuffer:sc.is1 offset:0 atIndex:6];
             [enc setBytes:dims length:16 atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake(M, 1u, 1u)
-                threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+                threadsPerThreadgroup:MTLSizeMake(kCritH1 >> 2u, 1u, 1u)];
         }
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        enc_gemm(enc, p_nt, sc.h1_bf16, cn.w2.bf16, sc.z2, M, kCritH2, kCritH1);
+        enc_gemm(enc, p_nt_bf16, sc.h1_bf16, cn.w2.bf16, sc.z2, M, kCritH2, kCritH1);
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         {
             std::uint32_t dims[4] = {M, kCritH2, save_train ? 1u : 0u, 0u};
@@ -1828,24 +2741,24 @@ struct MetalTrainer::Impl {
             [enc setBuffer:cn.n2.f32 offset:0 atIndex:2];
             [enc setBuffer:sc.h2_bf16 offset:0 atIndex:3];
             [enc setBuffer:sc.zh2 offset:0 atIndex:4];
-            [enc setBuffer:sc.v2 offset:0 atIndex:5];
+            [enc setBuffer:(sc.v2 ? sc.v2 : sc.zh2) offset:0 atIndex:5];
             [enc setBuffer:sc.is2 offset:0 atIndex:6];
             [enc setBytes:dims length:16 atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake(M, 1u, 1u)
-                threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+                threadsPerThreadgroup:MTLSizeMake(kCritH2 >> 2u, 1u, 1u)];
         }
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        enc_gemm(enc, p_nt, sc.h2_bf16, cn.w3.bf16, (out_z3 != nil) ? out_z3 : sc.z3, M, kBinPad, kCritH2);
+        enc_gemm_nt(enc, sc.h2_bf16, cn.w3.bf16, (out_z3 != nil) ? out_z3 : sc.z3, M, kBinPad, kCritH2);
     }
 
     // Critic backward: computes parameter grads (if want_param_grads) and/or input grad d_in (if want_din).
     void enc_critic_bwd(id<MTLComputeCommandEncoder> enc, CriticNet& cn, id<MTLBuffer> in_bf16,
                         std::uint32_t M, CriticScratch& sc, bool want_param_grads, bool want_din) {
         if (want_param_grads) {
-            enc_gemm(enc, p_tn, sc.dz3_bf16, sc.h2_bf16, cn.w3.grad, kBinPad, kCritH2, M);
+            enc_gemm_tn(enc, sc.dz3_bf16, sc.h2_bf16, cn.w3.grad, kBinPad, kCritH2, M);
             enc_col_reduce(enc, sc.dz3_f32, cn.b3.grad, M, kNumBins, kBinPad);
         }
-        enc_gemm(enc, p_nn, sc.dz3_bf16, cn.w3.bf16, sc.dh2, M, kCritH2, kBinPad);
+        enc_gemm(enc, p_nn_bf16, sc.dz3_bf16, cn.w3.bf16, sc.dh2, M, kCritH2, kBinPad);
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         {
             std::uint32_t dims[4] = {M, kCritH2, 0u, 0u};
@@ -1887,7 +2800,7 @@ struct MetalTrainer::Impl {
                 threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
             enc_gemm(enc, p_tn, sc.du2_bf16, sc.h1_bf16, cn.w2.grad, kCritH2, kCritH1, M);
         }
-        enc_gemm(enc, p_nn, sc.du2_bf16, cn.w2.bf16, sc.dh1, M, kCritH1, kCritH2);
+        enc_gemm(enc, p_nn_bf16, sc.du2_bf16, cn.w2.bf16, sc.dh1, M, kCritH1, kCritH2);
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         {
             std::uint32_t dims[4] = {M, kCritH1, 0u, 0u};
@@ -1977,6 +2890,7 @@ struct MetalTrainer::Impl {
             ap.sign_dir = ascent ? 1.0f : -1.0f;
             ap.write_bf16 = pt->has_bf16 ? 1u : 0u;
             ap.clamp_ls = pt->is_log_std ? 1u : 0u;
+            ap.respect_kl_stop = 0u;
             [enc setComputePipelineState:p_adamw];
             [enc setBuffer:pt->f32 offset:0 atIndex:0];
             [enc setBuffer:(pt->has_bf16 ? pt->bf16 : pt->f32) offset:0 atIndex:1];
@@ -1985,223 +2899,171 @@ struct MetalTrainer::Impl {
             [enc setBuffer:pt->v offset:0 atIndex:4];
             [enc setBuffer:gnorm_sq offset:gsq_offset atIndex:5];
             [enc setBytes:&ap length:sizeof(ap) atIndex:6];
+            [enc setBuffer:b_kl_stop offset:0 atIndex:7];
             enc_1d(enc, p_adamw, pt->count, 256u);
         }
     }
 
     // True wave-interleaved Actor + Critic Forward/Backward/AdamW for concurrent Metal 4 execution!
-    // Cuts GPU barriers in HALF and overlaps Actor & Critic GEMMs/activations/AdamW across all 20 cores!
-    void enc_ppo_fwd_interleaved(id<MTLComputeCommandEncoder> enc, std::uint32_t B) {
-        // Wave 1: L1 GEMM (Actor + Critic concurrently)
-        enc_gemm(enc, p_nt, b_obs_bf16, a_w1.bf16, act_sc.z1, B, kActH1, kObsDim);
-        enc_gemm(enc, p_nt, b_crit_bf16, ppo_c.w1.bf16, c1_sc.z1, B, kCritH1, kCritInPad);
+    // Uses fused mpp_nt_bias_tanh for Actor L1/L2, BF16 z1/z2 for Critic L1/L2, compact 320-dim
+    // PPO Critic input (zero wasted padding cols!), and concurrently pre-zeros backward grad buffers!
+    void enc_ppo_fwd_interleaved(id<MTLComputeCommandEncoder> enc, std::uint32_t B, bool train_actor = true) {
+        const std::uint32_t c_in = static_cast<std::uint32_t>(ppo_c.in_dim);
+        // Wave 1: Actor L1 (fused GEMM+bias+tanh -> h1_bf16) + Critic L1 BF16 GEMM concurrently
+        enc_gemm_nt_bias_tanh(enc, b_obs_bf16, a_w1.bf16, a_b1.f32, act_sc.h1_bf16, B, kActH1, kObsDim);
+        enc_gemm(enc, p_nt_bf16, b_crit_bf16, ppo_c.w1.bf16, c1_sc.z1, B, kCritH1, c_in);
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        // Wave 2: L1 Activations (Actor tanh + Critic LN-SiLU concurrently)
+        // Wave 2: Actor L2 (fused GEMM+bias+tanh -> h2_bf16) + Critic L1 LN-SiLU concurrently!
+        enc_gemm_nt_bias_tanh(enc, act_sc.h1_bf16, a_w2.bf16, a_b2.f32, act_sc.h2_bf16, B, kActH2, kActH1);
         {
-            std::uint32_t da[4] = {B, kActH1, 0u, 0u};
-            [enc setComputePipelineState:p_bias_tanh];
-            [enc setBuffer:act_sc.z1 offset:0 atIndex:0];
-            [enc setBuffer:a_b1.f32 offset:0 atIndex:1];
-            [enc setBuffer:act_sc.h1_bf16 offset:0 atIndex:2];
-            [enc setBytes:da length:16 atIndex:3];
-            enc_1d(enc, p_bias_tanh, static_cast<std::size_t>(B) * kActH1);
-
-            std::uint32_t dc[4] = {B, kCritH1, 1u, 0u};
+            std::uint32_t dc[4] = {B, kCritH1, 2u, 0u};
             [enc setComputePipelineState:p_ln_silu_fwd];
             [enc setBuffer:c1_sc.z1 offset:0 atIndex:0];
             [enc setBuffer:ppo_c.g1.f32 offset:0 atIndex:1];
             [enc setBuffer:ppo_c.n1.f32 offset:0 atIndex:2];
             [enc setBuffer:c1_sc.h1_bf16 offset:0 atIndex:3];
             [enc setBuffer:c1_sc.zh1 offset:0 atIndex:4];
-            [enc setBuffer:c1_sc.v1 offset:0 atIndex:5];
+            [enc setBuffer:(c1_sc.v1 ? c1_sc.v1 : c1_sc.zh1) offset:0 atIndex:5];
             [enc setBuffer:c1_sc.is1 offset:0 atIndex:6];
             [enc setBytes:dc length:16 atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake(B, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            [enc dispatchThreadgroups:MTLSizeMake(B, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(kCritH1 >> 2u, 1u, 1u)];
         }
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        // Wave 3: L2 GEMM (Actor + Critic concurrently)
-        enc_gemm(enc, p_nt, act_sc.h1_bf16, a_w2.bf16, act_sc.z2, B, kActH2, kActH1);
-        enc_gemm(enc, p_nt, c1_sc.h1_bf16, ppo_c.w2.bf16, c1_sc.z2, B, kCritH2, kCritH1);
+        // Wave 3: Actor L3 GEMM (16-col tile!) + Critic L2 BF16 GEMM concurrently!
+        enc_gemm_nt(enc, act_sc.h2_bf16, a_w3.bf16, act_sc.z3, B, kActOutPad, kActH2);
+        enc_gemm(enc, p_nt_bf16, c1_sc.h1_bf16, ppo_c.w2.bf16, c1_sc.z2, B, kCritH2, kCritH1);
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        // Wave 4: L2 Activations (Actor tanh + Critic LN-SiLU concurrently)
+        // Wave 4: Critic L2 LN-SiLU
         {
-            std::uint32_t da[4] = {B, kActH2, 0u, 0u};
-            [enc setComputePipelineState:p_bias_tanh];
-            [enc setBuffer:act_sc.z2 offset:0 atIndex:0];
-            [enc setBuffer:a_b2.f32 offset:0 atIndex:1];
-            [enc setBuffer:act_sc.h2_bf16 offset:0 atIndex:2];
-            [enc setBytes:da length:16 atIndex:3];
-            enc_1d(enc, p_bias_tanh, static_cast<std::size_t>(B) * kActH2);
-
-            std::uint32_t dc[4] = {B, kCritH2, 1u, 0u};
+            std::uint32_t dc[4] = {B, kCritH2, 2u, 0u};
             [enc setComputePipelineState:p_ln_silu_fwd];
             [enc setBuffer:c1_sc.z2 offset:0 atIndex:0];
             [enc setBuffer:ppo_c.g2.f32 offset:0 atIndex:1];
             [enc setBuffer:ppo_c.n2.f32 offset:0 atIndex:2];
             [enc setBuffer:c1_sc.h2_bf16 offset:0 atIndex:3];
             [enc setBuffer:c1_sc.zh2 offset:0 atIndex:4];
-            [enc setBuffer:c1_sc.v2 offset:0 atIndex:5];
+            [enc setBuffer:(c1_sc.v2 ? c1_sc.v2 : c1_sc.zh2) offset:0 atIndex:5];
             [enc setBuffer:c1_sc.is2 offset:0 atIndex:6];
             [enc setBytes:dc length:16 atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake(B, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            [enc dispatchThreadgroups:MTLSizeMake(B, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(kCritH2 >> 2u, 1u, 1u)];
         }
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        // Wave 5: L3 Output GEMM (Actor + Critic concurrently)
-        enc_gemm(enc, p_nt, act_sc.h2_bf16, a_w3.bf16, act_sc.z3, B, kActOutPad, kActH2);
-        enc_gemm(enc, p_nt, c1_sc.h2_bf16, ppo_c.w3.bf16, c1_sc.z3, B, kBinPad, kCritH2);
+        // Wave 5: Critic L3 Output GEMM (32-col tile!) + concurrent zeroing of fused-loss / Split-K grad accumulators!
+        enc_gemm_nt(enc, c1_sc.h2_bf16, ppo_c.w3.bf16, c1_sc.z3, B, kBinPad, kCritH2);
+        auto zero_buf = [&](id<MTLBuffer> buf, std::size_t n) {
+            std::uint32_t nu = static_cast<std::uint32_t>(n);
+            [enc setComputePipelineState:p_zero];
+            [enc setBuffer:buf offset:0 atIndex:0];
+            [enc setBytes:&nu length:4 atIndex:1];
+            enc_1d(enc, p_zero, n, 256u);
+        };
+        zero_buf(a_b3.grad, kActOutPad);
+        zero_buf(a_log_std.grad, kContActs);
+        zero_buf(ppo_c.b3.grad, kBinPad);
+        zero_buf(ppo_c.g2.grad, kCritH2);
+        zero_buf(ppo_c.n2.grad, kCritH2);
+        zero_buf(ppo_c.g1.grad, kCritH1);
+        zero_buf(ppo_c.n1.grad, kCritH1);
+        zero_buf(gnorm_sq, 2u);
+        if (choose_split_k(kBinPad, kCritH2, B) > 1u) zero_buf(ppo_c.w3.grad, ppo_c.w3.count);
+        if (choose_split_k(kCritH2, kCritH1, B) > 1u) zero_buf(ppo_c.w2.grad, ppo_c.w2.count);
+        if (choose_split_k(kCritH1, c_in, B) > 1u) zero_buf(ppo_c.w1.grad, ppo_c.w1.count);
+        if (train_actor) {
+            zero_buf(a_b2.grad, kActH2);
+            zero_buf(a_b1.grad, kActH1);
+            if (choose_split_k(kActOutPad, kActH2, B) > 1u) zero_buf(a_w3.grad, a_w3.count);
+            if (choose_split_k(kActH2, kActH1, B) > 1u) zero_buf(a_w2.grad, a_w2.count);
+            if (choose_split_k(kActH1, kObsDim, B) > 1u) zero_buf(a_w1.grad, a_w1.count);
+        }
     }
 
     void enc_ppo_bwd_and_adam_interleaved(id<MTLComputeCommandEncoder> enc, std::uint32_t B,
                                           const GpuPpoConfig& cfg, ParamTensor** act_params,
                                           ParamTensor** crt_params) {
-        const std::uint32_t gy = (B >= 1024u) ? 8u : 1u;
-        // Wave B1: Stats + L3 dW, db, dH for BOTH Actor and Critic concurrently!
-        enc_col_reduce(enc, b_row_stats, b_red_stats, B, 10u, 10u, true);
+        const std::uint32_t ntg_fused = std::min<std::uint32_t>(B, 128u);
+        const std::uint32_t c_in = static_cast<std::uint32_t>(ppo_c.in_dim);
+
+        // Wave B1: L3 Split-K dW + BF16 dH for BOTH Actor and Critic concurrently!
         if (cfg.train_actor) {
-            enc_col_reduce(enc, b_row_stats, a_log_std.grad, B, kContActs, 10u, false, 4u * sizeof(float), 0u);
-            enc_gemm(enc, p_tn, act_sc.dy3_bf16, act_sc.h2_bf16, a_w3.grad, kActOutPad, kActH2, B);
-            enc_col_reduce(enc, act_sc.dy3_f32, a_b3.grad, B, kActOut, kActOutPad);
-            enc_gemm(enc, p_nn, act_sc.dy3_bf16, a_w3.bf16, act_sc.dh2, B, kActH2, kActOutPad);
+            enc_gemm_tn_fast(enc, act_sc.dy3_bf16, act_sc.h2_bf16, a_w3.grad, kActOutPad, kActH2, B);
+            enc_gemm(enc, p_nn_bf16, act_sc.dy3_bf16, a_w3.bf16, act_sc.dh2, B, kActH2, kActOutPad);
         }
-        enc_gemm(enc, p_tn, c1_sc.dz3_bf16, c1_sc.h2_bf16, ppo_c.w3.grad, kBinPad, kCritH2, B);
-        enc_col_reduce(enc, c1_sc.dz3_f32, ppo_c.b3.grad, B, kNumBins, kBinPad);
-        enc_gemm(enc, p_nn, c1_sc.dz3_bf16, ppo_c.w3.bf16, c1_sc.dh2, B, kCritH2, kBinPad);
+        enc_gemm_tn_fast(enc, c1_sc.dz3_bf16, c1_sc.h2_bf16, ppo_c.w3.grad, kBinPad, kCritH2, B);
+        enc_gemm(enc, p_nn_bf16, c1_sc.dz3_bf16, ppo_c.w3.bf16, c1_sc.dh2, B, kCritH2, kBinPad);
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-        // Wave B2: L2 activation bwd + zero L2 bias/LN grads concurrently!
+        // Wave B2: Fused L2 activation bwd + bias/LN grad accumulation (ZERO dv/dvzh DRAM writes!)
         if (cfg.train_actor) {
             std::uint32_t da[4] = {B, kActH2, 0u, 0u};
-            [enc setComputePipelineState:p_tanh_bwd];
+            [enc setComputePipelineState:p_tanh_bwd_fused];
             [enc setBuffer:act_sc.dh2 offset:0 atIndex:0];
             [enc setBuffer:act_sc.h2_bf16 offset:0 atIndex:1];
             [enc setBuffer:act_sc.dz2_bf16 offset:0 atIndex:2];
-            [enc setBytes:da length:16 atIndex:3];
-            enc_1d(enc, p_tanh_bwd, static_cast<std::size_t>(B) * kActH2);
-            std::uint32_t nb2 = kActH2;
-            [enc setComputePipelineState:p_zero];
-            [enc setBuffer:a_b2.grad offset:0 atIndex:0];
-            [enc setBytes:&nb2 length:4 atIndex:1];
-            enc_1d(enc, p_zero, kActH2, 256u);
+            [enc setBuffer:a_b2.grad offset:0 atIndex:3];
+            [enc setBytes:da length:16 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(ntg_fused, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(kActH2 >> 2u, 1u, 1u)];
         }
         {
             std::uint32_t dc[4] = {B, kCritH2, 0u, 0u};
-            [enc setComputePipelineState:p_ln_silu_bwd];
+            [enc setComputePipelineState:p_ln_silu_bwd_fused];
             [enc setBuffer:c1_sc.dh2 offset:0 atIndex:0];
             [enc setBuffer:ppo_c.g2.f32 offset:0 atIndex:1];
-            [enc setBuffer:c1_sc.zh2 offset:0 atIndex:2];
-            [enc setBuffer:c1_sc.v2 offset:0 atIndex:3];
+            [enc setBuffer:ppo_c.n2.f32 offset:0 atIndex:2];
+            [enc setBuffer:c1_sc.zh2 offset:0 atIndex:3];
             [enc setBuffer:c1_sc.is2 offset:0 atIndex:4];
             [enc setBuffer:c1_sc.du2_bf16 offset:0 atIndex:5];
-            [enc setBuffer:c1_sc.dv2 offset:0 atIndex:6];
-            [enc setBuffer:c1_sc.dvzh2 offset:0 atIndex:7];
+            [enc setBuffer:ppo_c.g2.grad offset:0 atIndex:6];
+            [enc setBuffer:ppo_c.n2.grad offset:0 atIndex:7];
             [enc setBytes:dc length:16 atIndex:8];
-            [enc dispatchThreadgroups:MTLSizeMake(B, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-            std::uint32_t n2 = kCritH2;
-            [enc setComputePipelineState:p_zero];
-            [enc setBuffer:ppo_c.g2.grad offset:0 atIndex:0];
-            [enc setBytes:&n2 length:4 atIndex:1];
-            enc_1d(enc, p_zero, kCritH2, 256u);
-            [enc setBuffer:ppo_c.n2.grad offset:0 atIndex:0];
-            enc_1d(enc, p_zero, kCritH2, 256u);
+            [enc dispatchThreadgroups:MTLSizeMake(ntg_fused, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(kCritH2 >> 2u, 1u, 1u)];
         }
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-        // Wave B3: L2 dW, db/dg/dn, dH1 for BOTH Actor and Critic concurrently!
+        // Wave B3: L2 Split-K dW + BF16 dH1 for BOTH Actor and Critic concurrently!
         if (cfg.train_actor) {
-            enc_gemm(enc, p_tn, act_sc.dz2_bf16, act_sc.h1_bf16, a_w2.grad, kActH2, kActH1, B);
-            std::uint32_t da[4] = {B, kActH2, kActH2, 0u};
-            [enc setComputePipelineState:p_reduce_col_bf16];
-            [enc setBuffer:act_sc.dz2_bf16 offset:0 atIndex:0];
-            [enc setBuffer:a_b2.grad offset:0 atIndex:1];
-            [enc setBytes:da length:16 atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake((kActH2 + 31u) / 32u, gy, 1u)
-                threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
-            enc_gemm(enc, p_nn, act_sc.dz2_bf16, a_w2.bf16, act_sc.dh1, B, kActH1, kActH2);
+            enc_gemm_tn_fast(enc, act_sc.dz2_bf16, act_sc.h1_bf16, a_w2.grad, kActH2, kActH1, B);
+            enc_gemm(enc, p_nn_bf16, act_sc.dz2_bf16, a_w2.bf16, act_sc.dh1, B, kActH1, kActH2);
         }
-        {
-            std::uint32_t dc[4] = {B, kCritH2, kCritH2, 0u};
-            [enc setComputePipelineState:p_reduce_col_bf16];
-            [enc setBuffer:c1_sc.dvzh2 offset:0 atIndex:0];
-            [enc setBuffer:ppo_c.g2.grad offset:0 atIndex:1];
-            [enc setBytes:dc length:16 atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake((kCritH2 + 31u) / 32u, gy, 1u)
-                threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
-            [enc setBuffer:c1_sc.dv2 offset:0 atIndex:0];
-            [enc setBuffer:ppo_c.n2.grad offset:0 atIndex:1];
-            [enc dispatchThreadgroups:MTLSizeMake((kCritH2 + 31u) / 32u, gy, 1u)
-                threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
-            enc_gemm(enc, p_tn, c1_sc.du2_bf16, c1_sc.h1_bf16, ppo_c.w2.grad, kCritH2, kCritH1, B);
-            enc_gemm(enc, p_nn, c1_sc.du2_bf16, ppo_c.w2.bf16, c1_sc.dh1, B, kCritH1, kCritH2);
-        }
+        enc_gemm_tn_fast(enc, c1_sc.du2_bf16, c1_sc.h1_bf16, ppo_c.w2.grad, kCritH2, kCritH1, B);
+        enc_gemm(enc, p_nn_bf16, c1_sc.du2_bf16, ppo_c.w2.bf16, c1_sc.dh1, B, kCritH1, kCritH2);
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-        // Wave B4: L1 activation bwd + zero L1 bias/LN grads + zero gnorm_sq[0..1] concurrently!
+        // Wave B4: Fused L1 activation bwd + bias/LN grad accumulation!
         if (cfg.train_actor) {
             std::uint32_t da[4] = {B, kActH1, 0u, 0u};
-            [enc setComputePipelineState:p_tanh_bwd];
+            [enc setComputePipelineState:p_tanh_bwd_fused];
             [enc setBuffer:act_sc.dh1 offset:0 atIndex:0];
             [enc setBuffer:act_sc.h1_bf16 offset:0 atIndex:1];
             [enc setBuffer:act_sc.dz1_bf16 offset:0 atIndex:2];
-            [enc setBytes:da length:16 atIndex:3];
-            enc_1d(enc, p_tanh_bwd, static_cast<std::size_t>(B) * kActH1);
-            std::uint32_t nb1 = kActH1;
-            [enc setComputePipelineState:p_zero];
-            [enc setBuffer:a_b1.grad offset:0 atIndex:0];
-            [enc setBytes:&nb1 length:4 atIndex:1];
-            enc_1d(enc, p_zero, kActH1, 256u);
+            [enc setBuffer:a_b1.grad offset:0 atIndex:3];
+            [enc setBytes:da length:16 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(ntg_fused, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(kActH1 >> 2u, 1u, 1u)];
         }
         {
             std::uint32_t dc[4] = {B, kCritH1, 0u, 0u};
-            [enc setComputePipelineState:p_ln_silu_bwd];
+            [enc setComputePipelineState:p_ln_silu_bwd_fused];
             [enc setBuffer:c1_sc.dh1 offset:0 atIndex:0];
             [enc setBuffer:ppo_c.g1.f32 offset:0 atIndex:1];
-            [enc setBuffer:c1_sc.zh1 offset:0 atIndex:2];
-            [enc setBuffer:c1_sc.v1 offset:0 atIndex:3];
+            [enc setBuffer:ppo_c.n1.f32 offset:0 atIndex:2];
+            [enc setBuffer:c1_sc.zh1 offset:0 atIndex:3];
             [enc setBuffer:c1_sc.is1 offset:0 atIndex:4];
             [enc setBuffer:c1_sc.du1_bf16 offset:0 atIndex:5];
-            [enc setBuffer:c1_sc.dv1 offset:0 atIndex:6];
-            [enc setBuffer:c1_sc.dvzh1 offset:0 atIndex:7];
+            [enc setBuffer:ppo_c.g1.grad offset:0 atIndex:6];
+            [enc setBuffer:ppo_c.n1.grad offset:0 atIndex:7];
             [enc setBytes:dc length:16 atIndex:8];
-            [enc dispatchThreadgroups:MTLSizeMake(B, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-            std::uint32_t n1 = kCritH1;
-            [enc setComputePipelineState:p_zero];
-            [enc setBuffer:ppo_c.g1.grad offset:0 atIndex:0];
-            [enc setBytes:&n1 length:4 atIndex:1];
-            enc_1d(enc, p_zero, kCritH1, 256u);
-            [enc setBuffer:ppo_c.n1.grad offset:0 atIndex:0];
-            enc_1d(enc, p_zero, kCritH1, 256u);
-            std::uint32_t n2g = 2u;
-            [enc setBuffer:gnorm_sq offset:0 atIndex:0];
-            [enc setBytes:&n2g length:4 atIndex:1];
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(ntg_fused, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(kCritH1 >> 2u, 1u, 1u)];
         }
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-        // Wave B5: L1 dW, db/dg/dn for BOTH Actor and Critic concurrently!
+        // Wave B5: L1 Split-K dW for BOTH Actor and Critic concurrently!
         if (cfg.train_actor) {
-            enc_gemm(enc, p_tn, act_sc.dz1_bf16, b_obs_bf16, a_w1.grad, kActH1, kObsDim, B);
-            std::uint32_t da[4] = {B, kActH1, kActH1, 0u};
-            [enc setComputePipelineState:p_reduce_col_bf16];
-            [enc setBuffer:act_sc.dz1_bf16 offset:0 atIndex:0];
-            [enc setBuffer:a_b1.grad offset:0 atIndex:1];
-            [enc setBytes:da length:16 atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake((kActH1 + 31u) / 32u, gy, 1u)
-                threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
+            enc_gemm_tn_fast(enc, act_sc.dz1_bf16, b_obs_bf16, a_w1.grad, kActH1, kObsDim, B);
         }
-        {
-            std::uint32_t dc[4] = {B, kCritH1, kCritH1, 0u};
-            [enc setComputePipelineState:p_reduce_col_bf16];
-            [enc setBuffer:c1_sc.dvzh1 offset:0 atIndex:0];
-            [enc setBuffer:ppo_c.g1.grad offset:0 atIndex:1];
-            [enc setBytes:dc length:16 atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake((kCritH1 + 31u) / 32u, gy, 1u)
-                threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
-            [enc setBuffer:c1_sc.dv1 offset:0 atIndex:0];
-            [enc setBuffer:ppo_c.n1.grad offset:0 atIndex:1];
-            [enc dispatchThreadgroups:MTLSizeMake((kCritH1 + 31u) / 32u, gy, 1u)
-                threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
-            enc_gemm(enc, p_tn, c1_sc.du1_bf16, b_crit_bf16, ppo_c.w1.grad, kCritH1, kCritInPad, B);
-        }
+        enc_gemm_tn_fast(enc, c1_sc.du1_bf16, b_crit_bf16, ppo_c.w1.grad, kCritH1, c_in, B);
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
         // Wave B6: ALL 15 grad-norm reductions (7 Actor -> gnorm_sq[0], 8 Critic -> gnorm_sq[1]) concurrently!
@@ -2227,7 +3089,7 @@ struct MetalTrainer::Impl {
         }
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-        // Wave B7: ALL 15 AdamW updates concurrently!
+        // Wave B7: ALL 15 AdamW updates concurrently (padded W3 rows stay 0 forever -> no Wave B8!)
         constexpr float kBeta1 = 0.9f;
         constexpr float kBeta2 = 0.999f;
         if (cfg.train_actor) {
@@ -2242,6 +3104,7 @@ struct MetalTrainer::Impl {
                 ap.weight_decay = pt->decay ? cfg.weight_decay : 0.0f;
                 ap.inv_bc1 = inv_bc1; ap.inv_bc2 = inv_bc2; ap.beta1 = kBeta1; ap.beta2 = kBeta2;
                 ap.sign_dir = 1.0f; ap.write_bf16 = pt->has_bf16 ? 1u : 0u; ap.clamp_ls = pt->is_log_std ? 1u : 0u;
+                ap.respect_kl_stop = 1u;
                 [enc setComputePipelineState:p_adamw];
                 [enc setBuffer:pt->f32 offset:0 atIndex:0];
                 [enc setBuffer:(pt->has_bf16 ? pt->bf16 : pt->f32) offset:0 atIndex:1];
@@ -2250,6 +3113,7 @@ struct MetalTrainer::Impl {
                 [enc setBuffer:pt->v offset:0 atIndex:4];
                 [enc setBuffer:gnorm_sq offset:0 atIndex:5];
                 [enc setBytes:&ap length:sizeof(ap) atIndex:6];
+                [enc setBuffer:b_kl_stop offset:0 atIndex:7];
                 enc_1d(enc, p_adamw, pt->count, 256u);
             }
         }
@@ -2265,6 +3129,7 @@ struct MetalTrainer::Impl {
                 ap.weight_decay = pt->decay ? cfg.weight_decay : 0.0f;
                 ap.inv_bc1 = inv_bc1; ap.inv_bc2 = inv_bc2; ap.beta1 = kBeta1; ap.beta2 = kBeta2;
                 ap.sign_dir = -1.0f; ap.write_bf16 = pt->has_bf16 ? 1u : 0u; ap.clamp_ls = 0u;
+                ap.respect_kl_stop = 0u;
                 [enc setComputePipelineState:p_adamw];
                 [enc setBuffer:pt->f32 offset:0 atIndex:0];
                 [enc setBuffer:(pt->has_bf16 ? pt->bf16 : pt->f32) offset:0 atIndex:1];
@@ -2273,14 +3138,10 @@ struct MetalTrainer::Impl {
                 [enc setBuffer:pt->v offset:0 atIndex:4];
                 [enc setBuffer:gnorm_sq offset:4 atIndex:5];
                 [enc setBytes:&ap length:sizeof(ap) atIndex:6];
+                [enc setBuffer:b_kl_stop offset:0 atIndex:7];
                 enc_1d(enc, p_adamw, pt->count, 256u);
             }
         }
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-
-        // Wave B8: Zero padded rows of W3 concurrently!
-        if (cfg.train_actor) enc_zero_padded_actor_w3(enc);
-        enc_zero_padded_critic_w3(enc, ppo_c);
     }
 
     void enc_zero_padded_actor_w3(id<MTLComputeCommandEncoder> enc) {
@@ -2329,8 +3190,14 @@ bool MetalTrainer::is_supported() noexcept {
             MTLCompileOptions* opts = [MTLCompileOptions new];
             opts.languageVersion = MTLLanguageVersion4_0;
             NSError* err = nil;
-            id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalShaders]
+            id<MTLLibrary> lib = [dev newLibraryWithSource:join_shader_parts(
+                                                               kMetalShaderParts,
+                                                               sizeof(kMetalShaderParts) / sizeof(kMetalShaderParts[0]))
                                                    options:opts error:&err];
+            if (!lib && err) {
+                std::fprintf(stderr, "Metal 4 shader compile error: %s\n",
+                             err.localizedDescription.UTF8String);
+            }
             return lib != nil;
         }
         return false;
@@ -2338,8 +3205,10 @@ bool MetalTrainer::is_supported() noexcept {
 }
 
 bool MetalTrainer::init(int max_half_envs, int max_ppo_steps, int max_batch_size,
-                        int replay_capacity, std::uint64_t seed, MetalTrainMode mode) {
+                        int replay_capacity, std::uint64_t seed, MetalTrainMode mode,
+                        int ppo_slots, bool allocate_rollout_infer) {
     @autoreleasepool {
+        if (ppo_slots < 1 || ppo_slots > 2) return false;
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) return false;
         const NSUInteger bytes_before = dev.currentAllocatedSize;
@@ -2350,7 +3219,9 @@ bool MetalTrainer::init(int max_half_envs, int max_ppo_steps, int max_batch_size
             return false;
         }
         NSError* err = nil;
-        id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalShaders]
+        id<MTLLibrary> lib = [dev newLibraryWithSource:join_shader_parts(
+                                                           kMetalShaderParts,
+                                                           sizeof(kMetalShaderParts) / sizeof(kMetalShaderParts[0]))
                                                options:opts error:&err];
         if (!lib) {
             std::fprintf(stderr, "Metal 4 shader compile error: %s\n",
@@ -2360,6 +3231,7 @@ bool MetalTrainer::init(int max_half_envs, int max_ppo_steps, int max_batch_size
 
         auto impl = std::make_unique<Impl>();
         impl->mode = mode;
+        impl->ppo_slots = ppo_slots;
         impl->dev = dev;
         impl->dev_name = dev.name ? std::string(dev.name.UTF8String) : "Apple GPU";
         impl->infer_q = [dev newCommandQueue];
@@ -2382,8 +3254,20 @@ bool MetalTrainer::init(int max_half_envs, int max_ppo_steps, int max_batch_size
         };
 
         impl->p_nt = make_pso(@"mpp_nt");
+        impl->p_nt_n16 = make_pso(@"mpp_nt_n16");
+        impl->p_nt_n32 = make_pso(@"mpp_nt_n32");
+        impl->p_nt_bf16 = make_pso(@"mpp_nt_bf16");
         impl->p_nn = make_pso(@"mpp_nn");
+        impl->p_nn_bf16 = make_pso(@"mpp_nn_bf16");
         impl->p_tn = make_pso(@"mpp_tn");
+        impl->p_tn_m16 = make_pso(@"mpp_tn_m16");
+        impl->p_tn_m32 = make_pso(@"mpp_tn_m32");
+        impl->p_tn_splitk = make_pso(@"mpp_tn_splitk");
+        impl->p_tn_m16_splitk = make_pso(@"mpp_tn_m16_splitk");
+        impl->p_tn_m32_splitk = make_pso(@"mpp_tn_m32_splitk");
+        impl->p_nt_bias_tanh = make_pso(@"mpp_nt_bias_tanh");
+        impl->p_tanh_bwd_fused = make_pso(@"tanh_bwd_fused");
+        impl->p_ln_silu_bwd_fused = make_pso(@"ln_silu_bwd_fused");
         impl->p_obs_norm = make_pso(@"obs_norm_to_bf16");
         impl->p_crit_pad = make_pso(@"crit_pair_to_bf16");
         impl->p_bias_tanh = make_pso(@"bias_tanh_fwd");
@@ -2395,7 +3279,9 @@ bool MetalTrainer::init(int max_half_envs, int max_ppo_steps, int max_batch_size
         impl->p_reduce_col_bf16 = make_pso(@"reduce_col_sum_bf16");
         impl->p_hl_eval = make_pso(@"hl_gauss_eval");
         impl->p_ppo_gather = make_pso(@"ppo_gather_batch");
+        impl->p_ppo_gather_bf16 = make_pso(@"ppo_gather_batch_bf16");
         impl->p_ppo_loss = make_pso(@"ppo_loss_and_grad");
+        impl->p_ppo_kl_stop = make_pso(@"ppo_check_kl_stop");
         impl->p_sac_gather = make_pso(@"fastsac_gather_batch");
         impl->p_sac_sample = make_pso(@"fastsac_sample_action");
         impl->p_sac_closs = make_pso(@"fastsac_critic_loss_hl");
@@ -2407,8 +3293,11 @@ bool MetalTrainer::init(int max_half_envs, int max_ppo_steps, int max_batch_size
         impl->p_ema = make_pso(@"ema_update_f32_bf16");
         impl->p_zpad = make_pso(@"zero_padded_rows");
 
-        if (!impl->p_nt || !impl->p_nn || !impl->p_tn || !impl->p_ppo_loss || !impl->p_sac_closs ||
-            !impl->p_sac_acomb || !impl->p_adamw) {
+        if (!impl->p_nt || !impl->p_nt_n16 || !impl->p_nt_n32 || !impl->p_nt_bf16 ||
+            !impl->p_nn || !impl->p_nn_bf16 || !impl->p_tn || !impl->p_tn_m16 || !impl->p_tn_m32 ||
+            !impl->p_tn_splitk || !impl->p_tn_m16_splitk || !impl->p_tn_m32_splitk ||
+            !impl->p_nt_bias_tanh || !impl->p_tanh_bwd_fused || !impl->p_ln_silu_bwd_fused ||
+            !impl->p_ppo_loss || !impl->p_sac_closs || !impl->p_sac_acomb || !impl->p_adamw) {
             return false;
         }
 
@@ -2436,59 +3325,66 @@ bool MetalTrainer::init(int max_half_envs, int max_ppo_steps, int max_batch_size
         impl->gnorm_sq = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
 
         const bool need_ppo = (mode != MetalTrainMode::FastSac);
-        const bool need_sac = (mode != MetalTrainMode::Ppo);
+        const bool need_sac = (mode == MetalTrainMode::FastSac || mode == MetalTrainMode::Both);
+        const bool need_cpu_ppo_bufs = (mode == MetalTrainMode::Ppo || mode == MetalTrainMode::Both);
 
         // Mode-specific critics: an on-policy PPO run never allocates FastSAC's twin Q critics
         // or targets, while a FastSAC run never allocates the unused PPO critic.
         if (need_ppo) {
-            impl->ppo_c.alloc(dev, true);
+            impl->ppo_c.alloc(dev, true, kCritObsDim);
             impl->ppo_c.init_weights(impl->rng, kCritObsDim);
         }
         if (need_sac) {
-            impl->q1.alloc(dev, true);
-            impl->q2.alloc(dev, true);
-            impl->qt1.alloc(dev, false);
-            impl->qt2.alloc(dev, false);
+            impl->q1.alloc(dev, true, kCritInPad);
+            impl->q2.alloc(dev, true, kCritInPad);
+            impl->qt1.alloc(dev, false, kCritInPad);
+            impl->qt2.alloc(dev, false, kCritInPad);
             impl->q1.init_weights(impl->rng, kCritObsDim + kActOut);
             impl->q2.init_weights(impl->rng, kCritObsDim + kActOut);
             impl->qt1.copy_from(impl->q1);
             impl->qt2.copy_from(impl->q2);
         }
 
-        // Double-buffered rollout inference slots
-        impl->max_half_envs_pad = ((std::max(64, max_half_envs) + 63) / 64) * 64;
-        const std::size_t nh = static_cast<std::size_t>(impl->max_half_envs_pad);
-        for (int s = 0; s < 2; ++s) {
-            impl->roll_obs_f32[s] = [dev newBufferWithLength:nh * kObsDim * sizeof(float)
-                                                     options:MTLResourceStorageModeShared];
-            impl->roll_obs_bf16[s] = [dev newBufferWithLength:nh * kObsDim * sizeof(std::uint16_t)
-                                                      options:MTLResourceStorageModePrivate];
-            impl->roll_y_f32[s] = [dev newBufferWithLength:nh * kActOut * sizeof(float)
-                                                   options:MTLResourceStorageModeShared];
-            impl->roll_sc[s].alloc(dev, nh, false);
+        // Double-buffered rollout inference slots, allocated only for paths that use them.
+        if (allocate_rollout_infer) {
+            impl->max_half_envs_pad = ((std::max(64, max_half_envs) + 63) / 64) * 64;
+            const std::size_t nh = static_cast<std::size_t>(impl->max_half_envs_pad);
+            for (int s = 0; s < 2; ++s) {
+                impl->roll_obs_f32[s] = [dev newBufferWithLength:nh * kObsDim * sizeof(float)
+                                                         options:MTLResourceStorageModeShared];
+                impl->roll_obs_bf16[s] = [dev newBufferWithLength:nh * kObsDim * sizeof(std::uint16_t)
+                                                          options:MTLResourceStorageModePrivate];
+                impl->roll_y_f32[s] = [dev newBufferWithLength:nh * kActOut * sizeof(float)
+                                                       options:MTLResourceStorageModeShared];
+                impl->roll_sc[s].alloc(dev, nh, false);
+            }
+        } else {
+            impl->max_half_envs_pad = 0;
         }
 
         // Training scratch buffers
         impl->max_batch = ((std::max(256, max_batch_size) + 63) / 64) * 64;
         const std::size_t mb = static_cast<std::size_t>(impl->max_batch);
-        impl->act_sc.alloc(dev, mb, true);
-        impl->c1_sc.alloc(dev, mb);
-        if (need_sac) impl->c2_sc.alloc(dev, mb);
+        impl->act_sc.alloc(dev, mb, true, need_sac);
+        impl->c1_sc.alloc(dev, mb, need_sac);
+        if (need_sac) impl->c2_sc.alloc(dev, mb, true);
         impl->b_obs_bf16 = [dev newBufferWithLength:mb * kObsDim * 2 options:MTLResourceStorageModePrivate];
         if (need_sac) {
             impl->b_nobs_bf16 = [dev newBufferWithLength:mb * kObsDim * 2 options:MTLResourceStorageModePrivate];
             impl->b_ncrit_bf16 = [dev newBufferWithLength:mb * kCritInPad * 2 options:MTLResourceStorageModePrivate];
         }
-        impl->b_crit_bf16 = [dev newBufferWithLength:mb * kCritInPad * 2 options:MTLResourceStorageModePrivate];
+        const std::size_t crit_buf_cols = need_sac ? kCritInPad : kCritObsDim;
+        impl->b_crit_bf16 = [dev newBufferWithLength:mb * crit_buf_cols * 2 options:MTLResourceStorageModePrivate];
         if (need_ppo) {
             impl->b_ppo_act = [dev newBufferWithLength:mb * sizeof(GpuPpoAction) options:MTLResourceStorageModePrivate];
             impl->b_ppo_adv = [dev newBufferWithLength:mb * sizeof(float) options:MTLResourceStorageModePrivate];
             impl->b_ppo_ret = [dev newBufferWithLength:mb * sizeof(float) options:MTLResourceStorageModePrivate];
             impl->b_ppo_ny = [dev newBufferWithLength:mb * kActOut * sizeof(float) options:MTLResourceStorageModePrivate];
             impl->b_ppo_flags = [dev newBufferWithLength:mb options:MTLResourceStorageModePrivate];
-            impl->b_row_stats = [dev newBufferWithLength:mb * 10 * sizeof(float) options:MTLResourceStorageModePrivate];
         }
         impl->b_red_stats = [dev newBufferWithLength:16 * sizeof(float) options:MTLResourceStorageModeShared];
+        impl->b_kl_stop = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+        std::memset(impl->b_kl_stop.contents, 0, 16);
         if (need_sac) {
             impl->b_sac_rew = [dev newBufferWithLength:mb * sizeof(float) options:MTLResourceStorageModePrivate];
             impl->b_sac_gnd = [dev newBufferWithLength:mb * sizeof(float) options:MTLResourceStorageModePrivate];
@@ -2501,11 +3397,11 @@ bool MetalTrainer::init(int max_half_envs, int max_ppo_steps, int max_batch_size
             impl->b_sac_astats = [dev newBufferWithLength:mb * 7 * sizeof(float) options:MTLResourceStorageModePrivate];
         }
 
-        // Track A double-buffered shared PPO rollout buffers (Slot 0 & Slot 1, compact 64-dim priv!)
+        // Track A shared PPO rollout buffers (only for legacy CPU-rollout PPO / Both modes).
         impl->max_ppo_steps = std::max(256, max_ppo_steps);
         const std::size_t ps_n = static_cast<std::size_t>(impl->max_ppo_steps);
-        if (need_ppo) {
-            for (int s = 0; s < 2; ++s) {
+        if (need_cpu_ppo_bufs) {
+            for (int s = 0; s < ppo_slots; ++s) {
                 impl->ppo_obs[s] = [dev newBufferWithLength:ps_n * kObsDim * sizeof(float) options:MTLResourceStorageModeShared];
                 impl->ppo_priv[s] = [dev newBufferWithLength:ps_n * kPrivDim * sizeof(float) options:MTLResourceStorageModeShared];
                 impl->ppo_old_y[s] = [dev newBufferWithLength:ps_n * kActOut * sizeof(float) options:MTLResourceStorageModeShared];
@@ -2518,8 +3414,10 @@ bool MetalTrainer::init(int max_half_envs, int max_ppo_steps, int max_batch_size
 
             impl->eval_o_raw = [dev newBufferWithLength:mb * kObsDim * sizeof(float) options:MTLResourceStorageModeShared];
             impl->eval_p_raw = [dev newBufferWithLength:mb * kPrivDim * sizeof(float) options:MTLResourceStorageModeShared];
-            impl->eval_c_bf16 = [dev newBufferWithLength:mb * kCritInPad * 2 options:MTLResourceStorageModePrivate];
+            impl->eval_c_bf16 = impl->b_crit_bf16;
             impl->eval_c_out = [dev newBufferWithLength:std::max(ps_n, mb) * sizeof(float) options:MTLResourceStorageModeShared];
+        } else if (need_ppo) {
+            impl->eval_c_bf16 = impl->b_crit_bf16;
         }
 
         // Track B zero-copy unified-memory BF16 Replay Ring Buffer (compact 64-dim priv!)
@@ -2621,12 +3519,12 @@ void MetalTrainer::reset_critics(std::uint64_t seed) {
     if (impl_->mode != MetalTrainMode::FastSac) {
         impl_->ppo_c.init_weights(r, kCritObsDim);
     }
-    if (impl_->mode != MetalTrainMode::Ppo) {
-        impl_->q1.init_weights(r, kCritObsDim + kActOut);
-        impl_->q2.init_weights(r, kCritObsDim + kActOut);
-        impl_->qt1.copy_from(impl_->q1);
-        impl_->qt2.copy_from(impl_->q2);
-    }
+        if (impl_->mode == MetalTrainMode::FastSac || impl_->mode == MetalTrainMode::Both) {
+            impl_->q1.init_weights(r, kCritObsDim + kActOut);
+            impl_->q2.init_weights(r, kCritObsDim + kActOut);
+            impl_->qt1.copy_from(impl_->q1);
+            impl_->qt2.copy_from(impl_->q2);
+        }
 }
 
 void MetalTrainer::upload_obs_norm(const float* mean_256, const float* inv_std_256) {
@@ -2636,15 +3534,20 @@ void MetalTrainer::upload_obs_norm(const float* mean_256, const float* inv_std_2
 }
 
 float* MetalTrainer::rollout_obs_ptr(int slot) noexcept {
-    return impl_ ? static_cast<float*>(impl_->roll_obs_f32[slot & 1].contents) : nullptr;
+    if (!impl_ || !impl_->roll_obs_f32[slot & 1]) return nullptr;
+    return static_cast<float*>(impl_->roll_obs_f32[slot & 1].contents);
 }
 
 float* MetalTrainer::rollout_y_ptr(int slot) noexcept {
-    return impl_ ? static_cast<float*>(impl_->roll_y_f32[slot & 1].contents) : nullptr;
+    if (!impl_ || !impl_->roll_y_f32[slot & 1]) return nullptr;
+    return static_cast<float*>(impl_->roll_y_f32[slot & 1].contents);
 }
 
 void MetalTrainer::launch_actor_infer(int slot, int n_envs) {
-    if (!impl_ || n_envs <= 0) return;
+    if (!impl_ || n_envs <= 0 || !impl_->roll_obs_f32[slot & 1] ||
+        !impl_->roll_obs_bf16[slot & 1] || !impl_->roll_y_f32[slot & 1]) {
+        return;
+    }
     @autoreleasepool {
         const int s = slot & 1;
         const std::uint32_t m_valid = static_cast<std::uint32_t>(n_envs);
@@ -2689,32 +3592,43 @@ void MetalTrainer::wait_actor_infer(int slot) {
 }
 
 float* MetalTrainer::ppo_obs_ptr(int slot) noexcept {
-    return impl_ ? static_cast<float*>(impl_->ppo_obs[slot & 1].contents) : nullptr;
+    if (!impl_ || (slot & 1) >= impl_->ppo_slots || !impl_->ppo_obs[slot & 1]) return nullptr;
+    return static_cast<float*>(impl_->ppo_obs[slot & 1].contents);
 }
 float* MetalTrainer::ppo_priv_ptr(int slot) noexcept {
-    return impl_ ? static_cast<float*>(impl_->ppo_priv[slot & 1].contents) : nullptr;
+    if (!impl_ || (slot & 1) >= impl_->ppo_slots || !impl_->ppo_priv[slot & 1]) return nullptr;
+    return static_cast<float*>(impl_->ppo_priv[slot & 1].contents);
 }
 float* MetalTrainer::ppo_old_y_ptr(int slot) noexcept {
-    return impl_ ? static_cast<float*>(impl_->ppo_old_y[slot & 1].contents) : nullptr;
+    if (!impl_ || (slot & 1) >= impl_->ppo_slots || !impl_->ppo_old_y[slot & 1]) return nullptr;
+    return static_cast<float*>(impl_->ppo_old_y[slot & 1].contents);
 }
 GpuPpoAction* MetalTrainer::ppo_act_ptr(int slot) noexcept {
-    return impl_ ? static_cast<GpuPpoAction*>(impl_->ppo_act[slot & 1].contents) : nullptr;
+    if (!impl_ || (slot & 1) >= impl_->ppo_slots || !impl_->ppo_act[slot & 1]) return nullptr;
+    return static_cast<GpuPpoAction*>(impl_->ppo_act[slot & 1].contents);
 }
 float* MetalTrainer::ppo_adv_ptr(int slot) noexcept {
-    return impl_ ? static_cast<float*>(impl_->ppo_adv[slot & 1].contents) : nullptr;
+    if (!impl_ || (slot & 1) >= impl_->ppo_slots || !impl_->ppo_adv[slot & 1]) return nullptr;
+    return static_cast<float*>(impl_->ppo_adv[slot & 1].contents);
 }
 float* MetalTrainer::ppo_ret_ptr(int slot) noexcept {
-    return impl_ ? static_cast<float*>(impl_->ppo_ret[slot & 1].contents) : nullptr;
+    if (!impl_ || (slot & 1) >= impl_->ppo_slots || !impl_->ppo_ret[slot & 1]) return nullptr;
+    return static_cast<float*>(impl_->ppo_ret[slot & 1].contents);
 }
 std::uint8_t* MetalTrainer::ppo_next_valid_ptr(int slot) noexcept {
-    return impl_ ? static_cast<std::uint8_t*>(impl_->ppo_next_valid[slot & 1].contents) : nullptr;
+    if (!impl_ || (slot & 1) >= impl_->ppo_slots || !impl_->ppo_next_valid[slot & 1]) return nullptr;
+    return static_cast<std::uint8_t*>(impl_->ppo_next_valid[slot & 1].contents);
 }
 
 void MetalTrainer::eval_ppo_critic_rollout(int slot, int total_steps, float* out_raw_values) {
-    if (!impl_ || total_steps <= 0) return;
+    if (!impl_ || total_steps <= 0 || (slot & 1) >= impl_->ppo_slots ||
+        !impl_->ppo_obs[slot & 1] || !impl_->ppo_priv[slot & 1]) {
+        return;
+    }
     @autoreleasepool {
         const int s = slot & 1;
         // Zero-copy, single-command-buffer critic evaluation directly from ppo_obs[s] + ppo_priv[s]!
+        std::memset(impl_->b_kl_stop.contents, 0, 16);
         id<MTLCommandBuffer> cb = [impl_->learn_q commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         int done = 0;
@@ -2731,7 +3645,7 @@ void MetalTrainer::eval_ppo_critic_rollout(int slot, int total_steps, float* out
                 [enc setBuffer:impl_->obs_inv_std offset:0 atIndex:3];
                 [enc setBuffer:impl_->eval_c_bf16 offset:0 atIndex:4];
                 [enc setBytes:dims length:16 atIndex:5];
-                impl_->enc_1d(enc, impl_->p_crit_pad, static_cast<std::size_t>(m_pad) * kCritInPad);
+                impl_->enc_1d(enc, impl_->p_crit_pad, static_cast<std::size_t>(m_pad) * kCritObsDim);
             }
             impl_->enc_critic_fwd(enc, impl_->ppo_c, impl_->eval_c_bf16, m_pad, impl_->c1_sc, false);
             {
@@ -2766,7 +3680,8 @@ void MetalTrainer::eval_ppo_critic_pairs(const float* obs_256, const float* priv
                         static_cast<std::size_t>(chunk) * kObsDim * sizeof(float));
             std::memcpy(impl_->eval_p_raw.contents, priv_64 + static_cast<std::size_t>(done) * kPrivDim,
                         static_cast<std::size_t>(chunk) * kPrivDim * sizeof(float));
-            id<MTLCommandBuffer> cb = [impl_->learn_q commandBuffer];
+            std::memset(impl_->b_kl_stop.contents, 0, 16);
+        id<MTLCommandBuffer> cb = [impl_->learn_q commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             {
                 std::uint32_t dims[4] = {m_valid, m_pad, 0u, 0u};
@@ -2777,7 +3692,7 @@ void MetalTrainer::eval_ppo_critic_pairs(const float* obs_256, const float* priv
                 [enc setBuffer:impl_->obs_inv_std offset:0 atIndex:3];
                 [enc setBuffer:impl_->eval_c_bf16 offset:0 atIndex:4];
                 [enc setBytes:dims length:16 atIndex:5];
-                impl_->enc_1d(enc, impl_->p_crit_pad, static_cast<std::size_t>(m_pad) * kCritInPad);
+                impl_->enc_1d(enc, impl_->p_crit_pad, static_cast<std::size_t>(m_pad) * kCritObsDim);
             }
             impl_->enc_critic_fwd(enc, impl_->ppo_c, impl_->eval_c_bf16, m_pad, impl_->c1_sc, false);
             {
@@ -2801,7 +3716,10 @@ void MetalTrainer::eval_ppo_critic_pairs(const float* obs_256, const float* priv
 
 GpuPpoStats MetalTrainer::run_ppo_epochs(int slot, const GpuPpoConfig& cfg) {
     GpuPpoStats stats{};
-    if (!impl_ || cfg.total_steps <= 0) return stats;
+    if (!impl_ || cfg.total_steps <= 0 || (slot & 1) >= impl_->ppo_slots ||
+        !impl_->ppo_obs[slot & 1]) {
+        return stats;
+    }
     @autoreleasepool {
         const int s = slot & 1;
         const std::size_t total_steps = static_cast<std::size_t>(cfg.total_steps);
@@ -2835,21 +3753,23 @@ GpuPpoStats MetalTrainer::run_ppo_epochs(int slot, const GpuPpoConfig& cfg) {
         double kl_tot = 0.0, ent_tot = 0.0, clip_tot = 0.0, vl_tot = 0.0;
         double sample_tot = 0.0;
 
+        std::memset(impl_->b_kl_stop.contents, 0, 16);
         for (int ep = 0; ep < cfg.epochs; ++ep) {
             for (std::size_t i = total_steps - 1u; i > 0u; --i) {
                 const std::size_t j = static_cast<std::size_t>(impl_->rng.next_u64() % (i + 1u));
                 std::swap(perm_ptr[i], perm_ptr[j]);
             }
 
-            id<MTLCommandBuffer> cb = [impl_->learn_q commandBuffer];
+            std::memset(impl_->b_kl_stop.contents, 0, 16);
+        id<MTLCommandBuffer> cb = [impl_->learn_q commandBuffer];
             id<MTLComputeCommandEncoder> enc =
                 [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 
             {
-                std::uint32_t n10 = 10u;
+                std::uint32_t n12 = 12u;
                 [enc setComputePipelineState:impl_->p_zero];
                 [enc setBuffer:impl_->b_red_stats offset:0 atIndex:0];
-                [enc setBytes:&n10 length:4 atIndex:1];
+                [enc setBytes:&n12 length:4 atIndex:1];
                 [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
             }
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -2883,11 +3803,11 @@ GpuPpoStats MetalTrainer::run_ppo_epochs(int slot, const GpuPpoConfig& cfg) {
                 [enc setBuffer:impl_->b_ppo_ny offset:0 atIndex:15];
                 [enc setBuffer:impl_->b_ppo_flags offset:0 atIndex:16];
                 [enc setBytes:&gp length:sizeof(gp) atIndex:17];
-                [enc dispatchThreadgroups:MTLSizeMake((kCritInPad + 15u) / 16u, (B_eff + 15u) / 16u, 1u)
+                [enc dispatchThreadgroups:MTLSizeMake((kCritObsDim + 15u) / 16u, (B_eff + 15u) / 16u, 1u)
                     threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-                impl_->enc_ppo_fwd_interleaved(enc, B_eff);
+                impl_->enc_ppo_fwd_interleaved(enc, B_eff, cfg.train_actor);
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
                 PpoLossParamsHost lp{};
@@ -2913,12 +3833,14 @@ GpuPpoStats MetalTrainer::run_ppo_epochs(int slot, const GpuPpoConfig& cfg) {
                 [enc setBuffer:impl_->b_ppo_ny offset:0 atIndex:7];
                 [enc setBuffer:impl_->b_ppo_flags offset:0 atIndex:8];
                 [enc setBuffer:impl_->act_sc.dy3_bf16 offset:0 atIndex:9];
-                [enc setBuffer:impl_->act_sc.dy3_f32 offset:0 atIndex:10];
+                [enc setBuffer:impl_->a_b3.grad offset:0 atIndex:10];
                 [enc setBuffer:impl_->c1_sc.dz3_bf16 offset:0 atIndex:11];
-                [enc setBuffer:impl_->c1_sc.dz3_f32 offset:0 atIndex:12];
-                [enc setBuffer:impl_->b_row_stats offset:0 atIndex:13];
+                [enc setBuffer:impl_->ppo_c.b3.grad offset:0 atIndex:12];
+                [enc setBuffer:impl_->b_red_stats offset:0 atIndex:13];
                 [enc setBuffer:impl_->a_log_std.f32 offset:0 atIndex:14];
                 [enc setBytes:&lp length:sizeof(lp) atIndex:15];
+                [enc setBuffer:impl_->b_kl_stop offset:0 atIndex:16];
+                [enc setBuffer:impl_->a_log_std.grad offset:0 atIndex:17];
                 impl_->enc_1d(enc, impl_->p_ppo_loss, B_eff, 256u);
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
@@ -2958,7 +3880,10 @@ GpuPpoStats MetalTrainer::run_ppo_epochs(int slot, const GpuPpoConfig& cfg) {
 
 // Asynchronous single-CB multi-epoch GPU PPO launch (overlaps 100% with next CPU rollout on other slot!)
 void MetalTrainer::launch_ppo_epochs(int slot, const GpuPpoConfig& cfg) {
-    if (!impl_ || cfg.total_steps <= 0) return;
+    if (!impl_ || cfg.total_steps <= 0 || (slot & 1) >= impl_->ppo_slots ||
+        !impl_->ppo_obs[slot & 1]) {
+        return;
+    }
     @autoreleasepool {
         if (impl_->ppo_pending) (void)wait_ppo_epochs();
         const int s = slot & 1;
@@ -2997,15 +3922,16 @@ void MetalTrainer::launch_ppo_epochs(int slot, const GpuPpoConfig& cfg) {
                                       &impl_->ppo_c.w3, &impl_->ppo_c.b3};
         const std::size_t n_mb = std::max<std::size_t>(1u, total_steps / mb_orig);
 
+        std::memset(impl_->b_kl_stop.contents, 0, 16);
         id<MTLCommandBuffer> cb = [impl_->learn_q commandBuffer];
         id<MTLComputeCommandEncoder> enc =
             [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 
         {
-            std::uint32_t n10 = 10u;
+            std::uint32_t n12 = 12u;
             [enc setComputePipelineState:impl_->p_zero];
             [enc setBuffer:impl_->b_red_stats offset:0 atIndex:0];
-            [enc setBytes:&n10 length:4 atIndex:1];
+            [enc setBytes:&n12 length:4 atIndex:1];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
         }
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -3043,11 +3969,11 @@ void MetalTrainer::launch_ppo_epochs(int slot, const GpuPpoConfig& cfg) {
                 [enc setBuffer:impl_->b_ppo_ny offset:0 atIndex:15];
                 [enc setBuffer:impl_->b_ppo_flags offset:0 atIndex:16];
                 [enc setBytes:&gp length:sizeof(gp) atIndex:17];
-                [enc dispatchThreadgroups:MTLSizeMake((kCritInPad + 15u) / 16u, (B_eff + 15u) / 16u, 1u)
+                [enc dispatchThreadgroups:MTLSizeMake((kCritObsDim + 15u) / 16u, (B_eff + 15u) / 16u, 1u)
                     threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-                impl_->enc_ppo_fwd_interleaved(enc, B_eff);
+                impl_->enc_ppo_fwd_interleaved(enc, B_eff, cfg.train_actor);
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
                 PpoLossParamsHost lp{};
@@ -3073,18 +3999,29 @@ void MetalTrainer::launch_ppo_epochs(int slot, const GpuPpoConfig& cfg) {
                 [enc setBuffer:impl_->b_ppo_ny offset:0 atIndex:7];
                 [enc setBuffer:impl_->b_ppo_flags offset:0 atIndex:8];
                 [enc setBuffer:impl_->act_sc.dy3_bf16 offset:0 atIndex:9];
-                [enc setBuffer:impl_->act_sc.dy3_f32 offset:0 atIndex:10];
+                [enc setBuffer:impl_->a_b3.grad offset:0 atIndex:10];
                 [enc setBuffer:impl_->c1_sc.dz3_bf16 offset:0 atIndex:11];
-                [enc setBuffer:impl_->c1_sc.dz3_f32 offset:0 atIndex:12];
-                [enc setBuffer:impl_->b_row_stats offset:0 atIndex:13];
+                [enc setBuffer:impl_->ppo_c.b3.grad offset:0 atIndex:12];
+                [enc setBuffer:impl_->b_red_stats offset:0 atIndex:13];
                 [enc setBuffer:impl_->a_log_std.f32 offset:0 atIndex:14];
                 [enc setBytes:&lp length:sizeof(lp) atIndex:15];
+                [enc setBuffer:impl_->b_kl_stop offset:0 atIndex:16];
+                [enc setBuffer:impl_->a_log_std.grad offset:0 atIndex:17];
                 impl_->enc_1d(enc, impl_->p_ppo_loss, B_eff, 256u);
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
                 impl_->enc_ppo_bwd_and_adam_interleaved(enc, B_eff, cfg, act_params, crt_params);
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 ++g_upds;
+            }
+            if (cfg.train_actor && cfg.target_kl > 0.0f && ep + 1 < n_ep) {
+                const float kl_lim = 1.5f * cfg.target_kl;
+                [enc setComputePipelineState:impl_->p_ppo_kl_stop];
+                [enc setBuffer:impl_->b_red_stats offset:0 atIndex:0];
+                [enc setBuffer:impl_->b_kl_stop offset:0 atIndex:1];
+                [enc setBytes:&kl_lim length:4 atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             }
         }
         [enc endEncoding];
@@ -3109,10 +4046,12 @@ GpuPpoStats MetalTrainer::wait_ppo_epochs() {
     stats.mean_ent = static_cast<double>(rs[1]) / cnt;
     stats.mean_clip = static_cast<double>(rs[2]) / cnt;
     stats.mean_vloss = static_cast<double>(rs[3]) / (cnt * (impl_->pending_ppo_cfg.symmetry_aug ? 2.0 : 1.0));
+    const std::uint32_t stopped = *static_cast<const std::uint32_t*>(impl_->b_kl_stop.contents);
     stats.grad_updates = impl_->pending_ppo_grad_updates;
     stats.kl_early_stopped =
-        impl_->pending_ppo_cfg.train_actor && impl_->pending_ppo_cfg.target_kl > 0.0f &&
-        stats.mean_kl > 1.5 * static_cast<double>(impl_->pending_ppo_cfg.target_kl);
+        (stopped != 0u) ||
+        (impl_->pending_ppo_cfg.train_actor && impl_->pending_ppo_cfg.target_kl > 0.0f &&
+         stats.mean_kl > 1.5 * static_cast<double>(impl_->pending_ppo_cfg.target_kl));
     return stats;
 }
 
@@ -3167,6 +4106,7 @@ void MetalTrainer::launch_fastsac_updates(const GpuFastSacConfig& cfg) {
                                      &impl_->q2.w2, &impl_->q2.g2, &impl_->q2.n2,
                                      &impl_->q2.w3, &impl_->q2.b3};
 
+        std::memset(impl_->b_kl_stop.contents, 0, 16);
         id<MTLCommandBuffer> cb = [impl_->learn_q commandBuffer];
         id<MTLComputeCommandEncoder> enc =
             [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -3455,6 +4395,7 @@ bool MetalTrainer::run_self_test() {
         for (float& v : dy_host) v = r.normal() * 0.25f;
 
         // Upload obs & dy3 into Metal buffers and run enc_actor_fwd + enc_actor_bwd
+        std::memset(impl_->b_kl_stop.contents, 0, 16);
         id<MTLCommandBuffer> cb = [impl_->learn_q commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         {
@@ -3607,7 +4548,7 @@ bool MetalTrainer::run_self_test() {
         std::vector<float> rw1(kCritH1 * kCritInPad, 0.0f), rw2(kCritH2 * kCritH1, 0.0f);
         std::vector<float> rdin(M * kCritInPad, 0.0f);
         auto sig_f = [](float x) { return (x >= 0.0f) ? (1.0f / (1.0f + std::exp(-x))) : (std::exp(x) / (1.0f + std::exp(x))); };
-        constexpr float kHlDelta = (kHlMax - kHlMin) / 50.0f;
+        constexpr float kHlDelta = (kHlMax - kHlMin) / static_cast<float>(kNumBins - 1u);
 
         for (int row = 0; row < M; ++row) {
             const float* x = c_in_f.data() + static_cast<std::size_t>(row) * kCritInPad;
@@ -3729,6 +4670,1092 @@ bool MetalTrainer::run_self_test() {
             "crit_LN_HL_cos=[W1:%.5f g1:%.5f W2:%.5f n2:%.5f dQ/da:%.5f] -> %s\n",
             impl_->dev_name.c_str(), max_fwd_err, cs_w1, cs_w2, cs_w3, cs_b1, cs_b3,
             cs_cw1, cs_cg1, cs_cw2, cs_cn2, cs_din, ok ? "PASS" : "FAIL");
+        return ok;
+    }
+}
+
+bool MetalTrainer::init_gpu_sim(const GpuSimInitConfig& sim_cfg) {
+    if (!impl_ || impl_->mode == MetalTrainMode::FastSac || !impl_->p_ppo_gather_bf16) return false;
+    @autoreleasepool {
+        const NSUInteger bytes_before = impl_->dev.currentAllocatedSize;
+        if (!impl_->p_sim_step) {
+            MTLCompileOptions* opts = [MTLCompileOptions new];
+            if (@available(macOS 26.0, *)) {
+                opts.languageVersion = MTLLanguageVersion4_0;
+            } else {
+                return false;
+            }
+            NSError* err = nil;
+            id<MTLLibrary> slib =
+                [impl_->dev newLibraryWithSource:join_shader_parts(
+                                                     kMetalSimShaderParts,
+                                                     sizeof(kMetalSimShaderParts) / sizeof(kMetalSimShaderParts[0]))
+                                         options:opts error:&err];
+            if (!slib) {
+                std::fprintf(stderr, "Metal 4 sim shader compile error: %s\n",
+                             err ? err.localizedDescription.UTF8String : "unknown");
+                return false;
+            }
+            auto make_spso = [&](NSString* name) -> id<MTLComputePipelineState> {
+                id<MTLFunction> fn = [slib newFunctionWithName:name];
+                if (!fn) {
+                    std::fprintf(stderr, "Missing Metal sim kernel: %s\n", name.UTF8String);
+                    return nil;
+                }
+                NSError* perr = nil;
+                id<MTLComputePipelineState> pso =
+                    [impl_->dev newComputePipelineStateWithFunction:fn error:&perr];
+                if (!pso) {
+                    std::fprintf(stderr, "Sim PSO error %s: %s\n", name.UTF8String,
+                                 perr ? perr.localizedDescription.UTF8String : "unknown");
+                }
+                return pso;
+            };
+            impl_->p_sim_reset = make_spso(@"gpu_sim_reset_all");
+            impl_->p_sim_obs = make_spso(@"gpu_extract_obs_priv");
+            impl_->p_sim_trunc_obs = make_spso(@"gpu_extract_trunc_obs_priv");
+            impl_->p_sim_step = make_spso(@"gpu_step_envs");
+            impl_->p_sim_scatter_trunc = make_spso(@"gpu_scatter_trunc_vals");
+            impl_->p_sim_pack_crit = make_spso(@"pack_bf16_crit_in");
+            impl_->p_sim_gae = make_spso(@"gpu_gae_compute");
+            impl_->p_sim_gae_norm = make_spso(@"gpu_finalize_gae_norm");
+            if (!impl_->p_sim_reset || !impl_->p_sim_obs || !impl_->p_sim_trunc_obs ||
+                !impl_->p_sim_step || !impl_->p_sim_scatter_trunc || !impl_->p_sim_pack_crit ||
+                !impl_->p_sim_gae || !impl_->p_sim_gae_norm) {
+                return false;
+            }
+        }
+
+        GpuTowerData tw_host{};
+        if (!fill_gpu_tower_data(tw_host)) {
+            std::fprintf(stderr, "GpuTowerData build failed (tower geometry exceeds GPU limits)\n");
+            return false;
+        }
+        fill_gpu_sim_config(impl_->sim_cfg_host, sim_cfg);
+
+        impl_->sim_n_envs = std::max(1, sim_cfg.n_envs);
+        impl_->sim_n_envs_pad = ((impl_->sim_n_envs + 63) / 64) * 64;
+        impl_->sim_horizon = std::max(1, sim_cfg.horizon);
+        impl_->sim_total_steps = impl_->sim_n_envs * impl_->sim_horizon;
+
+        const std::size_t ne = static_cast<std::size_t>(impl_->sim_n_envs);
+        const std::size_t ne_pad = static_cast<std::size_t>(impl_->sim_n_envs_pad);
+        const std::size_t ts = static_cast<std::size_t>(impl_->sim_total_steps);
+        const std::size_t obs_rows = ts + ne_pad;
+
+        id<MTLDevice> dev = impl_->dev;
+        impl_->sim_tower = [dev newBufferWithLength:sizeof(GpuTowerData) options:MTLResourceStorageModeShared];
+        std::memcpy(impl_->sim_tower.contents, &tw_host, sizeof(GpuTowerData));
+        impl_->sim_cfg = [dev newBufferWithLength:sizeof(GpuSimConfig) options:MTLResourceStorageModeShared];
+        std::memcpy(impl_->sim_cfg.contents, &impl_->sim_cfg_host, sizeof(GpuSimConfig));
+        impl_->sim_envs = [dev newBufferWithLength:ne * sizeof(GpuEnvState) options:MTLResourceStorageModeShared];
+        std::memset(impl_->sim_envs.contents, 0, impl_->sim_envs.length);
+        impl_->sim_trails = [dev newBufferWithLength:ne * sizeof(GpuTrailRing) options:MTLResourceStorageModePrivate];
+
+        // Pre-bake exact IEEE-754 FP64 B2F epoxy-sheen grip LUT into a hardware bilinear texture2d.
+        if (!impl_->sim_grip_tex) {
+            MTLTextureDescriptor* td =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
+                                                                   width:kGpuGripTexW
+                                                                  height:kGpuGripTexH
+                                                               mipmapped:NO];
+            td.usage = MTLTextureUsageShaderRead;
+            td.storageMode = MTLStorageModeShared;
+            impl_->sim_grip_tex = [dev newTextureWithDescriptor:td];
+            const Garage b2g = make_garage(Level::TokyoB2);
+            std::vector<float> gdata(static_cast<std::size_t>(kGpuGripTexW) * kGpuGripTexH);
+            for (std::uint32_t iy = 0u; iy < kGpuGripTexH; ++iy) {
+                const double wy = -44.0 + (static_cast<double>(iy) + 0.5) / static_cast<double>(kGpuGripTexH) * 88.0;
+                for (std::uint32_t ix = 0u; ix < kGpuGripTexW; ++ix) {
+                    const double wx = -50.0 + (static_cast<double>(ix) + 0.5) / static_cast<double>(kGpuGripTexW) * 100.0;
+                    gdata[static_cast<std::size_t>(iy) * kGpuGripTexW + ix] =
+                        static_cast<float>(surface_grip_at(b2g, Vec2{wx, wy}));
+                }
+            }
+            [impl_->sim_grip_tex replaceRegion:MTLRegionMake2D(0, 0, kGpuGripTexW, kGpuGripTexH)
+                                   mipmapLevel:0
+                                     withBytes:gdata.data()
+                                   bytesPerRow:kGpuGripTexW * sizeof(float)];
+        }
+
+        impl_->sim_obs_bf16 = [dev newBufferWithLength:obs_rows * kObsDim * 2 options:MTLResourceStorageModePrivate];
+        impl_->sim_priv_bf16 = [dev newBufferWithLength:obs_rows * kPrivDim * 2 options:MTLResourceStorageModePrivate];
+        impl_->sim_old_y = [dev newBufferWithLength:ts * kActOut * sizeof(float) options:MTLResourceStorageModePrivate];
+        impl_->sim_act = [dev newBufferWithLength:ts * sizeof(GpuPpoAction) options:MTLResourceStorageModePrivate];
+        impl_->sim_rew = [dev newBufferWithLength:ts * sizeof(float) options:MTLResourceStorageModeShared];
+        impl_->sim_val = [dev newBufferWithLength:(ts + ne) * sizeof(float) options:MTLResourceStorageModePrivate];
+        impl_->sim_trunc_v = [dev newBufferWithLength:ts * sizeof(float) options:MTLResourceStorageModePrivate];
+        impl_->sim_adv = [dev newBufferWithLength:ts * sizeof(float) options:MTLResourceStorageModePrivate];
+        impl_->sim_ret = [dev newBufferWithLength:ts * sizeof(float) options:MTLResourceStorageModePrivate];
+        impl_->sim_term = [dev newBufferWithLength:ts options:MTLResourceStorageModePrivate];
+        impl_->sim_trunc = [dev newBufferWithLength:ts options:MTLResourceStorageModePrivate];
+        impl_->sim_nv = [dev newBufferWithLength:ts options:MTLResourceStorageModePrivate];
+
+        impl_->sim_trunc_states = [dev newBufferWithLength:kGpuMaxTruncPerUpd * sizeof(GpuEnvState)
+                                                   options:MTLResourceStorageModePrivate];
+        impl_->sim_trunc_idx = [dev newBufferWithLength:kGpuMaxTruncPerUpd * sizeof(std::uint32_t)
+                                                options:MTLResourceStorageModePrivate];
+        impl_->sim_trunc_cnt = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+        impl_->sim_trunc_v_tmp = [dev newBufferWithLength:kGpuMaxTruncPerUpd * sizeof(float)
+                                                  options:MTLResourceStorageModePrivate];
+
+        impl_->sim_roll_stats = [dev newBufferWithLength:16 * sizeof(float) options:MTLResourceStorageModeShared];
+        impl_->sim_gae_stats = [dev newBufferWithLength:8 * sizeof(float) options:MTLResourceStorageModePrivate];
+        impl_->sim_gae_norm = [dev newBufferWithLength:8 * sizeof(float) options:MTLResourceStorageModeShared];
+        impl_->sim_obs_sum = [dev newBufferWithLength:kObsDim * sizeof(float) options:MTLResourceStorageModeShared];
+        impl_->sim_obs_sq = [dev newBufferWithLength:kObsDim * sizeof(float) options:MTLResourceStorageModeShared];
+        impl_->sim_raw_debug = [dev newBufferWithLength:4u * 320u * sizeof(float)
+                                                options:MTLResourceStorageModeShared];
+
+        impl_->sim_use_own_roll_sc = (impl_->sim_n_envs_pad > impl_->max_batch);
+        if (impl_->sim_use_own_roll_sc) {
+            impl_->sim_roll_sc.alloc(dev, ne_pad, false);
+        }
+
+        impl_->allocated_bytes += static_cast<std::size_t>(dev.currentAllocatedSize - bytes_before);
+        impl_->sim_ready = true;
+        reset_gpu_sim(sim_cfg.skidpad_stage, sim_cfg.seed);
+        return true;
+    }
+}
+
+void MetalTrainer::reset_gpu_sim(bool skidpad_stage, std::uint64_t seed) {
+    if (!impl_ || !impl_->sim_ready) return;
+    @autoreleasepool {
+        impl_->sim_cfg_host.skidpad_stage = skidpad_stage ? 1u : 0u;
+        std::memcpy(impl_->sim_cfg.contents, &impl_->sim_cfg_host, sizeof(GpuSimConfig));
+        const std::uint32_t p[4] = {
+            static_cast<std::uint32_t>(impl_->sim_n_envs),
+            static_cast<std::uint32_t>(seed & 0xFFFFFFFFULL),
+            static_cast<std::uint32_t>((seed >> 32u) & 0xFFFFFFFFULL),
+            skidpad_stage ? 1u : 0u,
+        };
+        id<MTLCommandBuffer> cb = [impl_->learn_q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:impl_->p_sim_reset];
+        [enc setBuffer:impl_->sim_envs offset:0 atIndex:0];
+        [enc setBuffer:impl_->sim_cfg offset:0 atIndex:1];
+        [enc setBuffer:impl_->sim_tower offset:0 atIndex:2];
+        [enc setBytes:p length:16 atIndex:3];
+        impl_->enc_1d(enc, impl_->p_sim_reset, static_cast<std::size_t>(impl_->sim_n_envs), 64u);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+    }
+}
+
+void MetalTrainer::update_gpu_sim_plr(const float plr_probs[7]) {
+    if (!impl_ || !impl_->sim_ready || plr_probs == nullptr) return;
+    for (int i = 0; i < 7; ++i) impl_->sim_cfg_host.plr_probs[i] = plr_probs[i];
+    std::memcpy(impl_->sim_cfg.contents, &impl_->sim_cfg_host, sizeof(GpuSimConfig));
+}
+
+GpuSimPpoResult MetalTrainer::run_gpu_sim_ppo_update(const GpuPpoConfig& cfg, bool collect_obs_stats) {
+    GpuSimPpoResult res{};
+    if (!impl_ || !impl_->sim_ready) return res;
+    @autoreleasepool {
+        const auto t_gpu0 = std::chrono::steady_clock::now();
+        const std::uint32_t n_envs = static_cast<std::uint32_t>(impl_->sim_n_envs);
+        const std::uint32_t n_envs_pad = static_cast<std::uint32_t>(impl_->sim_n_envs_pad);
+        const std::uint32_t horizon = static_cast<std::uint32_t>(impl_->sim_horizon);
+        const std::uint32_t total_steps = static_cast<std::uint32_t>(impl_->sim_total_steps);
+
+        const std::uint32_t mb_orig =
+            static_cast<std::uint32_t>(std::clamp(((cfg.batch_size + 63) / 64) * 64, 64,
+                                                  cfg.symmetry_aug ? (impl_->max_batch / 2) : impl_->max_batch));
+        const std::uint32_t B_eff = cfg.symmetry_aug ? (mb_orig * 2u) : mb_orig;
+        const std::size_t n_mb = std::max<std::size_t>(1u, static_cast<std::size_t>(total_steps) / mb_orig);
+        const int n_ep = std::clamp(cfg.epochs, 1, 8);
+
+        std::uint32_t fl_lb = 4u, fl_rb = 4u;
+        compute_feistel_bits(total_steps, fl_lb, fl_rb);
+
+        ParamTensor* act_params[7] = {&impl_->a_w1, &impl_->a_b1, &impl_->a_w2, &impl_->a_b2,
+                                      &impl_->a_w3, &impl_->a_b3, &impl_->a_log_std};
+        ParamTensor* crt_params[8] = {&impl_->ppo_c.w1, &impl_->ppo_c.g1, &impl_->ppo_c.n1,
+                                      &impl_->ppo_c.w2, &impl_->ppo_c.g2, &impl_->ppo_c.n2,
+                                      &impl_->ppo_c.w3, &impl_->ppo_c.b3};
+        ActorScratch& r_sc = impl_->sim_use_own_roll_sc ? impl_->sim_roll_sc : impl_->act_sc;
+
+        // Clear tiny host-shared accumulators before encoding the single command buffer.
+        std::memset(impl_->sim_trunc_cnt.contents, 0, 16);
+        std::memset(impl_->sim_roll_stats.contents, 0, 16 * sizeof(float));
+        std::memset(impl_->b_red_stats.contents, 0, 16 * sizeof(float));
+        std::memset(impl_->b_kl_stop.contents, 0, 16);
+        if (collect_obs_stats) {
+            std::memset(impl_->sim_obs_sum.contents, 0, kObsDim * sizeof(float));
+            std::memset(impl_->sim_obs_sq.contents, 0, kObsDim * sizeof(float));
+        }
+
+        id<MTLCommandBuffer> cb = [impl_->learn_q commandBuffer];
+        id<MTLComputeCommandEncoder> enc =
+            [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+
+        // Zero private GAE stats accumulator [8]
+        {
+            std::uint32_t n8 = 8u;
+            [enc setComputePipelineState:impl_->p_zero];
+            [enc setBuffer:impl_->sim_gae_stats offset:0 atIndex:0];
+            [enc setBytes:&n8 length:4 atIndex:1];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 1, 1)];
+        }
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+        // ---- STAGE 1: Full Horizon GPU Rollout (Obs -> Actor Fwd -> 8x240Hz RX-7 Step) ----
+        std::uint64_t obs_stat_steps = 0;
+        for (std::uint32_t t = 0u; t < horizon; ++t) {
+            const bool stat_this = collect_obs_stats && ((t & 3u) == 0u);
+            if (stat_this) ++obs_stat_steps;
+            GpuStepRuntime rt{};
+            rt.step_t = t;
+            rt.is_last = (t + 1u == horizon) ? 1u : 0u;
+            rt.step_seed = static_cast<std::uint32_t>(impl_->rng.next_u64());
+            rt.sample_mode = 0u;
+            rt.obs_row_offset = t * n_envs;
+            rt.collect_obs_stats = stat_this ? 1u : 0u;
+            rt.disable_auto_reset = 0u;
+
+            // 1a. 64-thread-per-env parallel frustum obs + priv -> direct BF16!
+            [enc setComputePipelineState:impl_->p_sim_obs];
+            [enc setBuffer:impl_->sim_envs offset:0 atIndex:0];
+            [enc setBuffer:impl_->sim_cfg offset:0 atIndex:1];
+            [enc setBuffer:impl_->sim_tower offset:0 atIndex:2];
+            [enc setBuffer:impl_->obs_mean offset:0 atIndex:3];
+            [enc setBuffer:impl_->obs_inv_std offset:0 atIndex:4];
+            [enc setBuffer:impl_->sim_obs_bf16 offset:0 atIndex:5];
+            [enc setBuffer:impl_->sim_priv_bf16 offset:0 atIndex:6];
+            [enc setBuffer:impl_->sim_obs_sum offset:0 atIndex:7];
+            [enc setBuffer:impl_->sim_obs_sq offset:0 atIndex:8];
+            [enc setBuffer:impl_->sim_raw_debug offset:0 atIndex:9];
+            [enc setBytes:&rt length:sizeof(rt) atIndex:10];
+            [enc setTexture:impl_->sim_grip_tex atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(n_envs, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+            // 1b. Actor forward directly over sim_obs_bf16[t * n_envs ..]
+            const NSUInteger obs_off =
+                static_cast<NSUInteger>(static_cast<std::size_t>(t) * n_envs * kObsDim * sizeof(std::uint16_t));
+            impl_->enc_actor_fwd(enc, impl_->sim_obs_bf16, n_envs_pad, r_sc, false, obs_off);
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+            // 1c. Sample action + Shaper + 8x240Hz RX-7 physics + Camera + Reward + Auto-Reset
+            [enc setComputePipelineState:impl_->p_sim_step];
+            [enc setBuffer:impl_->sim_envs offset:0 atIndex:0];
+            [enc setBuffer:impl_->sim_cfg offset:0 atIndex:1];
+            [enc setBuffer:impl_->sim_tower offset:0 atIndex:2];
+            [enc setBuffer:r_sc.z3 offset:0 atIndex:3];
+            [enc setBuffer:impl_->a_b3.f32 offset:0 atIndex:4];
+            [enc setBuffer:impl_->a_log_std.f32 offset:0 atIndex:5];
+            [enc setBuffer:impl_->sim_old_y offset:0 atIndex:6];
+            [enc setBuffer:impl_->sim_act offset:0 atIndex:7];
+            [enc setBuffer:impl_->sim_rew offset:0 atIndex:8];
+            [enc setBuffer:impl_->sim_term offset:0 atIndex:9];
+            [enc setBuffer:impl_->sim_trunc offset:0 atIndex:10];
+            [enc setBuffer:impl_->sim_nv offset:0 atIndex:11];
+            [enc setBuffer:impl_->sim_trunc_states offset:0 atIndex:12];
+            [enc setBuffer:impl_->sim_trunc_idx offset:0 atIndex:13];
+            [enc setBuffer:impl_->sim_trunc_cnt offset:0 atIndex:14];
+            [enc setBuffer:impl_->sim_roll_stats offset:0 atIndex:15];
+            [enc setBytes:&rt length:sizeof(rt) atIndex:16];
+            [enc setBuffer:impl_->sim_trails offset:0 atIndex:17];
+            [enc setTexture:impl_->sim_grip_tex atIndex:0];
+            impl_->enc_1d(enc, impl_->p_sim_step, n_envs, 32u);
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+
+        // ---- STAGE 2: Terminal Bootstrap Obs [total_steps .. total_steps + n_envs - 1] ----
+        {
+            GpuStepRuntime rt{};
+            rt.obs_row_offset = total_steps;
+            [enc setComputePipelineState:impl_->p_sim_obs];
+            [enc setBuffer:impl_->sim_envs offset:0 atIndex:0];
+            [enc setBuffer:impl_->sim_cfg offset:0 atIndex:1];
+            [enc setBuffer:impl_->sim_tower offset:0 atIndex:2];
+            [enc setBuffer:impl_->obs_mean offset:0 atIndex:3];
+            [enc setBuffer:impl_->obs_inv_std offset:0 atIndex:4];
+            [enc setBuffer:impl_->sim_obs_bf16 offset:0 atIndex:5];
+            [enc setBuffer:impl_->sim_priv_bf16 offset:0 atIndex:6];
+            [enc setBuffer:impl_->sim_obs_sum offset:0 atIndex:7];
+            [enc setBuffer:impl_->sim_obs_sq offset:0 atIndex:8];
+            [enc setBuffer:impl_->sim_raw_debug offset:0 atIndex:9];
+            [enc setBytes:&rt length:sizeof(rt) atIndex:10];
+            [enc setTexture:impl_->sim_grip_tex atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(n_envs, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+
+        // ---- STAGE 3: Critic Value Evaluation Over All (total_steps + n_envs) BF16 Rows ----
+        {
+            const std::uint32_t eval_total = total_steps + n_envs;
+            std::uint32_t done = 0u;
+            while (done < eval_total) {
+                const std::uint32_t chunk =
+                    std::min<std::uint32_t>(eval_total - done, static_cast<std::uint32_t>(impl_->max_batch));
+                const std::uint32_t m_pad = ((chunk + 63u) / 64u) * 64u;
+                {
+                    std::uint32_t dims[4] = {chunk, m_pad, done, 0u};
+                    [enc setComputePipelineState:impl_->p_sim_pack_crit];
+                    [enc setBuffer:impl_->sim_obs_bf16 offset:0 atIndex:0];
+                    [enc setBuffer:impl_->sim_priv_bf16 offset:0 atIndex:1];
+                    [enc setBuffer:impl_->eval_c_bf16 offset:0 atIndex:2];
+                    [enc setBytes:dims length:16 atIndex:3];
+                    impl_->enc_1d(enc, impl_->p_sim_pack_crit, static_cast<std::size_t>(m_pad) * (kCritObsDim >> 2u));
+                }
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                impl_->enc_critic_fwd(enc, impl_->ppo_c, impl_->eval_c_bf16, m_pad, impl_->c1_sc, false);
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                {
+                    std::uint32_t dims[4] = {chunk, kBinPad, done, 0u};
+                    [enc setComputePipelineState:impl_->p_hl_eval];
+                    [enc setBuffer:impl_->c1_sc.z3 offset:0 atIndex:0];
+                    [enc setBuffer:impl_->ppo_c.b3.f32 offset:0 atIndex:1];
+                    [enc setBuffer:impl_->sim_val offset:0 atIndex:2];
+                    [enc setBytes:dims length:16 atIndex:3];
+                    impl_->enc_1d(enc, impl_->p_hl_eval, chunk);
+                }
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                done += chunk;
+            }
+        }
+
+        // ---- STAGE 4: Truncated Episode Bootstrap (Zero CPU Sync!) ----
+        {
+            [enc setComputePipelineState:impl_->p_sim_trunc_obs];
+            [enc setBuffer:impl_->sim_trunc_states offset:0 atIndex:0];
+            [enc setBuffer:impl_->sim_trunc_cnt offset:0 atIndex:1];
+            [enc setBuffer:impl_->sim_cfg offset:0 atIndex:2];
+            [enc setBuffer:impl_->sim_tower offset:0 atIndex:3];
+            [enc setBuffer:impl_->obs_mean offset:0 atIndex:4];
+            [enc setBuffer:impl_->obs_inv_std offset:0 atIndex:5];
+            [enc setBuffer:impl_->eval_c_bf16 offset:0 atIndex:6];
+            [enc setTexture:impl_->sim_grip_tex atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(kGpuMaxTruncPerUpd, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+            impl_->enc_critic_fwd(enc, impl_->ppo_c, impl_->eval_c_bf16, kGpuMaxTruncPerUpd, impl_->c1_sc, false);
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            {
+                std::uint32_t dims[4] = {kGpuMaxTruncPerUpd, kBinPad, 0u, 0u};
+                [enc setComputePipelineState:impl_->p_hl_eval];
+                [enc setBuffer:impl_->c1_sc.z3 offset:0 atIndex:0];
+                [enc setBuffer:impl_->ppo_c.b3.f32 offset:0 atIndex:1];
+                [enc setBuffer:impl_->sim_trunc_v_tmp offset:0 atIndex:2];
+                [enc setBytes:dims length:16 atIndex:3];
+                impl_->enc_1d(enc, impl_->p_hl_eval, kGpuMaxTruncPerUpd);
+            }
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            {
+                [enc setComputePipelineState:impl_->p_sim_scatter_trunc];
+                [enc setBuffer:impl_->sim_trunc_idx offset:0 atIndex:0];
+                [enc setBuffer:impl_->sim_trunc_cnt offset:0 atIndex:1];
+                [enc setBuffer:impl_->sim_trunc_v_tmp offset:0 atIndex:2];
+                [enc setBuffer:impl_->sim_trunc_v offset:0 atIndex:3];
+                impl_->enc_1d(enc, impl_->p_sim_scatter_trunc, kGpuMaxTruncPerUpd, 64u);
+            }
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+
+        // ---- STAGE 5: GPU Reverse-Time GAE + Advantage/Return Stats ----
+        {
+            std::uint32_t dims[4] = {n_envs, horizon, total_steps, 0u};
+            float gl[2] = {impl_->sim_cfg_host.gamma, impl_->sim_cfg_host.gae_lambda};
+            [enc setComputePipelineState:impl_->p_sim_gae];
+            [enc setBuffer:impl_->sim_rew offset:0 atIndex:0];
+            [enc setBuffer:impl_->sim_val offset:0 atIndex:1];
+            [enc setBuffer:impl_->sim_trunc_v offset:0 atIndex:2];
+            [enc setBuffer:impl_->sim_term offset:0 atIndex:3];
+            [enc setBuffer:impl_->sim_trunc offset:0 atIndex:4];
+            [enc setBuffer:impl_->sim_adv offset:0 atIndex:5];
+            [enc setBuffer:impl_->sim_ret offset:0 atIndex:6];
+            [enc setBuffer:impl_->sim_gae_stats offset:0 atIndex:7];
+            [enc setBytes:dims length:16 atIndex:8];
+            [enc setBytes:gl length:8 atIndex:9];
+            impl_->enc_1d(enc, impl_->p_sim_gae, n_envs, 64u);
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+            [enc setComputePipelineState:impl_->p_sim_gae_norm];
+            [enc setBuffer:impl_->sim_gae_stats offset:0 atIndex:0];
+            [enc setBuffer:impl_->sim_gae_norm offset:0 atIndex:1];
+            [enc setBytes:&total_steps length:4 atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+
+        // ---- STAGE 6: Exact On-Policy Multi-Epoch GPU PPO SGD (Feistel Perm + Sparse HL-Gauss) ----
+        int g_upds = 0;
+        for (int ep = 0; ep < n_ep; ++ep) {
+            const std::uint32_t ep_seed = static_cast<std::uint32_t>(impl_->rng.next_u64());
+            for (std::size_t m = 0; m < n_mb; ++m) {
+                PpoGatherBf16ParamsHost gp{};
+                gp.B = B_eff;
+                gp.total_steps = total_steps;
+                gp.n_envs = n_envs;
+                gp.sym_aug = cfg.symmetry_aug ? 1u : 0u;
+                gp.perm_offset = static_cast<std::uint32_t>(m * mb_orig);
+                gp.seed = ep_seed;
+                gp.lb = fl_lb;
+                gp.rb = fl_rb;
+
+                [enc setComputePipelineState:impl_->p_ppo_gather_bf16];
+                [enc setBuffer:impl_->sim_obs_bf16 offset:0 atIndex:0];
+                [enc setBuffer:impl_->sim_priv_bf16 offset:0 atIndex:1];
+                [enc setBuffer:impl_->sim_old_y offset:0 atIndex:2];
+                [enc setBuffer:impl_->sim_act offset:0 atIndex:3];
+                [enc setBuffer:impl_->sim_adv offset:0 atIndex:4];
+                [enc setBuffer:impl_->sim_ret offset:0 atIndex:5];
+                [enc setBuffer:impl_->sim_nv offset:0 atIndex:6];
+                [enc setBuffer:impl_->sim_gae_norm offset:0 atIndex:7];
+                [enc setBuffer:impl_->b_obs_bf16 offset:0 atIndex:8];
+                [enc setBuffer:impl_->b_crit_bf16 offset:0 atIndex:9];
+                [enc setBuffer:impl_->b_ppo_act offset:0 atIndex:10];
+                [enc setBuffer:impl_->b_ppo_adv offset:0 atIndex:11];
+                [enc setBuffer:impl_->b_ppo_ret offset:0 atIndex:12];
+                [enc setBuffer:impl_->b_ppo_ny offset:0 atIndex:13];
+                [enc setBuffer:impl_->b_ppo_flags offset:0 atIndex:14];
+                [enc setBytes:&gp length:sizeof(gp) atIndex:15];
+                [enc dispatchThreadgroups:MTLSizeMake(B_eff, 1u, 1u)
+                    threadsPerThreadgroup:MTLSizeMake(80u, 1u, 1u)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+                impl_->enc_ppo_fwd_interleaved(enc, B_eff, cfg.train_actor);
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+                PpoLossParamsHost lp{};
+                lp.B = B_eff;
+                lp.sym_aug = cfg.symmetry_aug ? 1u : 0u;
+                lp.allow_shift = cfg.allow_shift ? 1u : 0u;
+                lp.allow_cam_switch = cfg.allow_cam_switch ? 1u : 0u;
+                lp.clip_lo = 1.0f - cfg.clip_eps;
+                lp.clip_hi = 1.0f + cfg.clip_eps;
+                lp.ent_coef = cfg.ent_coef;
+                lp.vf_coef = cfg.vf_coef;
+                lp.caps_steer = cfg.caps_steer;
+                lp.caps_pedal = cfg.caps_pedal;
+
+                [enc setComputePipelineState:impl_->p_ppo_loss];
+                [enc setBuffer:impl_->act_sc.z3 offset:0 atIndex:0];
+                [enc setBuffer:impl_->a_b3.f32 offset:0 atIndex:1];
+                [enc setBuffer:impl_->c1_sc.z3 offset:0 atIndex:2];
+                [enc setBuffer:impl_->ppo_c.b3.f32 offset:0 atIndex:3];
+                [enc setBuffer:impl_->b_ppo_act offset:0 atIndex:4];
+                [enc setBuffer:impl_->b_ppo_adv offset:0 atIndex:5];
+                [enc setBuffer:impl_->b_ppo_ret offset:0 atIndex:6];
+                [enc setBuffer:impl_->b_ppo_ny offset:0 atIndex:7];
+                [enc setBuffer:impl_->b_ppo_flags offset:0 atIndex:8];
+                [enc setBuffer:impl_->act_sc.dy3_bf16 offset:0 atIndex:9];
+                [enc setBuffer:impl_->a_b3.grad offset:0 atIndex:10];
+                [enc setBuffer:impl_->c1_sc.dz3_bf16 offset:0 atIndex:11];
+                [enc setBuffer:impl_->ppo_c.b3.grad offset:0 atIndex:12];
+                [enc setBuffer:impl_->b_red_stats offset:0 atIndex:13];
+                [enc setBuffer:impl_->a_log_std.f32 offset:0 atIndex:14];
+                [enc setBytes:&lp length:sizeof(lp) atIndex:15];
+                [enc setBuffer:impl_->b_kl_stop offset:0 atIndex:16];
+                [enc setBuffer:impl_->a_log_std.grad offset:0 atIndex:17];
+                impl_->enc_1d(enc, impl_->p_ppo_loss, B_eff, 256u);
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+                impl_->enc_ppo_bwd_and_adam_interleaved(enc, B_eff, cfg, act_params, crt_params);
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                ++g_upds;
+            }
+            if (cfg.train_actor && cfg.target_kl > 0.0f && ep + 1 < n_ep) {
+                const float kl_lim = 1.5f * cfg.target_kl;
+                [enc setComputePipelineState:impl_->p_ppo_kl_stop];
+                [enc setBuffer:impl_->b_red_stats offset:0 atIndex:0];
+                [enc setBuffer:impl_->b_kl_stop offset:0 atIndex:1];
+                [enc setBytes:&kl_lim length:4 atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+        }
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        res.gpu_ms = std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - t_gpu0)
+                         .count();
+
+        // Read compact GPU telemetry summaries (~160 bytes total!).
+        const float* rs = static_cast<const float*>(impl_->b_red_stats.contents);
+        const double cnt = std::max(1.0, static_cast<double>(rs[9]));
+        res.ppo.mean_kl = static_cast<double>(rs[0]) / cnt;
+        res.ppo.mean_ent = static_cast<double>(rs[1]) / cnt;
+        res.ppo.mean_clip = static_cast<double>(rs[2]) / cnt;
+        res.ppo.mean_vloss = static_cast<double>(rs[3]) / (cnt * (cfg.symmetry_aug ? 2.0 : 1.0));
+        res.ppo.grad_updates = g_upds;
+        const std::uint32_t stopped = *static_cast<const std::uint32_t*>(impl_->b_kl_stop.contents);
+        res.ppo.kl_early_stopped =
+            (stopped != 0u) ||
+            (cfg.train_actor && cfg.target_kl > 0.0f &&
+             res.ppo.mean_kl > 1.5 * static_cast<double>(cfg.target_kl));
+
+        const float* gn = static_cast<const float*>(impl_->sim_gae_norm.contents);
+        res.ret_mean = static_cast<double>(gn[2]);
+        res.ret_std = std::sqrt(std::max(0.0, static_cast<double>(gn[3])));
+        res.ev = static_cast<double>(gn[4]);
+
+        const float* st = static_cast<const float*>(impl_->sim_roll_stats.contents);
+        const double inv_ts = 1.0 / static_cast<double>(total_steps);
+        const double st_steps = static_cast<double>(
+            std::max<std::uint32_t>(1u, n_envs * (horizon > 1u ? horizon - 1u : 1u)));
+        res.crashes = static_cast<int>(std::lround(static_cast<double>(st[0])));
+        res.ramps = static_cast<int>(std::lround(static_cast<double>(st[1])));
+        res.floor_changes = static_cast<int>(std::lround(static_cast<double>(st[2])));
+        res.zz_flips = static_cast<int>(std::lround(static_cast<double>(st[3])));
+        res.zz_frac = static_cast<double>(st[4]) * inv_ts;
+        res.circ_frac = static_cast<double>(st[5]) * inv_ts;
+        res.drift_frac = static_cast<double>(st[6]) * inv_ts;
+        res.mean_kmh = static_cast<double>(st[7]) * inv_ts;
+        res.mean_beta = (st[6] > 0.5f) ? (static_cast<double>(st[8]) / static_cast<double>(st[6])) : 0.0;
+        res.steer_rms = std::sqrt(std::max(0.0, static_cast<double>(st[9]) / st_steps));
+        res.act_mean[0] = static_cast<double>(st[10]) * inv_ts;
+        res.act_mean[1] = static_cast<double>(st[11]) * inv_ts;
+        res.act_mean[2] = static_cast<double>(st[12]) * inv_ts;
+        res.act_mean[3] = static_cast<double>(st[13]) * inv_ts;
+
+        std::memcpy(res.log_std.data(), impl_->a_log_std.f32.contents, kContActs * sizeof(float));
+        if (collect_obs_stats && obs_stat_steps > 0u) {
+            std::memcpy(res.obs_sum.data(), impl_->sim_obs_sum.contents, kObsDim * sizeof(float));
+            std::memcpy(res.obs_sq.data(), impl_->sim_obs_sq.contents, kObsDim * sizeof(float));
+            res.obs_stats_count = obs_stat_steps * static_cast<std::uint64_t>(n_envs);
+        }
+        return res;
+    }
+}
+
+bool MetalTrainer::run_sim_parity_test() {
+    if (!impl_) return false;
+    @autoreleasepool {
+        // 1. Verify unbalanced 4-round cycle-walking Feistel bijection on N=24576 (exact 1-to-1).
+        constexpr std::uint32_t kPermN = 24576u;
+        std::uint32_t lb = 0u, rb = 0u;
+        compute_feistel_bits(kPermN, lb, rb);
+        auto hash_u32_cpu = [](std::uint32_t x) noexcept {
+            x ^= x >> 16u;
+            x *= 0x7feb352du;
+            x ^= x >> 15u;
+            x *= 0x846ca68bu;
+            x ^= x >> 16u;
+            return x;
+        };
+        auto feistel_cpu = [&](std::uint32_t k, std::uint32_t seed) noexcept {
+            const std::uint32_t lmask = (1u << lb) - 1u;
+            const std::uint32_t rmask = (1u << rb) - 1u;
+            std::uint32_t x = k;
+            for (std::uint32_t it = 0u; it < 16u; ++it) {
+                std::uint32_t L = (x >> rb) & lmask;
+                std::uint32_t R = x & rmask;
+                { std::uint32_t f = hash_u32_cpu(R ^ (seed + 0x9e3779b9u)) & lmask; std::uint32_t nL = R; std::uint32_t nR = L ^ f; L = nL; R = nR; }
+                { std::uint32_t f = hash_u32_cpu(R ^ (seed + 0x3c6ef372u)) & rmask; std::uint32_t nL = R; std::uint32_t nR = L ^ f; L = nL; R = nR; }
+                { std::uint32_t f = hash_u32_cpu(R ^ (seed + 0xdaa66d2bu)) & lmask; std::uint32_t nL = R; std::uint32_t nR = L ^ f; L = nL; R = nR; }
+                { std::uint32_t f = hash_u32_cpu(R ^ (seed + 0x78dde6e4u)) & rmask; std::uint32_t nL = R; std::uint32_t nR = L ^ f; L = nL; R = nR; }
+                x = (L << rb) | R;
+                if (x < kPermN) return x;
+            }
+            return x % kPermN;
+        };
+        std::vector<std::uint8_t> seen(kPermN, 0u);
+        bool perm_ok = true;
+        for (std::uint32_t k = 0u; k < kPermN; ++k) {
+            const std::uint32_t v = feistel_cpu(k, 0x13579bdfu);
+            if (v >= kPermN || seen[v] != 0u) { perm_ok = false; break; }
+            seen[v] = 1u;
+        }
+
+        // 2. Compare 4 live driving scenarios step-by-step for 32 control steps (256 240Hz ticks):
+        //    Env 0: Tokyo B2F standing launch & drift (pretrained policy)
+        //    Env 1: Open Roof Deck (open_air=true, 65m vis)
+        //    Env 2: B2F East ascending ramp climb (slope gravity, ramp walls, portal vis)
+        //    Env 3: B2F direct pillar collision (SAT OBB contact, impulse, impact flag)
+        const DriverSetup setup = pretrained_drift_setup();
+        const VehicleParams vp = apply_driver_setup(VehicleParams{}, setup);
+        const PolicyWeights& pw = pretrained_drift_policy();
+        constexpr int kEnvs = 4;
+        constexpr int kSteps = 32;
+
+        GpuSimInitConfig scfg{};
+        scfg.setup = setup;
+        scfg.train_mode = 1;
+        scfg.n_envs = kEnvs;
+        scfg.horizon = kSteps;
+        scfg.max_steps = 1800;
+        scfg.use_curriculum = false;
+        scfg.use_plr = false;
+        scfg.allow_jitter = false;
+        scfg.seed = 42;
+        if (!init_gpu_sim(scfg)) return false;
+
+        std::array<float, kObsDim> zero_m{};
+        std::array<float, kObsDim> one_s{};
+        one_s.fill(1.0f);
+        upload_obs_norm(zero_m.data(), one_s.data());
+
+        // Set actor weights to pretrained (not strictly needed since we pass exact logits in parity test)
+        std::array<float, kContActs> ls{-0.5f, -0.5f, -0.5f, -1.0f, -1.0f};
+        upload_actor(pw, ls);
+
+        const std::array<Garage, kEnvs> cpu_garages{
+            make_garage(Level::TokyoB2),
+            make_garage(Level::OpenDeck),
+            make_garage(Level::TokyoB2),
+            make_garage(Level::TokyoB2),
+        };
+        std::vector<Simulation> cpu_sims;
+        cpu_sims.reserve(kEnvs);
+        for (int e = 0; e < kEnvs; ++e) cpu_sims.emplace_back(vp, cpu_garages[static_cast<std::size_t>(e)]);
+
+        // Env 2: rolling into B2F East ascending ramp at 16 m/s north
+        {
+            CarState st = make_rest_state(vp, {45.75, -19.5}, 0.5 * kPi);
+            st.floor_index = 0;
+            st.pos_z = 0.0;
+            st.vel = {0.0, 16.0};
+            st.gear = 2;
+            st.engine_rpm = 5600.0;
+            st.clutch_rpm = 5600.0;
+            st.boost = 0.7;
+            st.wheel_omega.fill(16.0 / vp.wheel_radius);
+            cpu_sims[2].set_state(st);
+        }
+        // Env 3: rolling straight into B2F pillar (-30.0, -13.5) at 14 m/s north
+        {
+            CarState st = make_rest_state(vp, {-30.0, -21.0}, 0.5 * kPi);
+            st.floor_index = 0;
+            st.pos_z = 0.0;
+            st.vel = {0.0, 14.0};
+            st.gear = 2;
+            st.engine_rpm = 5600.0;
+            st.clutch_rpm = 5600.0;
+            st.boost = 0.7;
+            st.wheel_omega.fill(14.0 / vp.wheel_radius);
+            cpu_sims[3].set_state(st);
+        }
+
+        std::array<PlayerCamera, kEnvs> cpu_cams{};
+        std::array<AiInputShaper, kEnvs> cpu_shapers{};
+        std::array<ControllerAdapter, kEnvs> cpu_adps{};
+        std::array<ControllerInput, kEnvs> cpu_pads{};
+        std::array<int, kEnvs> cpu_scd{};
+        std::array<int, kEnvs> cpu_ccd{};
+        std::array<bool, kEnvs> cpu_tsync{};
+
+        auto* gpu_envs = static_cast<GpuEnvState*>(impl_->sim_envs.contents);
+        std::memset(gpu_envs, 0, static_cast<std::size_t>(kEnvs) * sizeof(GpuEnvState));
+
+        for (int e = 0; e < kEnvs; ++e) {
+            cpu_cams[static_cast<std::size_t>(e)].reset(setup.camera_mode);
+            cpu_cams[static_cast<std::size_t>(e)].update(0.0f, cpu_sims[static_cast<std::size_t>(e)].state(),
+                                                         cpu_sims[static_cast<std::size_t>(e)].garage());
+            const CarState& cs = cpu_sims[static_cast<std::size_t>(e)].state();
+            const CameraView cv = cpu_cams[static_cast<std::size_t>(e)].view();
+            GpuEnvState& ge = gpu_envs[e];
+            ge.pos_x = static_cast<float>(cs.pos.x);
+            ge.pos_y = static_cast<float>(cs.pos.y);
+            ge.yaw = static_cast<float>(cs.yaw);
+            ge.vel_x = static_cast<float>(cs.vel.x);
+            ge.vel_y = static_cast<float>(cs.vel.y);
+            ge.yaw_rate = static_cast<float>(cs.yaw_rate);
+            ge.steer_angle = static_cast<float>(cs.steer_angle);
+            for (int w = 0; w < 4; ++w) {
+                ge.wheel_omega[w] = static_cast<float>(cs.wheel_omega[static_cast<std::size_t>(w)]);
+                ge.load[w] = static_cast<float>(cs.load[static_cast<std::size_t>(w)]);
+            }
+            ge.engine_rpm = static_cast<float>(cs.engine_rpm);
+            ge.clutch_rpm = static_cast<float>(cs.clutch_rpm);
+            ge.boost = static_cast<float>(cs.boost);
+            ge.clutch_engage = static_cast<float>(cs.clutch_engage);
+            ge.pos_z = static_cast<float>(cs.pos_z);
+            ge.gear = cs.gear;
+            ge.manual = cs.manual ? 1 : 0;
+            ge.floor_index = cs.floor_index;
+            ge.ramp_index = cs.ramp_index;
+            ge.layout_id = cs.floor_index;
+            ge.sc_multiplier = 1.0f;
+            ge.sc_last_floor = cs.floor_index;
+            ge.sc_last_pillar_id = -1;
+            ge.ep_visited_mask = 1u << static_cast<unsigned>(std::clamp(cs.floor_index, 0, 7));
+            ge.cam_pos_x = cv.eye.x; ge.cam_pos_y = cv.eye.y; ge.cam_pos_z = cv.eye.z;
+            ge.cam_look_x = cv.look.x; ge.cam_look_y = cv.look.y; ge.cam_look_z = cv.look.z;
+            ge.cam_fov = 1.08f;
+            ge.cam_mode = static_cast<std::uint32_t>(setup.camera_mode) & 3u;
+            ge.cam_snap = 0u;
+            ge.rng_s0 = static_cast<std::uint32_t>(100 + e);
+            ge.rng_s1 = static_cast<std::uint32_t>(200 + e);
+        }
+
+        // Host buffer of exact FP32 logits so physics/obs parity is isolated from BF16 matmul rounding.
+        id<MTLBuffer> exact_logits = [impl_->dev newBufferWithLength:64 * kActOutPad * sizeof(float)
+                                                             options:MTLResourceStorageModeShared];
+        id<MTLBuffer> zero_b3 = [impl_->dev newBufferWithLength:kActOutPad * sizeof(float)
+                                                        options:MTLResourceStorageModeShared];
+        std::memset(zero_b3.contents, 0, zero_b3.length);
+
+        double max_obs_err = 0.0;
+        double max_priv_err = 0.0;
+        double max_rew_err = 0.0;
+        double max_pos_err = 0.0;
+        double max_vel_err = 0.0;
+        double max_yaw_err = 0.0;
+        bool saw_ramp_gpu = false;
+        bool saw_impact_gpu = false;
+        constexpr float kCtrlDt = static_cast<float>(kAiControlSubsteps * Simulation::kDt);
+        std::array<std::uint8_t, kEnvs> cpu_ep_vis{};
+        std::array<int, kEnvs> cpu_stall{};
+        std::array<int, kEnvs> cpu_hb_hold{};
+        std::array<int, kEnvs> cpu_cl_hold{};
+        std::array<int, kEnvs> cpu_cruise{};
+        for (int e = 0; e < kEnvs; ++e) {
+            cpu_ep_vis[static_cast<std::size_t>(e)] = static_cast<std::uint8_t>(
+                1u << static_cast<unsigned>(std::clamp(cpu_sims[static_cast<std::size_t>(e)].state().floor_index, 0, 7)));
+        }
+
+        auto cpu_potential = [&](const Simulation& s, std::uint8_t ep_mask) -> double {
+            const DriftScore& sc = s.score();
+            const CarState& st = s.state();
+            const double spd = length(st.vel);
+            const double abs_b = std::abs(body_slip_angle(st));
+            const double tex = std::max(0.0, std::abs(sc.same_dir_turn_rad) - 1.10 * kPi);
+            const double sq = std::min(spd / 10.0, 1.0) * std::min(abs_b / 0.55, 1.0) *
+                              (1.0 - 0.45 * std::min(abs_b / 1.45, 1.0));
+            const double glim = (st.ramp_index >= 0) ? kRampGraceSeconds : 1.2;
+            const double idle_f = (sc.combo > 0.0 && !sc.drifting)
+                                      ? std::clamp(sc.idle_time / glim, 0.0, 1.0)
+                                      : 0.0;
+            const double cr = std::clamp(sc.drift_time / 4.0, 0.0, 1.0);
+            double phi = 0.45 * std::min(sc.drift_time, 32.0) +
+                         4.50 * static_cast<double>(std::min(sc.floor_changes, 6)) +
+                         0.65 * sq + 0.15 * std::min(spd / 12.0, 1.0) -
+                         2.20 * idle_f * (0.4 + 0.6 * cr) -
+                         0.80 * sc.stale_heat - 0.60 * sc.zigzag_heat - 0.45 * tex;
+            const ParkingTower* tower = s.tower();
+            if (tower != nullptr && cr > 0.0) {
+                if (st.ramp_index >= 0 && st.ramp_index < static_cast<int>(tower->ramps.size())) {
+                    const Ramp& r = tower->ramps[static_cast<std::size_t>(st.ramp_index)];
+                    const bool asc = (st.floor_index == r.lower_floor);
+                    const int dest = asc ? r.upper_floor : r.lower_floor;
+                    if (dest >= 0 && dest < ParkingTower::kFloorCount &&
+                        (ep_mask & static_cast<std::uint8_t>(1u << static_cast<unsigned>(dest))) == 0u) {
+                        const double rp = std::clamp(r.progress(st.pos.y), 0.0, 1.0);
+                        phi += cr * (2.2 + 5.5 * (asc ? rp : (1.0 - rp)));
+                    }
+                } else {
+                    double bd = 1e9;
+                    auto consid = [&](int ridx, bool asc) {
+                        if (ridx < 0) return;
+                        const Ramp& r = tower->ramps[static_cast<std::size_t>(ridx)];
+                        const int dest = asc ? r.upper_floor : r.lower_floor;
+                        if (dest < 0 || dest >= ParkingTower::kFloorCount) return;
+                        if ((ep_mask & static_cast<std::uint8_t>(1u << static_cast<unsigned>(dest))) != 0u) return;
+                        const Vec2 pt{0.5 * (r.min_x + r.max_x), asc ? r.low_y : r.high_y};
+                        bd = std::min(bd, length(pt - st.pos));
+                    };
+                    consid(tower->up_ramp_for_floor(st.floor_index), true);
+                    consid(tower->down_ramp_for_floor(st.floor_index), false);
+                    if (bd < 1e8) phi += cr * (2.2 / (1.0 + bd / 20.0));
+                }
+            }
+            return phi;
+        };
+
+        auto cpu_extract_priv = [&](const Simulation& s, std::array<float, kPrivDim>& out) {
+            out.fill(0.0f);
+            const CarState& st = s.state();
+            const DriftScore& sc = s.score();
+            const Garage& g = s.garage();
+            const ParkingTower* tower = s.tower();
+            const double spd = length(st.vel);
+            for (int f = 0; f < 7; ++f) {
+                out[static_cast<std::size_t>(f)] = (st.floor_index == f) ? 1.0f : 0.0f;
+                out[static_cast<std::size_t>(7 + f)] = ((sc.visited_floors_mask & (1u << static_cast<unsigned>(f))) != 0u) ? 1.0f : 0.0f;
+                out[static_cast<std::size_t>(14 + f)] = static_cast<float>(std::clamp(sc.floor_cooldown[static_cast<std::size_t>(f)] / 25.0, 0.0, 1.0));
+            }
+            if (tower != nullptr) {
+                for (std::size_t ri = 0; ri < std::min<std::size_t>(6u, tower->ramps.size()); ++ri) {
+                    const Ramp& r = tower->ramps[ri];
+                    if (st.floor_index == r.lower_floor || st.floor_index == r.upper_floor) {
+                        const bool asc = (st.floor_index == r.lower_floor);
+                        const Vec2 pt{0.5 * (r.min_x + r.max_x), asc ? r.low_y : r.high_y};
+                        out[21u + ri] = static_cast<float>(1.0 / (1.0 + length(pt - st.pos) / 25.0));
+                        const int dest = asc ? r.upper_floor : r.lower_floor;
+                        if (dest >= 0 && dest < 7 &&
+                            (sc.visited_floors_mask & (1u << static_cast<unsigned>(dest))) == 0u &&
+                            sc.floor_cooldown[static_cast<std::size_t>(dest)] <= 0.0) {
+                            out[27u + ri] = 1.0f;
+                        }
+                    }
+                }
+            }
+            std::array<double, 4> wds{60.0, 60.0, 60.0, 60.0};
+            for (const Wall& w : g.walls) {
+                const double d = std::max(0.0, dot(w.normal, st.pos) - w.offset);
+                if (d < wds[3]) { wds[3] = d; std::sort(wds.begin(), wds.end()); }
+            }
+            for (std::size_t k = 0; k < 4u; ++k) out[33u + k] = static_cast<float>(std::clamp(wds[k] / 40.0, 0.0, 1.5));
+            double pd1 = 90.0, pd2 = 90.0, bd1 = 90.0, bd2 = 90.0;
+            for (const Obstacle& o : g.obstacles) {
+                const double d = std::max(0.0, length(o.box.center - st.pos) - length(o.box.half));
+                if (o.kind == ObstacleKind::Pillar) {
+                    if (d < pd1) { pd2 = pd1; pd1 = d; } else if (d < pd2) pd2 = d;
+                } else {
+                    if (d < bd1) { bd2 = bd1; bd1 = d; } else if (d < bd2) bd2 = d;
+                }
+            }
+            out[37] = static_cast<float>(1.0 / (1.0 + pd1 / 4.0));
+            out[38] = static_cast<float>(1.0 / (1.0 + pd2 / 4.0));
+            out[39] = static_cast<float>(1.0 / (1.0 + bd1 / 4.0));
+            out[40] = static_cast<float>(1.0 / (1.0 + bd2 / 4.0));
+            const double mcap = std::min(kMaxTowerMultiplier, 5.0 + kFloorMultiplierBoost * static_cast<double>(sc.floor_changes));
+            int ua = 0, ub = 0;
+            for (int f = 0; f < 7; ++f) {
+                if ((sc.visited_floors_mask & (1u << static_cast<unsigned>(f))) != 0u) continue;
+                if (f > st.floor_index) ++ua; else if (f < st.floor_index) ++ub;
+            }
+            const double srate = sc.drifting ? (sc.angle_deg * spd * 0.1 * sc.multiplier / 400.0) : 0.0;
+            out[41] = static_cast<float>(mcap / kMaxTowerMultiplier);
+            out[42] = static_cast<float>(g.combo_crash_speed / 4.2);
+            out[43] = static_cast<float>(static_cast<double>(ua) / 6.0);
+            out[44] = static_cast<float>(static_cast<double>(ub) / 6.0);
+            out[45] = static_cast<float>(std::log1p(std::max(0.0, sc.best_combo)) / 11.0);
+            out[46] = static_cast<float>(std::clamp(srate, 0.0, 2.0));
+            out[47] = static_cast<float>(std::clamp(st.pos_z / 30.0, 0.0, 1.5));
+            out[48] = g.open_air ? 1.0f : 0.0f;
+            double max_u = 0.0, min_u = 2.0, max_l = 0.0, min_l = 10.0, max_sr = 0.0, max_sa = 0.0, max_df = 0.0;
+            const double nom_l = std::max(0.25 * s.params().mass * kGravity, 100.0);
+            for (int w = 0; w < 4; ++w) {
+                const auto wi = static_cast<std::size_t>(w);
+                max_u = std::max(max_u, st.utilization[wi]); min_u = std::min(min_u, st.utilization[wi]);
+                const double ln = st.load[wi] / nom_l;
+                max_l = std::max(max_l, ln); min_l = std::min(min_l, ln);
+                max_sr = std::max(max_sr, std::abs(st.slip_ratio[wi]));
+                max_sa = std::max(max_sa, std::abs(st.slip_angle[wi]));
+                max_df = std::max(max_df, std::abs(st.tire_deflection_y[wi]) / 0.06);
+            }
+            double mu_m = 1.0;
+            if (g.surface_variation) {
+                const double cy = std::cos(st.yaw), sy = std::sin(st.yaw);
+                double sm = 0.0;
+                for (int w = 0; w < 4; ++w) {
+                    const double ox = (w < 2) ? s.params().cg_to_front : -(s.params().wheelbase - s.params().cg_to_front);
+                    const double tr = (w < 2) ? s.params().track_front : s.params().track_rear;
+                    const double oy = ((w & 1) == 0) ? (0.5 * tr) : (-0.5 * tr);
+                    sm += surface_grip_at(g, Vec2{st.pos.x + cy * ox - sy * oy, st.pos.y + sy * ox + cy * oy});
+                }
+                mu_m = 0.25 * sm;
+            }
+            out[49] = static_cast<float>(std::clamp(max_u, 0.0, 1.5));
+            out[50] = static_cast<float>(std::clamp(min_u, 0.0, 1.5));
+            out[51] = static_cast<float>(std::clamp(max_l, 0.0, 2.5));
+            out[52] = static_cast<float>(std::clamp(min_l, 0.0, 2.5));
+            out[53] = static_cast<float>(std::clamp(max_sr, 0.0, 2.0));
+            out[54] = static_cast<float>(std::clamp(max_sa, 0.0, 1.5));
+            out[55] = static_cast<float>(std::clamp(max_df, 0.0, 2.0));
+            out[56] = static_cast<float>(std::clamp(mu_m, 0.4, 1.3));
+            out[57] = static_cast<float>(static_cast<double>(sc.trail_count) / 32.0);
+            out[58] = static_cast<float>(std::clamp(sc.stale_heat, 0.0, 1.0));
+            out[59] = static_cast<float>(std::clamp(sc.zigzag_heat, 0.0, 1.0));
+            out[60] = static_cast<float>(std::clamp(sc.same_pillar_time / 3.0, 0.0, 1.5));
+            out[61] = static_cast<float>(std::clamp(sc.same_dir_drift_time / 2.0, 0.0, 1.5));
+            out[62] = static_cast<float>(std::clamp(static_cast<double>(sc.rapid_flips) / 10.0, 0.0, 2.0));
+            out[63] = static_cast<float>(std::clamp(static_cast<double>(sc.links) / 10.0, 0.0, 2.0));
+        };
+
+        for (int t = 0; t < kSteps; ++t) {
+            std::memset(exact_logits.contents, 0, exact_logits.length);
+            float* lp = static_cast<float*>(exact_logits.contents);
+            std::array<std::array<float, kObsDim>, kEnvs> cpu_obs{};
+            std::array<std::array<float, kPrivDim>, kEnvs> cpu_priv{};
+            std::array<double, kEnvs> cpu_rew{};
+
+            for (int e = 0; e < kEnvs; ++e) {
+                const auto eu = static_cast<std::size_t>(e);
+                extract_observation(cpu_sims[eu], cpu_cams[eu].view(), cpu_pads[eu], cpu_obs[eu]);
+                cpu_extract_priv(cpu_sims[eu], cpu_priv[eu]);
+                const double phi_before = cpu_potential(cpu_sims[eu], cpu_ep_vis[eu]);
+                std::array<float, kActOut> y{};
+                if (e == 2 || e == 3) {
+                    // Straight full-throttle into ramp (e=2) or pillar (e=3)
+                    y = {0.0f, 4.0f, -6.0f, -6.0f, -6.0f, -10.0f, -10.0f, 0.0f, 0.0f, -10.0f};
+                } else {
+                    evaluate_policy(pw, cpu_obs[eu], y);
+                }
+                for (std::size_t j = 0; j < kActOut; ++j) {
+                    lp[eu * kActOutPad + j] = y[j];
+                }
+
+                // Step CPU side identically (including full PBRS step_reward parity)
+                const ControllerInput raw = decode_controller_action(y, cpu_scd[eu], cpu_ccd[eu]);
+                cpu_pads[eu] = cpu_shapers[eu].apply(raw);
+                cpu_adps[eu].apply_camera_input(cpu_pads[eu], cpu_cams[eu]);
+                ControlInput ctrl = cpu_adps[eu].to_control_input(cpu_pads[eu]);
+                if (!cpu_tsync[eu]) {
+                    cpu_tsync[eu] = true;
+                    if (setup.manual_transmission != cpu_sims[eu].state().manual) ctrl.toggle_auto = true;
+                }
+                double step_r = 0.0;
+                bool crashed = false;
+                for (int sub = 0; sub < kAiControlSubsteps; ++sub) {
+                    ControlInput ti = ctrl;
+                    if (sub > 0) { ti.shift = 0; ti.toggle_auto = false; }
+                    const double prev_c = cpu_sims[eu].score().combo;
+                    const double prev_pts = cpu_sims[eu].score().total + prev_c;
+                    const int prev_fl = cpu_sims[eu].state().floor_index;
+                    const int prev_flips = cpu_sims[eu].score().rapid_flips;
+                    cpu_sims[eu].step(ti);
+                    const DriftScore& sc = cpu_sims[eu].score();
+                    const CarState& st = cpu_sims[eu].state();
+                    if (st.floor_index != prev_fl) {
+                        cpu_ep_vis[eu] |= static_cast<std::uint8_t>(1u << static_cast<unsigned>(std::clamp(st.floor_index, 0, 7)));
+                    }
+                    const double hth = cpu_sims[eu].params().mass * cpu_sims[eu].garage().combo_crash_speed * 0.55;
+                    const double imp = cpu_sims[eu].last_impact_impulse();
+                    if (sc.combo_lost_to_impact || (prev_c == 0.0 && imp > hth)) {
+                        crashed = true;
+                        step_r -= (prev_c / 50.0) + 3.5;
+                        break;
+                    }
+                    if (imp > 50.0) step_r -= 0.25 * std::min(imp / std::max(hth, 1.0), 1.0);
+                    step_r += ((sc.total + sc.combo) - prev_pts) / 50.0;
+                    if (sc.rapid_flips > prev_flips) {
+                        const int df = sc.rapid_flips - prev_flips;
+                        step_r -= ((sc.zigzag_heat > 0.50 || st.ramp_index >= 0) ? 0.65 : 0.35) * static_cast<double>(df);
+                    }
+                    if (sc.circling) step_r -= 0.025;
+                    if (sc.zigzagging) step_r -= 0.040;
+                    if (sc.scraping) step_r -= 0.015;
+                }
+                cpu_cams[eu].update(kCtrlDt, cpu_sims[eu].state(), cpu_sims[eu].garage());
+                const double spd = length(cpu_sims[eu].state().vel);
+                const bool dr = cpu_sims[eu].score().drifting;
+                if (!crashed) {
+                    if (spd < 4.5 && !dr) cpu_stall[eu] += (spd < 1.8) ? 2 : 1;
+                    else cpu_stall[eu] = 0;
+                }
+                const bool stalled = !crashed && (cpu_stall[eu] >= 45);
+                if (!crashed && cpu_stall[eu] > 12) step_r -= 0.05;
+                if (stalled) step_r -= 10.0;
+                if (cpu_pads[eu].button_a) {
+                    ++cpu_hb_hold[eu];
+                    if (cpu_hb_hold[eu] > 15 || spd < 5.0) step_r -= 0.10;
+                } else cpu_hb_hold[eu] = 0;
+                if (cpu_pads[eu].button_x && cpu_sims[eu].state().shift_timer <= 0.0) {
+                    ++cpu_cl_hold[eu];
+                    if (cpu_cl_hold[eu] > 10) step_r -= 0.06;
+                } else cpu_cl_hold[eu] = 0;
+                if (!crashed && !dr && cpu_sims[eu].score().combo <= 0.0 && cpu_sims[eu].state().ramp_index < 0) {
+                    ++cpu_cruise[eu];
+                    if (cpu_cruise[eu] > 75) step_r -= 0.025;
+                } else cpu_cruise[eu] = 0;
+                const bool term = crashed || stalled;
+                const double phi_after = term ? 0.0 : cpu_potential(cpu_sims[eu], cpu_ep_vis[eu]);
+                step_r += static_cast<double>(scfg.gamma) * phi_after - phi_before;
+                cpu_rew[eu] = step_r;
+            }
+
+            // Step GPU side 1 step with sample_mode=1 (deterministic decode) & disable_auto_reset=1
+            GpuStepRuntime rt{};
+            rt.step_t = static_cast<std::uint32_t>(t);
+            rt.is_last = (t + 1 == kSteps) ? 1u : 0u;
+            rt.sample_mode = 1u;
+            rt.obs_row_offset = static_cast<std::uint32_t>(t * kEnvs);
+            rt.disable_auto_reset = 1u;
+
+            id<MTLCommandBuffer> cb = [impl_->learn_q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:impl_->p_sim_obs];
+            [enc setBuffer:impl_->sim_envs offset:0 atIndex:0];
+            [enc setBuffer:impl_->sim_cfg offset:0 atIndex:1];
+            [enc setBuffer:impl_->sim_tower offset:0 atIndex:2];
+            [enc setBuffer:impl_->obs_mean offset:0 atIndex:3];
+            [enc setBuffer:impl_->obs_inv_std offset:0 atIndex:4];
+            [enc setBuffer:impl_->sim_obs_bf16 offset:0 atIndex:5];
+            [enc setBuffer:impl_->sim_priv_bf16 offset:0 atIndex:6];
+            [enc setBuffer:impl_->sim_obs_sum offset:0 atIndex:7];
+            [enc setBuffer:impl_->sim_obs_sq offset:0 atIndex:8];
+            [enc setBuffer:impl_->sim_raw_debug offset:0 atIndex:9];
+            [enc setBytes:&rt length:sizeof(rt) atIndex:10];
+            [enc setTexture:impl_->sim_grip_tex atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(kEnvs, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+
+            [enc setComputePipelineState:impl_->p_sim_step];
+            [enc setBuffer:impl_->sim_envs offset:0 atIndex:0];
+            [enc setBuffer:impl_->sim_cfg offset:0 atIndex:1];
+            [enc setBuffer:impl_->sim_tower offset:0 atIndex:2];
+            [enc setBuffer:exact_logits offset:0 atIndex:3];
+            [enc setBuffer:zero_b3 offset:0 atIndex:4];
+            [enc setBuffer:impl_->a_log_std.f32 offset:0 atIndex:5];
+            [enc setBuffer:impl_->sim_old_y offset:0 atIndex:6];
+            [enc setBuffer:impl_->sim_act offset:0 atIndex:7];
+            [enc setBuffer:impl_->sim_rew offset:0 atIndex:8];
+            [enc setBuffer:impl_->sim_term offset:0 atIndex:9];
+            [enc setBuffer:impl_->sim_trunc offset:0 atIndex:10];
+            [enc setBuffer:impl_->sim_nv offset:0 atIndex:11];
+            [enc setBuffer:impl_->sim_trunc_states offset:0 atIndex:12];
+            [enc setBuffer:impl_->sim_trunc_idx offset:0 atIndex:13];
+            [enc setBuffer:impl_->sim_trunc_cnt offset:0 atIndex:14];
+            [enc setBuffer:impl_->sim_roll_stats offset:0 atIndex:15];
+            [enc setBytes:&rt length:sizeof(rt) atIndex:16];
+            [enc setBuffer:impl_->sim_trails offset:0 atIndex:17];
+            [enc setTexture:impl_->sim_grip_tex atIndex:0];
+            impl_->enc_1d(enc, impl_->p_sim_step, kEnvs, 32u);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+
+            const float* raw_dbg = static_cast<const float*>(impl_->sim_raw_debug.contents);
+            const float* gpu_rew_buf = static_cast<const float*>(impl_->sim_rew.contents);
+            for (int e = 0; e < kEnvs; ++e) {
+                const auto eu = static_cast<std::size_t>(e);
+                double e_obs_err = 0.0;
+                std::size_t e_obs_j = 0;
+                for (std::size_t j = 0; j < kObsDim; ++j) {
+                    const double err = std::abs(static_cast<double>(raw_dbg[eu * 320u + j] - cpu_obs[eu][j]));
+                    if (err > e_obs_err) { e_obs_err = err; e_obs_j = j; }
+                    max_obs_err = std::max(max_obs_err, err);
+                }
+                for (std::size_t j = 0; j < kPrivDim; ++j) {
+                    const double err = std::abs(static_cast<double>(raw_dbg[eu * 320u + 256u + j] - cpu_priv[eu][j]));
+                    max_priv_err = std::max(max_priv_err, err);
+                }
+                const double rerr = std::abs(static_cast<double>(gpu_rew_buf[static_cast<std::size_t>(t * kEnvs + e)]) - cpu_rew[eu]);
+                max_rew_err = std::max(max_rew_err, rerr);
+                const CarState& cs = cpu_sims[eu].state();
+                const GpuEnvState& ge = gpu_envs[e];
+                const double pe = std::hypot(cs.pos.x - ge.pos_x, cs.pos.y - ge.pos_y);
+                const double ve = std::hypot(cs.vel.x - ge.vel_x, cs.vel.y - ge.vel_y);
+                const double ye = std::abs(wrap_angle(cs.yaw - ge.yaw));
+                max_pos_err = std::max(max_pos_err, pe);
+                max_vel_err = std::max(max_vel_err, ve);
+                max_yaw_err = std::max(max_yaw_err, ye);
+                if (e_obs_err > 0.05 || (t == 0 && e_obs_err > 1e-4)) {
+                    std::printf(
+                        "  [parity diag t=%d e=%d] obs_err=%.4f@ch%zu (gpu=%.4f cpu=%.4f) "
+                        "pos=(%.3f,%.3f vs %.3f,%.3f) vel=(%.2f,%.2f vs %.2f,%.2f) "
+                        "yaw=(%.3f vs %.3f) rpm=(%.0f vs %.0f) imp=(%.0f vs %.0f)\n",
+                        t, e, e_obs_err, e_obs_j, raw_dbg[eu * 320u + e_obs_j], cpu_obs[eu][e_obs_j],
+                        ge.pos_x, ge.pos_y, cs.pos.x, cs.pos.y,
+                        ge.vel_x, ge.vel_y, cs.vel.x, cs.vel.y,
+                        ge.yaw, cs.yaw, ge.engine_rpm, cs.engine_rpm,
+                        ge.last_impact, cpu_sims[eu].last_impact_impulse());
+                }
+                if (e == 2 && ge.ramp_index >= 0) saw_ramp_gpu = true;
+                if (e == 3 && ge.last_impact > 500.0f) saw_impact_gpu = true;
+            }
+        }
+
+        const bool ok = perm_ok && saw_ramp_gpu && saw_impact_gpu &&
+                        (max_obs_err < 5e-3) && (max_priv_err < 5e-3) && (max_rew_err < 5e-3) &&
+                        (max_pos_err < 1e-3) && (max_vel_err < 5e-3) && (max_yaw_err < 1e-3);
+        std::printf(
+            "Metal 4 GPU Sim parity (4 scenarios x 32 steps / 256 ticks): "
+            "feistel=%s ramp=%s impact=%s | max_err=[pos=%.2em vel=%.2em/s yaw=%.2erad obs=%.2e priv=%.2e rew=%.2e] -> %s\n",
+            perm_ok ? "ok" : "FAIL", saw_ramp_gpu ? "ok" : "FAIL", saw_impact_gpu ? "ok" : "FAIL",
+            max_pos_err, max_vel_err, max_yaw_err, max_obs_err, max_priv_err, max_rew_err,
+            ok ? "PASS" : "FAIL");
         return ok;
     }
 }
