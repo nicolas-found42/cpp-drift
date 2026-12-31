@@ -133,7 +133,8 @@ if(DRIFT_BUILD_TESTS)
     add_test(NAME ai.trainer_self_test COMMAND drift_ai_train --self-test)
     set_tests_properties(ai.trainer_self_test PROPERTIES LABELS ai TIMEOUT 120)
     add_test(NAME ai.trainer_no_eval COMMAND Python3::Interpreter
-        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ai_train_no_eval.py $<TARGET_FILE:drift_ai_train>)
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ai_train_no_eval.py
+        $<TARGET_FILE:drift_ai_train> $<TARGET_FILE:drift_ai_bench>)
     set_tests_properties(ai.trainer_no_eval PROPERTIES LABELS ai TIMEOUT 120)
     if(APPLE)
         target_link_libraries(drift_ai_train PRIVATE "-framework Accelerate")

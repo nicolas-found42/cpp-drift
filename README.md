@@ -122,6 +122,21 @@ and [reel](docs/ui/rx7-hud-before-after.mp4) show the earlier layout.
 
 ## Training on Apple silicon
 
+For a quick warm start, run a sprint and check the saved driver on a different layout.
+
+```sh
+build/release/drift_ai_train --sprint --layouts 16 --seed 2027 --updates 1200 --out-bin build/trial.bin
+build/release/drift_ai_bench --weights build/trial.bin --seed 2028 --seconds 60
+build/release/drift_ai_bench --seed 2028 --seconds 60
+```
+
+A sprint starts from the bundled driver or `--init-bin FILE`. It stops after four
+checks without improvement following critic warmup. The update count is a cap.
+A best update of 1 usually means the original driver won. Compare points,
+pickups, gates and impacts against the bundled driver before keeping a trial.
+
+For a fixed number of training updates, use the efficient schedule.
+
 ```sh
 build/release/drift_ai_train --efficient --init-pretrained --seed 2027 --updates 600 --out-bin build/driver.bin
 ```
@@ -129,8 +144,10 @@ build/release/drift_ai_train --efficient --init-pretrained --seed 2027 --updates
 The [efficient PPO preset](docs/neural-engine-research.md) uses the Neural Engine for
 one in four actor batches when supported. Use `--efficient --metal-only` for maximum
 measured throughput or omit both flags to keep the original two-epoch schedule.
-Training and evaluation share one tower per seed. Change `--seed` between runs to
-vary the walls, or use `--classic-layout` to reproduce the fixed training geometry.
+By default, training and evaluation share one tower. With `--layouts 16`, the
+same batch trains on 16 towers, rotating cars between them at episode resets.
+Checkpoints still use the first tower. Use `--classic-layout` on its own to
+reproduce the fixed training geometry.
 The [wall generation notes](docs/training-wall-research.md) cover route and collision checks.
 
 ## Verification and tools

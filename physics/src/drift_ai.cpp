@@ -1073,8 +1073,19 @@ inline float dot_f32(const float* a, const float* b, std::size_t n) noexcept {
     for (; j < n; ++j) acc += a[j] * b[j];
     return acc;
 #else
-    float acc = 0.0f;
-    for (std::size_t j = 0; j < n; ++j) acc += a[j] * b[j];
+    // Independent accumulators let the portable compiler vectorize without
+    // fast-math. A fixed pairwise reduction avoids a 384-term rounding chain.
+    constexpr std::size_t lanes = 32;
+    std::array<float, lanes> partial{};
+    std::size_t j = 0;
+    for (; j + lanes <= n; j += lanes) {
+        for (std::size_t k = 0; k < lanes; ++k) partial[k] += a[j + k] * b[j + k];
+    }
+    for (std::size_t step = 1; step < lanes; step *= 2) {
+        for (std::size_t k = 0; k < lanes; k += step * 2) partial[k] += partial[k + step];
+    }
+    float acc = partial[0];
+    for (; j < n; ++j) acc += a[j] * b[j];
     return acc;
 #endif
 }
@@ -1117,7 +1128,7 @@ inline void matvec_tanh(const float* w, const float* b, const float* x, float* y
     }
 #endif
     for (; i < rows; ++i) {
-        y[i] = std::tanh(b[i] + dot_f32(w + i * cols, x, cols));
+        y[i] = static_cast<float>(std::tanh(static_cast<double>(b[i] + dot_f32(w + i * cols, x, cols))));
     }
 }
 
@@ -1135,6 +1146,16 @@ void evaluate_policy_hidden2(const PolicyWeights& weights, std::span<const float
     const float* b2 = p;
 
     alignas(16) std::array<float, kAiHidden1> h1{};
+#ifndef DRIFT_AI_HAS_NEON
+    // Keep 16 significant bits on portable input. Tiny differences in camera
+    // math can otherwise flip a quantized gamepad command during a long replay.
+    std::array<float, kAiObsDim> input;
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        const auto bits = std::bit_cast<std::uint32_t>(obs[i]);
+        input[i] = std::bit_cast<float>((bits + 0x80u) & 0xffffff00u);
+    }
+    obs = input;
+#endif
     matvec_tanh(w1, b1, obs.data(), h1.data(), kAiHidden1, kAiObsDim);
     matvec_tanh(w2, b2, h1.data(), out_h2.data(), kAiHidden2, kAiHidden1);
 }

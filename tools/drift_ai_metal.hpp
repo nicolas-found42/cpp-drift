@@ -112,6 +112,7 @@ enum class MetalTrainMode : std::uint8_t {
 
 struct GpuSimInitConfig {
     std::shared_ptr<const ParkingTower> tower;
+    unsigned layouts{1};
     unsigned ane_every{};
     bool ane_optional{};
     DriverSetup setup{};

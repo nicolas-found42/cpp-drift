@@ -4693,6 +4693,11 @@ bool MetalTrainer::ane_enabled() const {
     return impl_ && impl_->ane.interval != 0;
 }
 
+static auto rollout_tower(const GpuSimInitConfig& cfg, unsigned index) {
+    // Spread training layouts across the seed space. Reserve adjacent seeds for evaluation.
+    return index == 0 ? cfg.tower : make_run_tower(cfg.seed + index * 0x9e3779b97f4a7c15ULL);
+}
+
 bool MetalTrainer::init_gpu_sim(const GpuSimInitConfig& sim_cfg) {
     if (!impl_ || impl_->mode == MetalTrainMode::FastSac || !impl_->p_ppo_gather_bf16) return false;
     @autoreleasepool {
@@ -4750,12 +4755,11 @@ bool MetalTrainer::init_gpu_sim(const GpuSimInitConfig& sim_cfg) {
             if (!sim_cfg.ane_optional) return false;
             std::fprintf(stderr, "Using the Metal actor for all rollout steps.\n");
         }
-        GpuTowerData tw_host{};
-        if (!fill_gpu_tower_data(tw_host, sim_cfg.tower)) {
-            std::fprintf(stderr, "GpuTowerData build failed (tower geometry exceeds GPU limits)\n");
+        if (!sim_cfg.layouts || sim_cfg.layouts > 64 || sim_cfg.n_envs < static_cast<int>(sim_cfg.layouts)) {
             return false;
         }
         fill_gpu_sim_config(impl_->sim_cfg_host, sim_cfg);
+        impl_->sim_cfg_host.layout_count = sim_cfg.layouts;
 
         impl_->sim_n_envs = std::max(1, sim_cfg.n_envs);
         impl_->sim_n_envs_pad = ((impl_->sim_n_envs + 63) / 64) * 64;
@@ -4768,8 +4772,16 @@ bool MetalTrainer::init_gpu_sim(const GpuSimInitConfig& sim_cfg) {
         const std::size_t obs_rows = ts + ne_pad;
 
         id<MTLDevice> dev = impl_->dev;
-        impl_->sim_tower = [dev newBufferWithLength:sizeof(GpuTowerData) options:MTLResourceStorageModeShared];
-        std::memcpy(impl_->sim_tower.contents, &tw_host, sizeof(GpuTowerData));
+        impl_->sim_tower = [dev newBufferWithLength:sim_cfg.layouts * sizeof(GpuTowerData)
+                                             options:MTLResourceStorageModeShared];
+        if (!impl_->sim_tower) return false;
+        auto* towers = static_cast<GpuTowerData*>(impl_->sim_tower.contents);
+        for (unsigned i = 0; i < sim_cfg.layouts; ++i) {
+            if (!fill_gpu_tower_data(towers[i], rollout_tower(sim_cfg, i))) {
+                std::fprintf(stderr, "Layout %u exceeds GPU geometry limits\n", i);
+                return false;
+            }
+        }
         impl_->sim_cfg = [dev newBufferWithLength:sizeof(GpuSimConfig) options:MTLResourceStorageModeShared];
         std::memcpy(impl_->sim_cfg.contents, &impl_->sim_cfg_host, sizeof(GpuSimConfig));
         impl_->sim_envs = [dev newBufferWithLength:ne * sizeof(GpuEnvState) options:MTLResourceStorageModeShared];
@@ -5361,6 +5373,7 @@ bool MetalTrainer::run_sim_parity_test() {
         scfg.use_plr = false;
         scfg.allow_jitter = false;
         scfg.tower = make_run_tower(42);
+        scfg.layouts = 2;
         scfg.seed = 42;
         if (!init_gpu_sim(scfg)) return false;
 
@@ -5375,7 +5388,7 @@ bool MetalTrainer::run_sim_parity_test() {
 
         const std::array<Garage, kEnvs> cpu_garages{
             make_garage(Level::TokyoB2, scfg.tower),
-            make_garage(Level::OpenDeck, scfg.tower),
+            make_garage(Level::OpenDeck, rollout_tower(scfg, 1)),
             make_garage(Level::TokyoB2, scfg.tower),
             make_garage(Level::TokyoB2, scfg.tower),
         };
@@ -5419,6 +5432,10 @@ bool MetalTrainer::run_sim_parity_test() {
         std::array<bool, kEnvs> cpu_tsync{};
 
         auto* gpu_envs = static_cast<GpuEnvState*>(impl_->sim_envs.contents);
+        // Verify the reset kernel assigned both layouts before installing the parity scenarios.
+        for (int e = 0; e < kEnvs; ++e) {
+            if (gpu_envs[e].layout_idx != static_cast<unsigned>(e / 2)) return false;
+        }
         std::memset(gpu_envs, 0, static_cast<std::size_t>(kEnvs) * sizeof(GpuEnvState));
 
         for (int e = 0; e < kEnvs; ++e) {
@@ -5428,6 +5445,7 @@ bool MetalTrainer::run_sim_parity_test() {
             const CarState& cs = cpu_sims[static_cast<std::size_t>(e)].state();
             const CameraView cv = cpu_cams[static_cast<std::size_t>(e)].view();
             GpuEnvState& ge = gpu_envs[e];
+            ge.layout_idx = e == 1 ? 1u : 0u;
             ge.pos_x = static_cast<float>(cs.pos.x);
             ge.pos_y = static_cast<float>(cs.pos.y);
             ge.yaw = static_cast<float>(cs.yaw);
@@ -5896,7 +5914,7 @@ bool MetalTrainer::run_sim_parity_test() {
                         (max_obs_err < 5e-3) && (max_priv_err < 5e-3) && (max_rew_err < 5e-3) &&
                         (max_pos_err < 1e-3) && (max_vel_err < 5e-3) && (max_yaw_err < 1e-3);
         std::printf(
-            "Metal 4 GPU Sim parity (4 scenarios x 32 steps / 256 ticks): "
+            "Metal 4 GPU Sim parity (2 layouts, 4 scenarios x 32 steps / 256 ticks): "
             "feistel=%s ramp=%s impact=%s | max_err=[pos=%.2em vel=%.2em/s yaw=%.2erad obs=%.2e priv=%.2e rew=%.2e] -> %s\n",
             perm_ok ? "ok" : "FAIL", saw_ramp_gpu ? "ok" : "FAIL", saw_impact_gpu ? "ok" : "FAIL",
             max_pos_err, max_vel_err, max_yaw_err, max_obs_err, max_priv_err, max_rew_err,

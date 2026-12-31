@@ -225,7 +225,7 @@ struct alignas(16) GpuSimConfig {
     float gamma;
     float gae_lambda;
     float plr_probs[7];
-    std::uint32_t pad_end0, pad_end1, pad_end2, pad_end3;
+    std::uint32_t layout_count, pad_end1, pad_end2, pad_end3;
 };
 
 struct alignas(16) GpuEnvState {
@@ -264,7 +264,7 @@ struct alignas(16) GpuEnvState {
     std::int32_t sc_turn_sign, sc_last_floor, sc_last_pillar_id, sc_flags;
     // sc_flags: bit0=drifting, bit1=near_pillar, bit2=scraping, bit3=circling,
     //           bit4=zigzagging, bit5=combo_lost_to_impact, bit6=has_track_pos
-    std::uint32_t sc_visited_mask, sc_trail_head, sc_trail_count, sc_pad0;
+    std::uint32_t sc_visited_mask, sc_trail_head, sc_trail_count, layout_idx;
     float sc_floor_cooldown[7];
     float sc_pad_cd;
 
@@ -473,7 +473,7 @@ struct GpuSimConfig {
     int max_steps;
     float jitter_pos, jitter_yaw, gamma, gae_lambda;
     float plr_probs[7];
-    uint pad_end0, pad_end1, pad_end2, pad_end3;
+    uint layout_count, pad_end1, pad_end2, pad_end3;
 };
 
 struct GpuEnvState {
@@ -507,7 +507,7 @@ struct GpuEnvState {
     float sc_trail_sample_timer;
     int sc_links, sc_floor_changes, sc_rapid_flips;
     int sc_turn_sign, sc_last_floor, sc_last_pillar_id, sc_flags;
-    uint sc_visited_mask, sc_trail_head, sc_trail_count, sc_pad0;
+    uint sc_visited_mask, sc_trail_head, sc_trail_count, layout_idx;
     float sc_floor_cooldown[7];
     float sc_pad_cd;
 
@@ -2381,7 +2381,7 @@ inline void reset_env_state_gpu(thread GpuEnvState& e, int lv, bool skidpad_stag
 R"MSL(
 kernel void gpu_sim_reset_all(device GpuEnvState* envs   [[buffer(0)]],
                               constant GpuSimConfig& cfg [[buffer(1)]],
-                              constant GpuTowerData& tw  [[buffer(2)]],
+                              constant GpuTowerData* towers  [[buffer(2)]],
                               constant uint4& p          [[buffer(3)]], // n_envs, seed_lo, seed_hi, skidpad
                               uint gid [[thread_position_in_grid]]) {
     if (gid >= p.x) return;
@@ -2391,10 +2391,13 @@ kernel void gpu_sim_reset_all(device GpuEnvState* envs   [[buffer(0)]],
     if (s1 == 0u) s1 = 0x12345678u;
     e.rng_s0 = s0;
     e.rng_s1 = s1;
+    // Group neighboring lanes on the same geometry, with all floors in each group.
+    uint scaled = gid * cfg.layout_count;
+    e.layout_idx = scaled / p.x;
     int lv = (cfg.train_mode == 0u || cfg.train_mode == 3u)
                  ? 0
-                 : min(int((gid * 7u) / max(p.x, 1u)), 6);
-    reset_env_state_gpu(e, lv, (p.w != 0u), cfg, tw);
+                 : min(int(((scaled % p.x) * 7u) / p.x), 6);
+    reset_env_state_gpu(e, lv, (p.w != 0u), cfg, towers[e.layout_idx]);
     envs[gid] = e;
 }
 
@@ -2993,7 +2996,7 @@ R"MSL(
 // ---------------- Kernel 1: 64-Thread-Per-Env Parallel Frustum Obs + Priv Extraction ----------------
 kernel void gpu_extract_obs_priv(device const GpuEnvState* envs  [[buffer(0)]],
                                  constant GpuSimConfig& cfg      [[buffer(1)]],
-                                 constant GpuTowerData& tw       [[buffer(2)]],
+                                 constant GpuTowerData* towers       [[buffer(2)]],
                                  device const float* obs_mean    [[buffer(3)]],
                                  device const float* obs_inv_s   [[buffer(4)]],
                                  device bfloat* out_obs_bf16     [[buffer(5)]],
@@ -3007,6 +3010,7 @@ kernel void gpu_extract_obs_priv(device const GpuEnvState* envs  [[buffer(0)]],
                                  uint tid  [[thread_index_in_threadgroup]]) {
     uint env_idx = tgid;
     if (env_idx >= cfg.n_envs) return;
+    constant GpuTowerData& tw = towers[envs[env_idx].layout_idx];
 
     threadgroup float tg_obs[256];
     threadgroup float tg_priv[64];
@@ -3049,7 +3053,7 @@ kernel void gpu_extract_obs_priv(device const GpuEnvState* envs  [[buffer(0)]],
 kernel void gpu_extract_trunc_obs_priv(device const GpuEnvState* trunc_envs [[buffer(0)]],
                                        device const uint* trunc_count       [[buffer(1)]],
                                        constant GpuSimConfig& cfg           [[buffer(2)]],
-                                       constant GpuTowerData& tw            [[buffer(3)]],
+                                       constant GpuTowerData* towers            [[buffer(3)]],
                                        device const float* obs_mean         [[buffer(4)]],
                                        device const float* obs_inv_s        [[buffer(5)]],
                                        device bfloat* out_crit_bf16         [[buffer(6)]],
@@ -3070,6 +3074,8 @@ kernel void gpu_extract_trunc_obs_priv(device const GpuEnvState* trunc_envs [[bu
     threadgroup float tg_ramp_col[48];
     threadgroup uint  tg_pil_vis[48];
 
+    // A compacted timeout belongs to the outgoing episode, even after auto-reset.
+    constant GpuTowerData& tw = towers[trunc_envs[tgid].layout_idx];
     compute_obs_priv_tg(trunc_envs[tgid], cfg, tw, grip_tex, tg_obs, tg_priv, tg_lo_d, tg_pil_d,
                         tg_col_u, tg_ramp_col, tg_pil_vis, tid);
 
@@ -3084,7 +3090,7 @@ kernel void gpu_extract_trunc_obs_priv(device const GpuEnvState* trunc_envs [[bu
 // ---------------- Kernel 2: Sample Action + Shaper + 8x240Hz RX-7 Step + Camera + Reward + Reset ----------------
 kernel void gpu_step_envs(device GpuEnvState* envs          [[buffer(0)]],
                           constant GpuSimConfig& cfg        [[buffer(1)]],
-                          constant GpuTowerData& tw         [[buffer(2)]],
+                          constant GpuTowerData* towers         [[buffer(2)]],
                           device const float* actor_z3      [[buffer(3)]], // [N_pad * 64]
                           device const float* actor_b3      [[buffer(4)]], // [64]
                           device const float* log_std_buf   [[buffer(5)]], // [5]
@@ -3105,6 +3111,7 @@ kernel void gpu_step_envs(device GpuEnvState* envs          [[buffer(0)]],
     if (env_idx >= cfg.n_envs) return;
 
     GpuEnvState e = envs[env_idx];
+    constant GpuTowerData& tw = towers[e.layout_idx];
     device GpuTrailRing& trail = trails[env_idx];
     uint s0 = e.rng_s0, s1 = e.rng_s1;
     uint step_idx = rt.step_t * cfg.n_envs + env_idx;
@@ -3574,7 +3581,8 @@ kernel void gpu_step_envs(device GpuEnvState* envs          [[buffer(0)]],
     e.rng_s0 = s0; e.rng_s1 = s1;
     if (rt.disable_auto_reset == 0u && (terminated || truncated)) {
         int nlv = pick_level_gpu(cfg, env_idx, e.rng_s0, e.rng_s1);
-        reset_env_state_gpu(e, nlv, (cfg.skidpad_stage != 0u), cfg, tw);
+        if (++e.layout_idx == cfg.layout_count) e.layout_idx = 0u;
+        reset_env_state_gpu(e, nlv, (cfg.skidpad_stage != 0u), cfg, towers[e.layout_idx]);
     }
     envs[env_idx] = e;
 }

@@ -1212,6 +1212,8 @@ class HudState:
         }
         self.plr = [1.0 / 7.0] * 7
         self.phase = "ppo"
+        self.best_step = 0
+        self.stopped_early = False
 
         self.courses: list[dict[str, Any]] = []
         self.eval_history: list[tuple[int, float]] = []  # real (update_step, mean_60s_score)
@@ -1444,7 +1446,10 @@ class HudState:
             self.phase = str(rec.get("phase", self.phase))
             self.wall_s = float(rec.get("wall_s", self.wall_s))
             step = int(rec.get("step", self.upd))
-            if self.phase == "es_polish":
+            if self.phase == "final":
+                self.best_step = int(rec.get("best_step", 0))
+                self.stopped_early = bool(rec.get("stopped_early", False))
+            if self.phase in ("es_polish", "final"):
                 self.upd = step
                 self.total_updates = max(1, int(rec.get("total", self.total_updates)))
             courses = list(rec.get("courses", []))
@@ -4042,6 +4047,10 @@ def compose_screen(st: HudState, cols: int, rows: int) -> ScreenBuffer:
             f"Training {n_env} cars live · {st.sps/1000.0:.0f}k ticks/s · "
             f"Score accuracy {ev_s} · Exploration {sig_s} · Batch {st.mean_kmh_batch:.0f} km/h ({st.zz_flips_batch} flips)"
         )
+        if st.phase == "final":
+            sub_line = f"{n_env} cars · {st.upd} updates · Elapsed {fmt_hms(st.wall_s)}"
+            if st.best_step:
+                sub_line += f" · Best checkpoint at update {st.best_step}"
         buf.text(2, 1, sub_line, C_GRAY, BG_PANEL, max_w=cols - 4)
     else:
         buf.text(2, 1, "An AI driving a simulated Mazda RX-7 through a 7-floor Tokyo parking garage.", C_GRAY, BG_PANEL, max_w=cols - 4)
@@ -4049,6 +4058,8 @@ def compose_screen(st: HudState, cols: int, rows: int) -> ScreenBuffer:
     # Top-right: Replay OR Live progress (never both!)
     if st.mode == "LIVE":
         phase_name = "Live training (polish)" if st.phase == "es_polish" else "Live training"
+        if st.phase == "final":
+            phase_name = "Stopped early" if st.stopped_early else "Training complete"
         pct = clamp(st.upd / max(1, st.total_updates), 0.0, 1.0)
         prog_txt = f"{phase_name}  {st.upd}/{st.total_updates}  "
         end_txt = f"  {int(round(pct * 100)):3d}%"
