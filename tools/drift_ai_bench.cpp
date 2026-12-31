@@ -434,7 +434,8 @@ int main(int argc, char** argv) {
         loaded = std::make_unique<PolicyWeights>();
         std::ifstream file(weights_path, std::ios::binary);
         auto& values = loaded->data;
-        if (!file.read(reinterpret_cast<char*>(values.data()), sizeof(float) * values.size()) ||
+        const auto bytes = static_cast<std::streamsize>(values.size() * sizeof(float));
+        if (!file.read(reinterpret_cast<char*>(values.data()), bytes) ||
             file.peek() != std::char_traits<char>::eof() ||
             !std::all_of(values.begin(), values.end(), [](float v) { return std::isfinite(v); })) {
             std::fprintf(stderr, "Invalid policy file %s\n", weights_path);
