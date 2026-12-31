@@ -3547,7 +3547,7 @@ bool MetalTrainer::save_ppo_state(const std::string& path, const PolicyWeights& 
     std::ofstream out(path, std::ios::binary);
     if (!out) return false;
     const std::uint64_t magic = 0x54534F5049415244ULL;
-    const std::uint32_t ver = 1u;
+    const std::uint32_t ver = 2u;
     const std::uint32_t c_in = static_cast<std::uint32_t>(impl_->ppo_c.in_dim);
     out.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
     out.write(reinterpret_cast<const char*>(&ver), sizeof(ver));
@@ -3556,6 +3556,9 @@ bool MetalTrainer::save_ppo_state(const std::string& path, const PolicyWeights& 
               static_cast<std::streamsize>(w.data.size() * sizeof(float)));
     out.write(reinterpret_cast<const char*>(log_std.data()),
               static_cast<std::streamsize>(log_std.size() * sizeof(float)));
+    const std::streamsize n_obs = static_cast<std::streamsize>(kObsDim * sizeof(float));
+    out.write(reinterpret_cast<const char*>(impl_->obs_mean.contents), n_obs);
+    out.write(reinterpret_cast<const char*>(impl_->obs_inv_std.contents), n_obs);
     const std::int32_t c_step = impl_->ppo_c.adam_step;
     out.write(reinterpret_cast<const char*>(&c_step), sizeof(c_step));
     const ParamTensor* c_params[8] = {&impl_->ppo_c.w1, &impl_->ppo_c.g1, &impl_->ppo_c.n1,
@@ -3571,7 +3574,9 @@ bool MetalTrainer::save_ppo_state(const std::string& path, const PolicyWeights& 
 }
 
 bool MetalTrainer::load_ppo_state(const std::string& path, PolicyWeights& w,
-                                  std::array<float, kContActs>& log_std) {
+                                  std::array<float, kContActs>& log_std,
+                                  float* out_obs_mean_256,
+                                  float* out_obs_inv_std_256) {
     if (!impl_) return false;
     std::ifstream in(path, std::ios::binary);
     if (!in) return false;
@@ -3580,7 +3585,7 @@ bool MetalTrainer::load_ppo_state(const std::string& path, PolicyWeights& w,
     in.read(reinterpret_cast<char*>(&magic), sizeof(magic));
     in.read(reinterpret_cast<char*>(&ver), sizeof(ver));
     in.read(reinterpret_cast<char*>(&c_in), sizeof(c_in));
-    if (!in || magic != 0x54534F5049415244ULL || ver != 1u ||
+    if (!in || magic != 0x54534F5049415244ULL || ver != 2u ||
         c_in != static_cast<std::uint32_t>(impl_->ppo_c.in_dim)) {
         return false;
     }
@@ -3594,23 +3599,50 @@ bool MetalTrainer::load_ppo_state(const std::string& path, PolicyWeights& w,
         if (!std::isfinite(v)) return false;
         v = std::clamp(v, -3.0f, -0.15f);
     }
+    std::array<float, kObsDim> obs_m{};
+    std::array<float, kObsDim> obs_is{};
+    const std::streamsize n_obs = static_cast<std::streamsize>(kObsDim * sizeof(float));
+    in.read(reinterpret_cast<char*>(obs_m.data()), n_obs);
+    in.read(reinterpret_cast<char*>(obs_is.data()), n_obs);
+    if (!in) return false;
+    for (std::size_t i = 0; i < kObsDim; ++i) {
+        if (!std::isfinite(obs_m[i]) || !std::isfinite(obs_is[i]) || !(obs_is[i] > 0.0f)) {
+            return false;
+        }
+    }
     std::int32_t c_step = 0;
     in.read(reinterpret_cast<char*>(&c_step), sizeof(c_step));
     if (!in || c_step < 0) return false;
     ParamTensor* c_params[8] = {&impl_->ppo_c.w1, &impl_->ppo_c.g1, &impl_->ppo_c.n1,
                                 &impl_->ppo_c.w2, &impl_->ppo_c.g2, &impl_->ppo_c.n2,
                                 &impl_->ppo_c.w3, &impl_->ppo_c.b3};
+    std::vector<float> tmp_f, tmp_m, tmp_v;
     for (ParamTensor* pt : c_params) {
         const std::streamsize nb = static_cast<std::streamsize>(pt->count * sizeof(float));
-        in.read(reinterpret_cast<char*>(pt->f32.contents), nb);
-        in.read(reinterpret_cast<char*>(pt->m.contents), nb);
-        in.read(reinterpret_cast<char*>(pt->v.contents), nb);
+        tmp_f.resize(pt->count);
+        tmp_m.resize(pt->count);
+        tmp_v.resize(pt->count);
+        in.read(reinterpret_cast<char*>(tmp_f.data()), nb);
+        in.read(reinterpret_cast<char*>(tmp_m.data()), nb);
+        in.read(reinterpret_cast<char*>(tmp_v.data()), nb);
         if (!in) return false;
+        for (std::size_t i = 0; i < pt->count; ++i) {
+            if (!std::isfinite(tmp_f[i]) || !std::isfinite(tmp_m[i]) || !std::isfinite(tmp_v[i])) {
+                return false;
+            }
+        }
+        std::memcpy(pt->f32.contents, tmp_f.data(), static_cast<std::size_t>(nb));
+        std::memcpy(pt->m.contents, tmp_m.data(), static_cast<std::size_t>(nb));
+        std::memcpy(pt->v.contents, tmp_v.data(), static_cast<std::size_t>(nb));
         pt->sync_bf16();
     }
+    if (in.peek() != std::char_traits<char>::eof()) return false;
     impl_->ppo_c.adam_step = c_step;
+    upload_obs_norm(obs_m.data(), obs_is.data());
+    if (out_obs_mean_256) std::memcpy(out_obs_mean_256, obs_m.data(), static_cast<std::size_t>(n_obs));
+    if (out_obs_inv_std_256) std::memcpy(out_obs_inv_std_256, obs_is.data(), static_cast<std::size_t>(n_obs));
     upload_actor(w, log_std);
-    return in.peek() == std::char_traits<char>::eof();
+    return true;
 }
 
 void MetalTrainer::reset_actor_optimizer() {

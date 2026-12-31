@@ -3375,6 +3375,15 @@ int drift_main(int argc, char** argv) {
         std::fprintf(stderr, "--sprint, --efficient, --metal-only and --ane require Metal GPU-Sim PPO, --ane requires 2048 envs\n");
         return 1;
     }
+    if ((!cfg.load_state.empty() || !cfg.save_state.empty()) &&
+        (!want_gpu_sim || effective_algo != TrainAlgo::Ppo || cfg.sym_distill || cfg.es_polish)) {
+        std::fprintf(stderr, "--save-state and --load-state require Metal GPU-Sim PPO\n");
+        return 1;
+    }
+    if (!cfg.load_state.empty() && (cfg.init_pretrained || !cfg.init_bin.empty())) {
+        std::fprintf(stderr, "--load-state cannot be combined with --init-bin or --init-pretrained\n");
+        return 1;
+    }
     const int hw_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
     // GPU simulation leaves the host pool available for parallel evaluation.
     const int default_threads =
@@ -4285,15 +4294,25 @@ int drift_main(int argc, char** argv) {
 
             SymObsNorm obs_norm{};
             const bool allow_obs_norm = cfg.use_obs_norm && !warm_start;
+            bool fold_obs_norm = allow_obs_norm;
             gpu.upload_obs_norm(obs_norm.mean_f.data(), obs_norm.inv_std_f.data());
             if (!cfg.load_state.empty()) {
-                if (!gpu.load_ppo_state(cfg.load_state, actor.w, actor.log_std)) {
+                if (!gpu.load_ppo_state(cfg.load_state, actor.w, actor.log_std,
+                                        obs_norm.mean_f.data(), obs_norm.inv_std_f.data())) {
                     std::fprintf(stderr, "failed to load PPO state: %s\n", cfg.load_state.c_str());
+                    stop_evaluator();
                     return 1;
                 }
-                std::printf("  [Loaded PPO state from %s | sig=%.2f/%.2f/%.2f]\n",
+                for (std::size_t i = 0; i < kAiObsDim; ++i) {
+                    if (obs_norm.mean_f[i] != 0.0f || obs_norm.inv_std_f[i] != 1.0f) {
+                        fold_obs_norm = true;
+                        break;
+                    }
+                }
+                std::printf("  [Loaded PPO state from %s | sig=%.2f/%.2f/%.2f | fold_norm=%s]\n",
                             cfg.load_state.c_str(), std::exp(actor.log_std[0]),
-                            std::exp(actor.log_std[1]), std::exp(actor.log_std[2]));
+                            std::exp(actor.log_std[1]), std::exp(actor.log_std[2]),
+                            fold_obs_norm ? "on" : "off");
             } else {
                 gpu.upload_actor(actor.w, actor.log_std);
             }
@@ -4553,7 +4572,7 @@ int drift_main(int argc, char** argv) {
                         (upd + 1) % cfg.eval_every == 0 || upd + 1 == cfg.updates)) {
                         gpu.download_actor(actor.w, actor.log_std);
                         const PolicyWeights folded =
-                            allow_obs_norm ? obs_norm.fold_into_weights(actor.w) : actor.w;
+                            fold_obs_norm ? obs_norm.fold_into_weights(actor.w) : actor.w;
                         char pbuf[260];
                         std::snprintf(
                             pbuf, sizeof(pbuf),
@@ -4942,7 +4961,7 @@ int drift_main(int argc, char** argv) {
                     if (!in_skidpad_stage &&
                         (upd == skidpad_upds || (upd + 1) % cfg.eval_every == 0 || upd + 1 == cfg.updates)) {
                         const PolicyWeights folded =
-                            allow_obs_norm ? obs_norm.fold_into_weights(actor.w) : actor.w;
+                            fold_obs_norm ? obs_norm.fold_into_weights(actor.w) : actor.w;
                         char pbuf[220];
                         std::snprintf(
                             pbuf, sizeof(pbuf),
@@ -5534,7 +5553,7 @@ int drift_main(int argc, char** argv) {
                     if (!in_skidpad_stage &&
                         (upd == skidpad_upds || (upd + 1) % cfg.eval_every == 0 || upd + 1 == cfg.updates)) {
                         const PolicyWeights folded =
-                            allow_obs_norm ? obs_norm.fold_into_weights(actor.w) : actor.w;
+                            fold_obs_norm ? obs_norm.fold_into_weights(actor.w) : actor.w;
                         char pbuf[260];
                         std::snprintf(
                             pbuf, sizeof(pbuf),
@@ -5553,7 +5572,7 @@ int drift_main(int argc, char** argv) {
             // Cleanly stop async evaluator and print final deterministic 30s & 60s reports!
             stop_evaluator();
 
-            PolicyWeights final_last = allow_obs_norm ? obs_norm.fold_into_weights(actor.w) : actor.w;
+            PolicyWeights final_last = fold_obs_norm ? obs_norm.fold_into_weights(actor.w) : actor.w;
             if (!cfg.out_bin.empty()) {
                 write_weights_bin(cfg.out_bin + ".last", final_last);
             }

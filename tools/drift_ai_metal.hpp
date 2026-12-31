@@ -188,7 +188,9 @@ public:
     bool save_ppo_state(const std::string& path, const PolicyWeights& w,
                         const std::array<float, kContActs>& log_std) const;
     bool load_ppo_state(const std::string& path, PolicyWeights& w,
-                        std::array<float, kContActs>& log_std);
+                        std::array<float, kContActs>& log_std,
+                        float* out_obs_mean_256 = nullptr,
+                        float* out_obs_inv_std_256 = nullptr);
     void sync_infer_weights();  // race-free snapshot of actor weights for async infer_q
     void reset_actor_optimizer();
     void reset_critics(std::uint64_t seed);
