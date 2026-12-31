@@ -27,8 +27,9 @@ std::uint8_t floor_bit(int floor_index) noexcept {
 }
 
 double max_multiplier_for(const DriftScore& sc) noexcept {
+    const int tower_boost = std::max(sc.floor_changes, sc.floors_cleared);
     return std::min(kMaxTowerMultiplier,
-                    5.0 + kFloorMultiplierBoost * static_cast<double>(sc.floor_changes));
+                    5.0 + kFloorMultiplierBoost * static_cast<double>(tower_boost));
 }
 
 void reset_combo_fields(DriftScore& sc) noexcept {
@@ -37,7 +38,7 @@ void reset_combo_fields(DriftScore& sc) noexcept {
     sc.drift_time = 0.0;
     sc.idle_time = 0.0;
     sc.links = 0;
-    sc.floor_changes = 0;
+    sc.floor_changes = sc.floors_cleared;
     sc.visited_floors_mask = 0;
     sc.circling = false;
     sc.zigzagging = false;
@@ -47,15 +48,119 @@ void reset_combo_fields(DriftScore& sc) noexcept {
     sc.turn_sign = 0;
 }
 
+std::uint32_t pickup_hash32(std::uint32_t x) noexcept {
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+bool pickup_point_clear(const Garage& g, Vec2 p, double obs_clearance,
+                        double wall_clearance) noexcept {
+    if (g.connected_tower && std::abs(p.x) > kRampInnerEdgeX - 3.5) return false;
+    for (const Wall& w : g.walls) {
+        if (dot(w.normal, p) - w.offset < wall_clearance) return false;
+    }
+    const double r2 = obs_clearance * obs_clearance;
+    for (const Obstacle& ob : g.obstacles) {
+        const Vec2 d = p - ob.box.center;
+        double lx = d.x;
+        double ly = d.y;
+        if (ob.box.angle != 0.0) {
+            const double c = std::cos(ob.box.angle);
+            const double s = std::sin(ob.box.angle);
+            lx = c * d.x + s * d.y;
+            ly = -s * d.x + c * d.y;
+        }
+        const double qx = std::max(std::abs(lx) - ob.box.half.x, 0.0);
+        const double qy = std::max(std::abs(ly) - ob.box.half.y, 0.0);
+        if (qx * qx + qy * qy < r2) return false;
+    }
+    return true;
+}
+
 }  // namespace
 
+std::size_t generate_floor_pickups(const Garage& g, std::uint64_t seed, int floor_index,
+                                   std::uint32_t visit_nonce, Vec2 avoid_pos,
+                                   std::span<FloorPickup, kFloorPickupCount> out) noexcept {
+    for (FloorPickup& pk : out) pk = FloorPickup{};
+    if (!g.connected_tower) return 0u;
+
+    const std::uint32_t seed_lo =
+        static_cast<std::uint32_t>(seed ^ (seed >> 32u));
+    const std::uint32_t fl_u = static_cast<std::uint32_t>(std::max(floor_index, 0));
+    constexpr double kObsClear = 2.8;
+    constexpr double kWallClear = 3.2;
+    constexpr double kAvoidMinSq = 8.5 * 8.5;
+    constexpr double kPairMinSq = 18.0 * 18.0;
+
+    std::size_t placed = 0u;
+    for (std::size_t q = 0u; q < kFloorPickupCount; ++q) {
+        const double sx = ((q & 1u) != 0u) ? 1.0 : -1.0;
+        const double sy = ((q & 2u) != 0u) ? 1.0 : -1.0;
+        bool ok = false;
+        Vec2 chosen{};
+
+        for (std::uint32_t attempt = 0u; attempt < 48u; ++attempt) {
+            const std::uint32_t key =
+                seed_lo ^ (fl_u * 0x9e3779b1u) ^ (visit_nonce * 0x85ebca6bu) ^
+                (static_cast<std::uint32_t>(q) * 0xc2b2ae35u) ^ (attempt * 0x27d4eb2fu);
+            const std::uint32_t h0 = pickup_hash32(key);
+            const std::uint32_t h1 = pickup_hash32(h0 ^ 0x165667b1u);
+            const double u = static_cast<double>(h0 & 0xFFFFu) * (1.0 / 65536.0);
+            const double v = static_cast<double>(h1 & 0xFFFFu) * (1.0 / 65536.0);
+            const Vec2 cand{sx * (4.0 + u * 31.0), sy * (4.0 + v * 33.0)};
+            if (length_sq(cand - avoid_pos) < kAvoidMinSq) continue;
+            if (visit_nonce == 0u && length_sq(cand - g.spawn_pos) < kAvoidMinSq) continue;
+            bool spaced = true;
+            for (std::size_t k = 0u; k < placed; ++k) {
+                if (length_sq(cand - out[k].pos) < kPairMinSq) {
+                    spaced = false;
+                    break;
+                }
+            }
+            if (!spaced) continue;
+            if (!pickup_point_clear(g, cand, kObsClear, kWallClear)) continue;
+            chosen = cand;
+            ok = true;
+            break;
+        }
+
+        if (!ok) {
+            // Deterministic fallback sweep across the quadrant if all 48 hash samples collided.
+            for (int ix = 0; ix < 16 && !ok; ++ix) {
+                for (int iy = 0; iy < 16 && !ok; ++iy) {
+                    const Vec2 cand{sx * (5.0 + static_cast<double>(ix) * 2.0),
+                                    sy * (5.0 + static_cast<double>(iy) * 2.0)};
+                    if (length_sq(cand - avoid_pos) < 5.0 * 5.0) continue;
+                    if (!pickup_point_clear(g, cand, kObsClear, kWallClear)) continue;
+                    chosen = cand;
+                    ok = true;
+                }
+            }
+        }
+
+        if (ok) {
+            out[placed++] = FloorPickup{chosen, false};
+        }
+    }
+    return placed;
+}
+
 void update_drift_score(DriftScore& sc, const CarState& s, double dt, bool impact, double pillar_gap,
-                        bool contact, int pillar_id) noexcept {
+                        bool contact, int pillar_id, bool pickup_gated) noexcept {
     const double beta = body_slip_angle(s);
     const double beta_deg = std::abs(beta) * 180.0 / kPi;
     const double speed = length(s.vel);
     sc.angle_deg = (speed > 1.0 && s.gear > 0 && beta_deg < 135.0) ? beta_deg : 0.0;
+    sc.crashed = impact;
     sc.combo_lost_to_impact = false;
+    sc.pickup_collected_this_tick = false;
+    sc.gate_banked_this_tick = false;
+    sc.early_ramp_penalty = false;
 
     // ---- Track spatial path (synthetic constant-CarState tests advance virtually along vel) ----
     if (!sc.has_track_pos) {
@@ -95,27 +200,54 @@ void update_drift_score(DriftScore& sc, const CarState& s, double dt, bool impac
         if (prev_floor >= 0 && prev_floor < static_cast<int>(sc.floor_cooldown.size())) {
             sc.floor_cooldown[static_cast<std::size_t>(prev_floor)] = kFloorBonusCooldown;
         }
-        const bool real_chain = sc.combo >= 100.0 || sc.drift_time >= kFloorChainMinDriftTime;
-        if (!impact && real_chain && clean_climb) {
-            if (sc.visited_floors_mask == 0u) {
-                sc.visited_floors_mask = floor_bit(prev_floor);
+        if (pickup_gated) {
+            // Pickup-gated floor progression:
+            //   - All floor pickups collected (`gate_open`): the gate to the next floor banks the
+            //     running combo + floor-clear bonus permanently into `sc.total` and increments
+            //     `floors_cleared`.
+            //   - Otherwise: premature ramp transition receives zero floor bonus and no bank.
+            if (!impact && sc.gate_open && clean_climb) {
+                const double mult = std::max(sc.multiplier, 1.0);
+                const double chain_scale =
+                    1.0 + 0.25 * static_cast<double>(std::min(sc.floors_cleared, 6));
+                const double gate_bonus = kFloorClearGateBonus * mult * chain_scale;
+                const double banked = sc.combo + gate_bonus;
+                sc.total += banked;
+                sc.best_combo = std::max(sc.best_combo, banked);
+                sc.last_gate_bank = banked;
+                sc.gate_banked_this_tick = true;
+                ++sc.floors_cleared;
+                sc.visited_floors_mask |= floor_bit(s.floor_index);
+                if (s.floor_index >= 0 && s.floor_index < static_cast<int>(sc.floor_cooldown.size())) {
+                    sc.floor_cooldown[static_cast<std::size_t>(s.floor_index)] = kFloorBonusCooldown;
+                }
+                reset_combo_fields(sc);
+                sc.floor_changes = sc.floors_cleared;
+                sc.visited_floors_mask = floor_bit(s.floor_index);
             }
-            const std::uint8_t dest_bit = floor_bit(s.floor_index);
-            const bool off_cooldown =
-                s.floor_index >= 0 && s.floor_index < static_cast<int>(sc.floor_cooldown.size()) &&
-                sc.floor_cooldown[static_cast<std::size_t>(s.floor_index)] <= 0.0;
-            const bool is_new_floor = (sc.visited_floors_mask & dest_bit) == 0u && off_cooldown;
-            if (is_new_floor) {
-                sc.visited_floors_mask |= dest_bit;
-                sc.floor_cooldown[static_cast<std::size_t>(s.floor_index)] = kFloorBonusCooldown;
-                ++sc.floor_changes;
-                sc.drift_time += 2.5;
-                sc.multiplier = std::min(max_multiplier_for(sc),
-                                         1.0 + 0.5 * std::floor(sc.drift_time / 2.0));
-                const double chain_scale = 1.0 + 0.5 * static_cast<double>(sc.floor_changes - 1);
-                sc.combo += kFloorChangeBonus * sc.multiplier * chain_scale;
+        } else {
+            const bool real_chain = sc.combo >= 100.0 || sc.drift_time >= kFloorChainMinDriftTime;
+            if (!impact && real_chain && clean_climb) {
+                if (sc.visited_floors_mask == 0u) {
+                    sc.visited_floors_mask = floor_bit(prev_floor);
+                }
+                const std::uint8_t dest_bit = floor_bit(s.floor_index);
+                const bool off_cooldown =
+                    s.floor_index >= 0 && s.floor_index < static_cast<int>(sc.floor_cooldown.size()) &&
+                    sc.floor_cooldown[static_cast<std::size_t>(s.floor_index)] <= 0.0;
+                const bool is_new_floor = (sc.visited_floors_mask & dest_bit) == 0u && off_cooldown;
+                if (is_new_floor) {
+                    sc.visited_floors_mask |= dest_bit;
+                    sc.floor_cooldown[static_cast<std::size_t>(s.floor_index)] = kFloorBonusCooldown;
+                    ++sc.floor_changes;
+                    sc.drift_time += 2.5;
+                    sc.multiplier = std::min(max_multiplier_for(sc),
+                                             1.0 + 0.5 * std::floor(sc.drift_time / 2.0));
+                    const double chain_scale = 1.0 + 0.5 * static_cast<double>(sc.floor_changes - 1);
+                    sc.combo += kFloorChangeBonus * sc.multiplier * chain_scale;
+                }
+                sc.idle_time = 0.0;
             }
-            sc.idle_time = 0.0;
         }
     }
 
@@ -329,7 +461,7 @@ void update_drift_score(DriftScore& sc, const CarState& s, double dt, bool impac
         sc.drift_time = 0.0;
         sc.multiplier = 1.0;
         sc.links = 0;
-        sc.floor_changes = 0;
+        sc.floor_changes = sc.floors_cleared;
         sc.visited_floors_mask = 0;
     }
 }
@@ -433,6 +565,32 @@ Contact Simulation::probe_contact(const OBB& box, int floor_idx, int ramp_idx) c
     return deepest_contact(floor_layout(floor_idx), box);
 }
 
+void Simulation::spawn_floor_pickups(int floor_idx, Vec2 avoid_pos) noexcept {
+    const Garage& layout = floor_layout(floor_idx);
+    pickup_count_ = generate_floor_pickups(layout, pickup_seed_, floor_idx, pickup_visit_nonce_++,
+                                           avoid_pos, pickups_);
+    score_.pickups_collected = 0;
+    score_.gate_open = false;
+}
+
+void Simulation::set_pickup_seed(std::uint64_t seed) noexcept {
+    pickup_seed_ = seed;
+    pickup_visit_nonce_ = 0u;
+    spawn_floor_pickups(current_.floor_index, current_.pos);
+}
+
+void Simulation::set_pickups(std::span<const FloorPickup> list) noexcept {
+    pickup_count_ = std::min(list.size(), kFloorPickupCount);
+    int collected = 0;
+    for (std::size_t i = 0u; i < pickup_count_; ++i) {
+        pickups_[i] = list[i];
+        if (pickups_[i].collected) ++collected;
+    }
+    for (std::size_t i = pickup_count_; i < kFloorPickupCount; ++i) pickups_[i] = FloorPickup{};
+    score_.pickups_collected = collected;
+    score_.gate_open = (pickup_count_ > 0u && collected >= static_cast<int>(pickup_count_));
+}
+
 void Simulation::reset() {
     current_ = make_rest_state(params_, garage_.spawn_pos, garage_.spawn_yaw);
     current_.floor_index = garage_.floor_index;
@@ -444,6 +602,8 @@ void Simulation::reset() {
     score_.last_floor = current_.floor_index;
     last_impact_ = 0.0;
     ticks_ = 0;
+    pickup_visit_nonce_ = 0u;
+    spawn_floor_pickups(current_.floor_index, current_.pos);
 }
 
 void Simulation::set_state(const CarState& s) noexcept {
@@ -478,6 +638,9 @@ void Simulation::set_floor(int floor_index, int ramp_index) noexcept {
     sync_surface(current_);
     previous_ = current_;
     score_.last_floor = current_.floor_index;
+    if (current_.ramp_index < 0) {
+        spawn_floor_pickups(current_.floor_index, current_.pos);
+    }
 }
 
 Simulation::Contacts Simulation::resolve_contacts(CarState& s,
@@ -589,6 +752,8 @@ void Simulation::step_dt(const ControlInput& raw, double dt) {
     sync_surface(next);
 
     last_impact_ = contacts.max_impulse;
+    const int prev_floor = current_.floor_index;
+    const int prev_ramp = current_.ramp_index;
     current_ = next;
     const Garage& post_g = floor_layout(current_.floor_index);
     const bool combo_crash = contacts.max_speed > post_g.combo_crash_speed;
@@ -597,7 +762,58 @@ void Simulation::step_dt(const ControlInput& raw, double dt) {
         length_sq(current_.vel) > 4.5 * 4.5) {
         pc = pillar_clearance_info(post_g, box_at(current_.pos, current_.yaw), kPillarClipGap);
     }
-    update_drift_score(score_, current_, dt, combo_crash, pc.gap, contacts.touched, pc.pillar_id);
+    update_drift_score(score_, current_, dt, combo_crash, pc.gap, contacts.touched, pc.pillar_id,
+                       pickup_count_ > 0u);
+
+    // Penalize entering a connecting ramp before all collectibles on the current floor are cleared.
+    if (prev_ramp < 0 && current_.ramp_index >= 0 && pickup_count_ > 0u && !score_.gate_open) {
+        score_.early_ramp_penalty = true;
+        ++score_.early_ramp_entries;
+        if (!combo_crash && score_.combo > 0.0) {
+            score_.combo *= kEarlyRampComboKeep;
+            score_.drift_time *= kEarlyRampComboKeep;
+            score_.multiplier =
+                std::min(max_multiplier_for(score_), 1.0 + 0.5 * std::floor(score_.drift_time / 2.0));
+        }
+    }
+
+    // Spawn a fresh wave of random pickups upon arriving on a different floor deck.
+    if (current_.ramp_index < 0 && current_.floor_index != prev_floor && garage_.connected_tower) {
+        spawn_floor_pickups(current_.floor_index, current_.pos);
+    }
+
+    // Collect floor pickups when driving/drifting within capture radius on the active floor deck.
+    if (!combo_crash && current_.ramp_index < 0 && pickup_count_ > 0u) {
+        constexpr double kPickupRadiusSq = kPickupRadius * kPickupRadius;
+        for (std::size_t i = 0u; i < pickup_count_; ++i) {
+            FloorPickup& pk = pickups_[i];
+            if (pk.collected) continue;
+            if (length_sq(current_.pos - pk.pos) <= kPickupRadiusSq) {
+                pk.collected = true;
+                ++score_.pickups_collected;
+                ++score_.total_pickups_collected;
+                score_.pickup_collected_this_tick = true;
+                const double mult = std::max(score_.multiplier, 1.0);
+                const double drift_scale = score_.drifting ? 1.5 : 1.0;
+                const double pts = kPickupBasePoints * mult * drift_scale;
+                score_.combo += pts;
+                score_.last_pickup_pts = pts;
+                score_.idle_time = 0.0;
+                if (score_.drifting) {
+                    score_.drift_time += 1.0;
+                    score_.multiplier = std::min(
+                        max_multiplier_for(score_),
+                        1.0 + 0.5 * std::floor(score_.drift_time / 2.0));
+                }
+                if (score_.visited_floors_mask == 0u) {
+                    score_.visited_floors_mask = floor_bit(current_.floor_index);
+                }
+                score_.gate_open =
+                    (pickup_count_ > 0u && score_.pickups_collected >= static_cast<int>(pickup_count_));
+            }
+        }
+    }
+
     ++ticks_;
 }
 

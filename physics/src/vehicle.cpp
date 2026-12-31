@@ -496,9 +496,11 @@ void step_vehicle(const VehicleParams& p, CarState& s, const ControlInput& raw, 
         const Vec2 r = p.wheel_offset(w);
         const Vec2 v_body = v_local + cross(s.yaw_rate, r);
         if (w < 2) {
-            const double delta = s.front_steer[w];
-            cos_d[w] = std::cos(delta);
-            sin_d[w] = std::sin(delta);
+            // Evaluate the pair together before the checked array stores. Splitting them
+            // can select different libm paths in sanitizer and release builds.
+            const Vec2 steering = heading_vec(s.front_steer[w]);
+            cos_d[w] = steering.x;
+            sin_d[w] = steering.y;
             // rotate(v_body, -delta)
             v_wheel[w] = {cos_d[w] * v_body.x + sin_d[w] * v_body.y,
                           -sin_d[w] * v_body.x + cos_d[w] * v_body.y};

@@ -7,8 +7,10 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <span>
 #include <vector>
 
+#include "drift/simulation.hpp"
 #include "drift/vehicle.hpp"
 #include "mathx.hpp"
 #include "meshgen.hpp"
@@ -346,6 +348,184 @@ private:
     float burst_{0.0f};
     float pop_acc_{0.0f};
     FxRng rng_{};
+};
+
+// --------------------------------------------------------------------------------------------
+// Floor collectibles (rotating neon gold drift beacons) and ramp bank gates (crimson-amber
+// locked warning arches vs emerald-cyan open bank gates). Pure Vertex output shared across
+// Metal, OpenGL, and headless renderers.
+// --------------------------------------------------------------------------------------------
+class FloorObjectiveProps {
+public:
+    void build(const drift::Garage& garage, std::span<const drift::FloorPickup> pickups,
+               bool gate_open, float time_s) {
+        verts_.clear();
+        if (pickups.empty()) return;
+        verts_.reserve(pickups.size() * 240 + 256);
+
+        const float base_z = static_cast<float>(garage.base_z);
+        const float pulse = 0.78f + 0.22f * std::sin(time_s * 5.0f);
+
+        // 1. Uncollected floor pickups: glowing rotating crystal + ground ring + beacon spire.
+        for (std::size_t idx = 0; idx < pickups.size(); ++idx) {
+            if (pickups[idx].collected) continue;
+            const double px = pickups[idx].pos.x;
+            const double py = pickups[idx].pos.y;
+            const float phase = time_s * 2.4f + static_cast<float>(idx) * 1.57f;
+            const float bob = 0.16f * std::sin(time_s * 3.4f + static_cast<float>(idx) * 1.3f);
+            const float cy = base_z + 1.15f + bob;
+            const float r_crystal = 0.68f;
+            const float h_crystal = 0.92f;
+            const float r_col = 1.00f * pulse;
+            const float g_col = 0.72f * pulse;
+            const float b_col = 0.08f * pulse;
+
+            // Rotating octahedron crystal (8 facets).
+            const V3 top = gfx::from_plan(px, py, cy + h_crystal);
+            const V3 bot = gfx::from_plan(px, py, cy - h_crystal * 0.72f);
+            std::array<V3, 4> eq{};
+            for (int k = 0; k < 4; ++k) {
+                const float a = phase + static_cast<float>(k) * (3.14159265f * 0.5f);
+                eq[static_cast<std::size_t>(k)] = gfx::from_plan(
+                    px + static_cast<double>(std::cos(a) * r_crystal),
+                    py + static_cast<double>(std::sin(a) * r_crystal), cy);
+            }
+            for (int k = 0; k < 4; ++k) {
+                const V3& a = eq[static_cast<std::size_t>(k)];
+                const V3& b = eq[static_cast<std::size_t>((k + 1) & 3)];
+                const float shade = (k % 2 == 0) ? 1.0f : 0.78f;
+                push_tri(top, a, b, r_col * shade, g_col * shade, b_col * shade, gfx::mat::Emissive);
+                push_tri(bot, b, a, r_col * 0.62f, g_col * 0.48f, b_col * 0.55f, gfx::mat::Emissive);
+            }
+
+            // Ground beacon ring marking the pickup capture halo.
+            constexpr int kSegs = 20;
+            const float r_in = 1.55f;
+            const float r_out = 1.98f;
+            const float gz = base_z + 0.035f;
+            for (int s = 0; s < kSegs; ++s) {
+                const float a0 = 2.0f * 3.14159265f * static_cast<float>(s) / static_cast<float>(kSegs);
+                const float a1 = 2.0f * 3.14159265f * static_cast<float>(s + 1) / static_cast<float>(kSegs);
+                const V3 i0 = gfx::from_plan(px + std::cos(a0) * r_in, py + std::sin(a0) * r_in, gz);
+                const V3 o0 = gfx::from_plan(px + std::cos(a0) * r_out, py + std::sin(a0) * r_out, gz);
+                const V3 o1 = gfx::from_plan(px + std::cos(a1) * r_out, py + std::sin(a1) * r_out, gz);
+                const V3 i1 = gfx::from_plan(px + std::cos(a1) * r_in, py + std::sin(a1) * r_in, gz);
+                push_quad(i0, o0, o1, i1, r_col * 0.90f, g_col * 0.85f, b_col * 0.70f, gfx::mat::Emissive);
+            }
+
+            // Slim vertical light spire so pickups read clearly across pillars and ramps.
+            const float sr = 0.075f;
+            const float h_top = base_z + std::min(static_cast<float>(garage.ceiling_height) - 0.18f, 2.85f);
+            for (int side = 0; side < 2; ++side) {
+                const float ang = phase * 0.5f + static_cast<float>(side) * 1.5707963f;
+                const double dx = std::cos(ang) * sr;
+                const double dy = std::sin(ang) * sr;
+                const V3 b0 = gfx::from_plan(px - dx, py - dy, base_z + 0.06f);
+                const V3 b1 = gfx::from_plan(px + dx, py + dy, base_z + 0.06f);
+                const V3 t1 = gfx::from_plan(px + dx, py + dy, h_top);
+                const V3 t0 = gfx::from_plan(px - dx, py - dy, h_top);
+                push_quad(b0, b1, t1, t0, 1.00f * pulse, 0.82f * pulse, 0.22f * pulse, gfx::mat::Emissive);
+            }
+        }
+
+        // 2. Active floor ramp gates: crimson-amber locked warning vs emerald-cyan open bank gate.
+        const drift::ParkingTower* tower = garage.parking_tower();
+        if (tower == nullptr) return;
+        const float gp = 0.74f + 0.26f * std::sin(time_s * (gate_open ? 6.0f : 3.5f));
+        const float gr = gate_open ? (0.08f * gp) : (1.00f * gp);
+        const float gg = gate_open ? (0.98f * gp) : (0.14f * gp);
+        const float gb = gate_open ? (0.64f * gp) : (0.06f * gp);
+        const float gate_h = std::min(static_cast<float>(garage.ceiling_height) - 0.15f, 3.05f);
+
+        auto add_gate_for = [&](int ramp_idx, bool is_lower) {
+            if (ramp_idx < 0 || static_cast<std::size_t>(ramp_idx) >= tower->ramps.size()) return;
+            const drift::Ramp& r = tower->ramps[static_cast<std::size_t>(ramp_idx)];
+            const double open_y = is_lower ? r.low_y : r.high_y;
+            const double entry_dir =
+                is_lower ? (r.high_y > r.low_y ? 1.0 : -1.0) : (r.low_y > r.high_y ? 1.0 : -1.0);
+            const double x_l = r.min_x + 0.35;
+            const double x_r = r.max_x - 0.35;
+            const double cx = 0.5 * (x_l + x_r);
+
+            // Left & right glowing gate pylons.
+            for (const double px : {x_l, x_r}) {
+                push_box(px, open_y, base_z, base_z + gate_h, 0.22, 0.22, gr, gg, gb, gfx::mat::Emissive);
+            }
+            // Overhead illuminated gate beam.
+            push_box(cx, open_y, base_z + gate_h - 0.26f, base_z + gate_h,
+                     0.5 * (x_r - x_l) + 0.22, 0.18, gr, gg, gb, gfx::mat::Emissive);
+            // Glowing asphalt threshold bar.
+            push_quad(gfx::from_plan(x_l, open_y - 0.24, base_z + 0.032f),
+                      gfx::from_plan(x_r, open_y - 0.24, base_z + 0.032f),
+                      gfx::from_plan(x_r, open_y + 0.24, base_z + 0.032f),
+                      gfx::from_plan(x_l, open_y + 0.24, base_z + 0.032f),
+                      gr, gg, gb, gfx::mat::Emissive);
+
+            if (!gate_open) {
+                // Visual warning laser bar at bumper height (non-colliding; signals -50% early penalty).
+                push_box(cx, open_y, base_z + 0.88f, base_z + 1.08f,
+                         0.5 * (x_r - x_l), 0.07, gr, gg, gb, gfx::mat::Emissive);
+            } else {
+                // Animated emerald-cyan approach chevrons drawing the driver into the bank gate.
+                const float scroll = std::fmod(time_s * 3.0f, 3.0f);
+                for (int c = 0; c < 3; ++c) {
+                    const double d_ahead = 2.0 + static_cast<double>(c) * 3.0 - static_cast<double>(scroll);
+                    if (d_ahead < 0.6 || d_ahead > 9.5) continue;
+                    const double tip_y = open_y - entry_dir * d_ahead;
+                    const double tail_y = tip_y - entry_dir * 1.4;
+                    const float zc = base_z + 0.036f;
+                    const double hw = 2.2;
+                    const double w = 0.36;
+                    push_quad(gfx::from_plan(cx, tip_y, zc),
+                              gfx::from_plan(cx - hw, tail_y, zc),
+                              gfx::from_plan(cx - hw, tail_y - entry_dir * w, zc),
+                              gfx::from_plan(cx, tip_y - entry_dir * w, zc),
+                              gr, gg, gb, gfx::mat::Emissive);
+                    push_quad(gfx::from_plan(cx, tip_y, zc),
+                              gfx::from_plan(cx, tip_y - entry_dir * w, zc),
+                              gfx::from_plan(cx + hw, tail_y - entry_dir * w, zc),
+                              gfx::from_plan(cx + hw, tail_y, zc),
+                              gr, gg, gb, gfx::mat::Emissive);
+                }
+            }
+        };
+        add_gate_for(tower->up_ramp_for_floor(garage.floor_index), true);
+        add_gate_for(tower->down_ramp_for_floor(garage.floor_index), false);
+    }
+
+    void clear() { verts_.clear(); }
+    const std::vector<gfx::Vertex>& vertices() const noexcept { return verts_; }
+
+private:
+    void push_tri(V3 a, V3 b, V3 c, float r, float g, float bl, float m) {
+        const V3 n = gfx::normalize(gfx::cross(b - a, c - a));
+        verts_.push_back({a.x, a.y, a.z, n.x, n.y, n.z, r, g, bl, m});
+        verts_.push_back({b.x, b.y, b.z, n.x, n.y, n.z, r, g, bl, m});
+        verts_.push_back({c.x, c.y, c.z, n.x, n.y, n.z, r, g, bl, m});
+    }
+    void push_quad(V3 a, V3 b, V3 c, V3 d, float r, float g, float bl, float m) {
+        push_tri(a, b, c, r, g, bl, m);
+        push_tri(a, c, d, r, g, bl, m);
+    }
+    void push_box(double cx, double cy, float z0, float z1, double hx, double hy,
+                  float r, float g, float bl, float m) {
+        const V3 b0 = gfx::from_plan(cx - hx, cy - hy, z0);
+        const V3 b1 = gfx::from_plan(cx + hx, cy - hy, z0);
+        const V3 b2 = gfx::from_plan(cx + hx, cy + hy, z0);
+        const V3 b3 = gfx::from_plan(cx - hx, cy + hy, z0);
+        const V3 t0 = gfx::from_plan(cx - hx, cy - hy, z1);
+        const V3 t1 = gfx::from_plan(cx + hx, cy - hy, z1);
+        const V3 t2 = gfx::from_plan(cx + hx, cy + hy, z1);
+        const V3 t3 = gfx::from_plan(cx - hx, cy + hy, z1);
+        push_quad(b0, b1, t1, t0, r, g, bl, m);
+        push_quad(b1, b2, t2, t1, r, g, bl, m);
+        push_quad(b2, b3, t3, t2, r, g, bl, m);
+        push_quad(b3, b0, t0, t3, r, g, bl, m);
+        push_quad(t0, t1, t2, t3, r, g, bl, m);
+        push_quad(b3, b2, b1, b0, r, g, bl, m);
+    }
+
+    std::vector<gfx::Vertex> verts_;
 };
 
 }  // namespace fx

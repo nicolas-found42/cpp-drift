@@ -246,7 +246,11 @@ const char* floor_code(Level level) noexcept {
 }
 
 Garage make_garage(Level level) {
-    const auto tower = shared_parking_tower();
+    return make_garage(level, shared_parking_tower());
+}
+
+Garage make_garage(Level level, const std::shared_ptr<const ParkingTower>& tower) {
+    if (!tower) return make_garage(level);
     const int idx = floor_index_for_level(level);
     Garage g = tower->floor(idx);
     g.tower = tower;

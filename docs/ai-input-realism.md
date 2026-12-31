@@ -20,8 +20,9 @@ through the original `Simulation::shape_input` path unchanged.
     UDR pass showed they hurt the pretrained policy more than they helped);
   - stateful reset on every episode/reset, deterministic and left-right mirror symmetric.
 - Wired identically into every AI path:
-  - `DriftAiDriver::sample_controller` (game `--ai`, `evaluate_policy_headless`, trainer eval,
+  - `DriftAiDriver::sample_controller` (game `--neural-ai`, `evaluate_policy_headless`, trainer eval,
     bench traces, demo traces);
+  - `DescentDriver` (map-assisted `--ai` planning and playback use the same shaper and controller adapter),
   - `DriftEnv::step` (PPO/FastSAC training rollouts);
   - `sym_distill` teacher rollouts;
   - `drift_ai_recover` `RollState` (exact snapshots include shaper state; demonstration targets are

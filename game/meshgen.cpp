@@ -68,6 +68,24 @@ void add_slab(MeshBuilder& mb, float x0, float x1, float zN, float zS, float y, 
     add_horizontal_quad(mb, cx0, cx1, czS, zS, y, face_up, col, m);
 }
 
+// Waist-high precast dividers keep the chase camera clear. The box footprint and
+// yaw come directly from the collision shape, including on the rooftop.
+void add_link_wall(MeshBuilder& mb, const drift::OBB& box) {
+    const M4 xf = translate(from_plan(box.center.x, box.center.y, 0.0f)) * rotate_y(static_cast<float>(box.angle));
+    const float x = static_cast<float>(box.half.x);
+    const float z = static_cast<float>(box.half.y);
+    mb.box({0, 0.47f, 0}, {x, 0.47f, z}, {0.34f, 0.36f, 0.38f}, mat::Matte, xf);
+    mb.box({0, 0.99f, 0}, {x, 0.05f, z}, {0.96f, 0.64f, 0.06f}, mat::Matte, xf);
+    for (float side : {-1.0f, 1.0f}) {
+        mb.box({0, 0.23f, side * (z + 0.004f)}, {x, 0.17f, 0.004f},
+               {0.95f, 0.60f, 0.03f}, mat::Hazard, xf);
+        for (float t = -x + 1.0f; t < x; t += 2.0f) {
+            mb.box({t, 0.78f, side * (z + 0.01f)}, {0.16f, 0.045f, 0.01f},
+                   {1.0f, 0.36f, 0.03f}, mat::Emissive, xf);
+        }
+    }
+}
+
 bool is_ramp_structure_barrier(const drift::Garage& g, const drift::Obstacle& o) {
     if (!g.connected_tower || o.kind != drift::ObstacleKind::Barrier) return false;
     return std::abs(o.box.center.x) >= static_cast<float>(drift::kRampInnerEdgeX) - 1.5f &&
@@ -590,6 +608,10 @@ void build_tokyo_b2_into(MeshBuilder& mb, const drift::Garage& g, const drift::P
     const Color rubber_guard{0.025f, 0.027f, 0.030f};
     int pillar_index = 0;
     for (const drift::Obstacle& o : g.obstacles) {
+        if (o.kind == drift::ObstacleKind::LinkWall) {
+            add_link_wall(mb, o.box);
+            continue;
+        }
         if (is_ramp_structure_barrier(g, o)) {
             add_ramp_barrier_wall(mb, g, o, H);
             continue;
@@ -776,6 +798,10 @@ void build_covered_floor_into(MeshBuilder& mb, const drift::Garage& g,
     }
 
     for (const auto& o : g.obstacles) {
+        if (o.kind == drift::ObstacleKind::LinkWall) {
+            add_link_wall(mb, o.box);
+            continue;
+        }
         if (is_ramp_structure_barrier(g, o)) {
             add_ramp_barrier_wall(mb, g, o, roof);
             continue;
@@ -919,7 +945,11 @@ void build_open_deck_into(MeshBuilder& mb, const drift::Garage& g,
     const Color soil{0.035f, 0.030f, 0.026f};
     const Color hedge{0.030f, 0.075f, 0.034f};
     for (const drift::Obstacle& o : g.obstacles) {
-        if (o.kind != drift::ObstacleKind::Barrier) continue;
+        if (o.kind == drift::ObstacleKind::Pillar) continue;
+        if (o.kind == drift::ObstacleKind::LinkWall) {
+            add_link_wall(mb, o.box);
+            continue;
+        }
         if (is_ramp_structure_barrier(g, o)) {
             add_ramp_barrier_wall(mb, g, o, 1.15f);
             continue;

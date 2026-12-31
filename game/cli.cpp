@@ -12,8 +12,13 @@ Options parse_options(int argc, const char* const* argv) {
             o.help = true;
         } else if (arg == "--mute") {
             o.mute = true;
-        } else if (arg == "--ai") {
+        } else if (arg == "--ai" || arg == "--neural-ai") {
+            if (o.ai && o.neural_only != (arg == "--neural-ai")) {
+                o.error = "choose --ai or --neural-ai";
+                return o;
+            }
             o.ai = true;
+            o.neural_only = arg == "--neural-ai";
         } else if (arg == "--capture" || arg == "--smoke-test") {
             std::string& directory = arg == "--capture" ? o.capture_dir : o.smoke_dir;
             if (i + 1 >= argc || argv[i + 1] == nullptr || argv[i + 1][0] == '\0' ||
@@ -43,14 +48,15 @@ Options parse_options(int argc, const char* const* argv) {
 
 std::string usage_line(const char* program) {
     const std::string p = program != nullptr && program[0] != '\0' ? program : "rx7drift";
-    return "usage: " + p + " [--mute] [--ai] [--capture <output-dir> | --smoke-test <output-dir>] [--help]\n";
+    return "usage: " + p + " [--mute] [--ai | --neural-ai] [--capture <output-dir> | --smoke-test <output-dir>] [--help]\n";
 }
 
 std::string usage(const char* program) {
     return "RX-7 FD3S - Tokyo Garage Drift (B2F)\n" + usage_line(program) +
            "\n"
            "  --mute                  start with audio muted (M toggles)\n"
-           "  --ai                    let the trained gamepad AI drive\n"
+           "  --ai                    plan and drive from the roof to B2 with the floor map\n"
+           "  --neural-ai             drive with the camera-only neural policy\n"
            "  --capture <output-dir>  render the reference frames headlessly, then exit\n"
            "  --smoke-test <out-dir>  drive, resize and capture the live game window, then exit\n"
            "  -h, --help              show this help\n"

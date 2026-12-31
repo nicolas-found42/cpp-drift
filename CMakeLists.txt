@@ -62,6 +62,7 @@ add_library(drift_physics STATIC
     physics/src/simulation.cpp
     physics/src/timestep.cpp
     physics/src/drift_ai.cpp
+    physics/src/descent.cpp
     physics/src/drift_ai_weights.cpp)
 target_include_directories(drift_physics PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/physics/include)
 drift_strict(drift_physics)
@@ -84,6 +85,7 @@ if(DRIFT_BUILD_TESTS)
         tests/test_camera.cpp
         tests/test_audio.cpp
         tests/test_cli.cpp
+        tests/test_training.cpp
         tests/test_drift_ai.cpp)
     add_executable(drift_tests
         tests/test_main.cpp
@@ -96,6 +98,7 @@ if(DRIFT_BUILD_TESTS)
         game/cli.cpp)
     target_include_directories(drift_tests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/tools
         ${CMAKE_CURRENT_SOURCE_DIR}/game)
     target_link_libraries(drift_tests PRIVATE drift_physics)
     drift_strict(drift_tests)
@@ -133,13 +136,23 @@ if(DRIFT_BUILD_TESTS)
     add_test(NAME ai.trainer_self_test COMMAND drift_ai_train --self-test)
     set_tests_properties(ai.trainer_self_test PROPERTIES LABELS ai TIMEOUT 120)
     add_test(NAME ai.trainer_no_eval COMMAND Python3::Interpreter
-        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ai_train_no_eval.py $<TARGET_FILE:drift_ai_train>)
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ai_train_no_eval.py
+        $<TARGET_FILE:drift_ai_train> $<TARGET_FILE:drift_ai_bench>)
     set_tests_properties(ai.trainer_no_eval PROPERTIES LABELS ai TIMEOUT 120)
     if(APPLE)
         target_link_libraries(drift_ai_train PRIVATE "-framework Accelerate")
         target_compile_definitions(drift_ai_train PRIVATE DRIFT_HAS_ACCELERATE=1 ACCELERATE_NEW_LAPACK=1)
         if(NOT EMSCRIPTEN AND DRIFT_RENDERER STREQUAL "Metal")
-            target_link_libraries(drift_ai_train PRIVATE "-framework Metal" "-framework Foundation")
+            target_link_libraries(drift_ai_train PRIVATE "-framework Metal" "-framework Foundation" "-framework CoreML")
+            # The weight-free program travels with the trainer. No Python at runtime.
+            add_custom_command(TARGET drift_ai_train POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_directory
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tools/rollout.mlpackage"
+                    "$<TARGET_FILE_DIR:drift_ai_train>/rollout.mlpackage"
+                VERBATIM)
+            set_property(TARGET drift_ai_train APPEND PROPERTY LINK_DEPENDS
+                "${CMAKE_CURRENT_SOURCE_DIR}/tools/rollout.mlpackage/Manifest.json"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tools/rollout.mlpackage/Data/com.apple.CoreML/model.mlmodel")
             target_compile_definitions(drift_ai_train PRIVATE DRIFT_HAS_METAL_TRAIN=1)
         endif()
     endif()
@@ -154,6 +167,16 @@ if(DRIFT_BUILD_TESTS)
     drift_strict(drift_ai_recover)
     add_test(NAME ai.recovery_self_test COMMAND drift_ai_recover --self-test)
     set_tests_properties(ai.recovery_self_test PROPERTIES LABELS ai TIMEOUT 120)
+
+    add_executable(drift_ai_imitate tools/drift_ai_imitate.cpp)
+    target_link_libraries(drift_ai_imitate PRIVATE drift_physics)
+    if(APPLE)
+        target_link_libraries(drift_ai_imitate PRIVATE "-framework Accelerate")
+        target_compile_definitions(drift_ai_imitate PRIVATE DRIFT_HAS_ACCELERATE=1 ACCELERATE_NEW_LAPACK=1)
+    endif()
+    drift_strict(drift_ai_imitate)
+    add_test(NAME ai.imitate_self_test COMMAND drift_ai_imitate --self-test)
+    set_tests_properties(ai.imitate_self_test PROPERTIES LABELS ai TIMEOUT 120)
 
     # Register the same case IDs the test binary accepts. Track edits to existing
     # source files so adding or renaming a case updates CTest on the next build.

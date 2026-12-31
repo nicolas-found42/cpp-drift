@@ -75,11 +75,20 @@ TEST_CASE(cli, bad_command_lines_name_the_problem) {
 
 TEST_CASE(cli, help_lists_every_option_and_the_quit_key) {
     const std::string u = app::usage("rx7drift");
-    for (const char* needle : {"--mute", "--ai", "--capture", "--smoke-test", "--help", "cmd+Q",
+    for (const char* needle : {"--mute", "--ai", "--neural-ai", "--capture", "--smoke-test", "--help", "cmd+Q",
                                "X stability assist", "P/esc pause", "usage: rx7drift"}) {
         CHECK_MSG(u.find(needle) != std::string::npos, "help is missing '%s'", needle);
     }
     CHECK(app::usage(nullptr).find("usage: rx7drift") != std::string::npos);
     CHECK(app::usage_line("x") ==
-          "usage: x [--mute] [--ai] [--capture <output-dir> | --smoke-test <output-dir>] [--help]\n");
+          "usage: x [--mute] [--ai | --neural-ai] [--capture <output-dir> | --smoke-test <output-dir>] [--help]\n");
+}
+
+TEST_CASE(cli, descent_and_neural_drivers_are_distinct) {
+    const auto route = parse({"--ai"});
+    CHECK(route.ai && !route.neural_only);
+    const auto neural = parse({"--mute", "--neural-ai"});
+    CHECK(neural.ai && neural.neural_only && neural.mute && neural.error.empty());
+    CHECK(!parse({"--ai", "--neural-ai"}).error.empty());
+    CHECK(!parse({"--neural-ai", "--smoke-test", "out"}).error.empty());
 }

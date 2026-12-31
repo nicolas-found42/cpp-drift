@@ -22,7 +22,7 @@ struct Marking {
     bool arrow{false};
 };
 
-enum class ObstacleKind : std::uint8_t { Pillar, Barrier };
+enum class ObstacleKind : std::uint8_t { Pillar, Barrier, LinkWall };
 
 struct Obstacle {
     OBB box{};
@@ -148,6 +148,10 @@ struct ParkingTower {
 
 /// Singleton immutable 7-floor connected Tokyo parking structure.
 std::shared_ptr<const ParkingTower> shared_parking_tower();
+
+/// A run owns one immutable tower. Revisiting a floor retains its pillar walls.
+std::shared_ptr<const ParkingTower> make_run_tower(std::uint64_t seed);
+Garage make_garage(Level level, const std::shared_ptr<const ParkingTower>& tower);
 
 /// Vertical floor index (0 = B2F bottom .. 6 = RF top) for a Level enum.
 int floor_index_for_level(Level level) noexcept;

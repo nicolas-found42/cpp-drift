@@ -1,11 +1,14 @@
 // tools/drift_ai_metal.mm — Apple Metal 4 Neural Accelerator GPU training backend for drift_ai_train.
-// Executes all Actor/Critic GEMMs via mpp::tensor_ops::matmul2d (BF16 -> FP32 accumulate),
+// Executes learner GEMMs via mpp::tensor_ops::matmul2d (BF16 -> FP32 accumulate),
 // keeps FP32 master weights, AdamW moments, LayerNorm, 51-bin Symlog HL-Gauss, PPO & FastSAC
 // losses strictly on GPU over zero-copy MTLResourceStorageModeShared unified memory.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
 #include "drift_ai_metal.hpp"
+#include "drift_ai_curriculum.hpp"
+#include "drift_ai_validation.hpp"
+#include "drift_ai_ane.hpp"
 #include "drift_ai_metal_sim.hpp"
 
 #include "drift/camera.hpp"
@@ -22,6 +25,8 @@
 #include <vector>
 
 namespace drift::gpu {
+static_assert(kObsDim == 256 && kActH1 == 384 && kActH2 == 256 && kActOutPad == 16,
+              "Regenerate the Core ML program if the actor shape changes");
 namespace {
 
 // Mirror table matching physics/src/drift_ai.cpp::mirror_observation() bit-for-bit.
@@ -99,23 +104,27 @@ inline float2 rand_norm2(uint seed, uint idx, uint lane) {
     return float2(r * cos(th), r * sin(th));
 }
 
+// The nearest pickup's car-local lateral direction changes sign on reflection.
+constant uint kPickupLateral = kObsDim + 16u;
+
 // Exact mirror index & sign matching physics/src/drift_ai.cpp::mirror_observation().
 inline void mirror_obs_src(uint j, thread uint& src_j, thread float& sgn) {
     src_j = j;
     sgn = 1.0f;
     if (j == 2u || j == 3u || j == 6u || j == 7u || j == 13u ||
         j == 50u || j == 51u || j == 52u || j == 57u || j == 59u || j == 61u ||
-        j == 248u || j == 252u || j == 254u) {
+        j == 242u || j == 248u || j == 252u || j == 254u) {
         sgn = -1.0f;
     } else if (j >= 32u && j < 36u) { src_j = j + 4u; }
     else if (j >= 36u && j < 40u) { src_j = j - 4u; }
     else if (j >= 40u && j < 44u) { src_j = j + 4u; }
     else if (j >= 44u && j < 48u) { src_j = j - 4u; }
     else if (j >= 68u && j < 116u) { src_j = 68u + (47u - (j - 68u)); }
-    else if (j >= 116u && j < 164u) { src_j = 116u + (47u - (j - 116u)); }
+    else if (j >= 116u && j < 140u) { src_j = 116u + (23u - (j - 116u)); }
+    else if (j >= 140u && j < 164u) { src_j = 140u + (23u - (j - 140u)); }
     else if (j >= 164u && j < 212u) { src_j = 164u + (47u - (j - 164u)); }
     else if (j >= 212u && j < 236u) { src_j = 212u + (23u - (j - 212u)); }
-    else if (j >= 236u && j < 244u) { src_j = 236u + (7u - (j - 236u)); }
+    else if (j >= 236u && j < 240u) { src_j = 236u + (3u - (j - 236u)); }
     else if (j == 244u) { src_j = 245u; }
     else if (j == 245u) { src_j = 244u; }
 }
@@ -865,7 +874,8 @@ kernel void ppo_gather_batch(device const uint* perm           [[buffer(0)]],
         b_crit[r * kCritObsDim + c] = bfloat(norm);
     } else {
         // Privileged channels [256..319] stored compactly in all_priv [total_steps * 64]
-        b_crit[r * kCritObsDim + c] = bfloat(all_priv[idx * kPrivDim + (c - kObsDim)]);
+        float value = all_priv[idx * kPrivDim + (c - kObsDim)];
+        b_crit[r * kCritObsDim + c] = bfloat(is_mir && c == kPickupLateral ? -value : value);
     }
 
     if (c == 0u) {
@@ -992,7 +1002,9 @@ kernel void ppo_gather_batch_bf16(device const bfloat* all_obs_bf16   [[buffer(0
         b_obs4[r * 64u + tid] = v4;
         b_crit4[r * 80u + tid] = v4;
     } else {
-        b_crit4[r * 80u + tid] = reinterpret_cast<device const bfloat4*>(all_priv_bf16)[idx * 16u + (tid - 64u)];
+        bfloat4 v4 = reinterpret_cast<device const bfloat4*>(all_priv_bf16)[idx * 16u + (tid - 64u)];
+        if (is_mir && tid * 4u == kPickupLateral) v4.x = bfloat(-float(v4.x));
+        b_crit4[r * 80u + tid] = v4;
     }
 }
 
@@ -1342,8 +1354,9 @@ kernel void fastsac_gather_batch(device const bfloat* rb_obs    [[buffer(0)]],
         b_qin[r * kCritInPad + c] = bfloat(norm_o);
         b_nqin[r * kCritInPad + c] = bfloat(norm_no);
     } else if (c < kCritObsDim) {
-        b_qin[r * kCritInPad + c]  = rb_crit[idx * kPrivDim + (c - kObsDim)];
-        b_nqin[r * kCritInPad + c] = rb_ncrit[idx * kPrivDim + (c - kObsDim)];
+        float sign = is_mir && c == kPickupLateral ? -1.0f : 1.0f;
+        b_qin[r * kCritInPad + c] = bfloat(sign * float(rb_crit[idx * kPrivDim + (c - kObsDim)]));
+        b_nqin[r * kCritInPad + c] = bfloat(sign * float(rb_ncrit[idx * kPrivDim + (c - kObsDim)]));
     } else if (c < kCritObsDim + kActOut) {
         uint aj = c - kCritObsDim;
         float av = rb_act[idx * kActOut + aj];
@@ -2141,9 +2154,8 @@ bool obs_blocks_upper_high(const Garage& g, const ParkingTower* tower,
     return true;
 }
 
-bool fill_gpu_tower_data(GpuTowerData& tw) noexcept {
+bool fill_gpu_tower_data(GpuTowerData& tw, const std::shared_ptr<const ParkingTower>& tower) noexcept {
     std::memset(&tw, 0, sizeof(tw));
-    const auto tower = shared_parking_tower();
     if (!tower || tower->ramps.size() > kGpuMaxRamps) return false;
 
     auto copy_floor = [&](std::uint32_t slot, const Garage& g, const ParkingTower* pt) -> bool {
@@ -2155,8 +2167,8 @@ bool fill_gpu_tower_data(GpuTowerData& tw) noexcept {
         fm.n_walls = static_cast<std::uint32_t>(g.walls.size());
         fm.n_obs = static_cast<std::uint32_t>(g.obstacles.size());
         const bool has_grid = (g.obstacle_grid != nullptr && g.obstacle_grid->matches(g.obstacles) &&
-                               g.obstacle_grid->obs_indices.size() <= kGpuMaxGridIndices &&
                                g.obstacle_grid->pillar_indices.size() <= kGpuMaxGridIndices);
+        if (g.connected_tower && !has_grid) return false;
         fm.flags = (g.connected_tower ? 1u : 0u) | (g.open_air ? 2u : 0u) |
                    (g.surface_variation ? 4u : 0u) | (has_grid ? 8u : 0u);
         fm.up_ramp = (pt != nullptr) ? pt->up_ramp_for_floor(g.floor_index) : -1;
@@ -2184,7 +2196,24 @@ bool fill_gpu_tower_data(GpuTowerData& tw) noexcept {
             const Obstacle& o = g.obstacles[oi];
             const bool rot = (o.box.angle != 0.0);
             std::uint32_t flg = 0u;
-            if (o.kind == ObstacleKind::Pillar) flg |= kGpuObsFlagPillar;
+            // The connected tower fits in [-50,50] on both axes. A one metre bin
+            // includes its endpoints and a small guard against FP32 rounding.
+            const auto bit = 1u << (oi % 32u);
+            const auto axes = o.box.axes();
+            const double rx = std::abs(axes[0].x) * o.box.half.x + std::abs(axes[1].x) * o.box.half.y;
+            const double ry = std::abs(axes[0].y) * o.box.half.x + std::abs(axes[1].y) * o.box.half.y;
+            for (int bin = 0; bin < 100; ++bin) {
+                const double lo = bin - 50.001, hi = bin - 48.999;
+                auto& mask = tw.bounds[slot];
+                if (o.box.center.x - rx <= hi) mask[0][bin][oi / 32u] |= bit;
+                if (o.box.center.x + rx >= lo) mask[1][bin][oi / 32u] |= bit;
+                if (o.box.center.y - ry <= hi) mask[2][bin][oi / 32u] |= bit;
+                if (o.box.center.y + ry >= lo) mask[3][bin][oi / 32u] |= bit;
+            }
+            if (o.kind == ObstacleKind::Pillar) {
+                flg |= kGpuObsFlagPillar;
+                tw.pillars[slot][oi / 32u] |= bit;
+            }
             if (obs_blocks_upper_high(g, pt, o)) flg |= kGpuObsFlagBlocksUpperHigh;
             if (rot) flg |= kGpuObsFlagRotated;
             tw.obstacles[o_base + oi] = {
@@ -2199,14 +2228,8 @@ bool fill_gpu_tower_data(GpuTowerData& tw) noexcept {
             const ObstacleGrid& gr = *g.obstacle_grid;
             const std::uint32_t off_base = slot * (kGpuGridCells + 1u);
             const std::uint32_t idx_base = slot * kGpuMaxGridIndices;
-            std::memcpy(tw.cell_offsets + off_base, gr.cell_offsets.data(),
-                        (kGpuGridCells + 1u) * sizeof(std::uint16_t));
             std::memcpy(tw.pillar_offsets + off_base, gr.pillar_offsets.data(),
                         (kGpuGridCells + 1u) * sizeof(std::uint16_t));
-            if (!gr.obs_indices.empty()) {
-                std::memcpy(tw.grid_obs_indices + idx_base, gr.obs_indices.data(),
-                            gr.obs_indices.size() * sizeof(std::uint16_t));
-            }
             if (!gr.pillar_indices.empty()) {
                 std::memcpy(tw.grid_pil_indices + idx_base, gr.pillar_indices.data(),
                             gr.pillar_indices.size() * sizeof(std::uint16_t));
@@ -2413,6 +2436,7 @@ struct MetalTrainer::Impl {
     id<MTLComputePipelineState> p_sim_reset{nil}, p_sim_obs{nil}, p_sim_trunc_obs{nil};
     id<MTLComputePipelineState> p_sim_step{nil}, p_sim_scatter_trunc{nil}, p_sim_pack_crit{nil};
     id<MTLComputePipelineState> p_sim_gae{nil}, p_sim_gae_norm{nil};
+    AneActor ane;
     id<MTLBuffer> sim_tower{nil}, sim_cfg{nil}, sim_envs{nil}, sim_trails{nil};
     id<MTLTexture> sim_grip_tex{nil};
     id<MTLBuffer> sim_obs_bf16{nil}, sim_priv_bf16{nil};
@@ -4674,6 +4698,15 @@ bool MetalTrainer::run_self_test() {
     }
 }
 
+bool MetalTrainer::ane_enabled() const {
+    return impl_ && impl_->ane.interval != 0;
+}
+
+static auto rollout_tower(const GpuSimInitConfig& cfg, unsigned index) {
+    // Spread training layouts across the seed space. Reserve adjacent seeds for evaluation.
+    return index == 0 ? cfg.tower : make_run_tower(validation::layout_seed(cfg.seed, index));
+}
+
 bool MetalTrainer::init_gpu_sim(const GpuSimInitConfig& sim_cfg) {
     if (!impl_ || impl_->mode == MetalTrainMode::FastSac || !impl_->p_ppo_gather_bf16) return false;
     @autoreleasepool {
@@ -4726,12 +4759,16 @@ bool MetalTrainer::init_gpu_sim(const GpuSimInitConfig& sim_cfg) {
             }
         }
 
-        GpuTowerData tw_host{};
-        if (!fill_gpu_tower_data(tw_host)) {
-            std::fprintf(stderr, "GpuTowerData build failed (tower geometry exceeds GPU limits)\n");
+        if (sim_cfg.ane_every && (sim_cfg.n_envs != 2048 ||
+            !impl_->ane.init(impl_->dev, sim_cfg.ane_every))) {
+            if (!sim_cfg.ane_optional) return false;
+            std::fprintf(stderr, "Using the Metal actor for all rollout steps.\n");
+        }
+        if (!sim_cfg.layouts || sim_cfg.layouts > 64 || sim_cfg.n_envs < static_cast<int>(sim_cfg.layouts)) {
             return false;
         }
         fill_gpu_sim_config(impl_->sim_cfg_host, sim_cfg);
+        impl_->sim_cfg_host.layout_count = sim_cfg.layouts;
 
         impl_->sim_n_envs = std::max(1, sim_cfg.n_envs);
         impl_->sim_n_envs_pad = ((impl_->sim_n_envs + 63) / 64) * 64;
@@ -4744,8 +4781,16 @@ bool MetalTrainer::init_gpu_sim(const GpuSimInitConfig& sim_cfg) {
         const std::size_t obs_rows = ts + ne_pad;
 
         id<MTLDevice> dev = impl_->dev;
-        impl_->sim_tower = [dev newBufferWithLength:sizeof(GpuTowerData) options:MTLResourceStorageModeShared];
-        std::memcpy(impl_->sim_tower.contents, &tw_host, sizeof(GpuTowerData));
+        impl_->sim_tower = [dev newBufferWithLength:sim_cfg.layouts * sizeof(GpuTowerData)
+                                             options:MTLResourceStorageModeShared];
+        if (!impl_->sim_tower) return false;
+        auto* towers = static_cast<GpuTowerData*>(impl_->sim_tower.contents);
+        for (unsigned i = 0; i < sim_cfg.layouts; ++i) {
+            if (!fill_gpu_tower_data(towers[i], rollout_tower(sim_cfg, i))) {
+                std::fprintf(stderr, "Layout %u exceeds GPU geometry limits\n", i);
+                return false;
+            }
+        }
         impl_->sim_cfg = [dev newBufferWithLength:sizeof(GpuSimConfig) options:MTLResourceStorageModeShared];
         std::memcpy(impl_->sim_cfg.contents, &impl_->sim_cfg_host, sizeof(GpuSimConfig));
         impl_->sim_envs = [dev newBufferWithLength:ne * sizeof(GpuEnvState) options:MTLResourceStorageModeShared];
@@ -4877,7 +4922,7 @@ GpuSimPpoResult MetalTrainer::run_gpu_sim_ppo_update(const GpuPpoConfig& cfg, bo
                                       &impl_->ppo_c.w3, &impl_->ppo_c.b3};
         ActorScratch& r_sc = impl_->sim_use_own_roll_sc ? impl_->sim_roll_sc : impl_->act_sc;
 
-        // Clear tiny host-shared accumulators before encoding the single command buffer.
+        // Clear tiny host-shared accumulators before encoding the rollout.
         std::memset(impl_->sim_trunc_cnt.contents, 0, 16);
         std::memset(impl_->sim_roll_stats.contents, 0, 16 * sizeof(float));
         std::memset(impl_->b_red_stats.contents, 0, 16 * sizeof(float));
@@ -4901,7 +4946,15 @@ GpuSimPpoResult MetalTrainer::run_gpu_sim_ppo_update(const GpuPpoConfig& cfg, bo
         }
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-        // ---- STAGE 1: Full Horizon GPU Rollout (Obs -> Actor Fwd -> 8x240Hz RX-7 Step) ----
+        // ---- STAGE 1: Full Horizon Rollout (Obs -> Actor Fwd -> 8x240Hz RX-7 Step) ----
+        auto& ane = impl_->ane;
+        if (ane.interval) {
+            ane.pack(@"w1", impl_->a_w1.f32);
+            ane.pack(@"b1", impl_->a_b1.f32);
+            ane.pack(@"w2", impl_->a_w2.f32);
+            ane.pack(@"b2", impl_->a_b2.f32);
+            ane.pack(@"w3", impl_->a_w3.f32);
+        }
         std::uint64_t obs_stat_steps = 0;
         for (std::uint32_t t = 0u; t < horizon; ++t) {
             const bool stat_this = collect_obs_stats && ((t & 3u) == 0u);
@@ -4910,7 +4963,8 @@ GpuSimPpoResult MetalTrainer::run_gpu_sim_ppo_update(const GpuPpoConfig& cfg, bo
             rt.step_t = t;
             rt.is_last = (t + 1u == horizon) ? 1u : 0u;
             rt.step_seed = static_cast<std::uint32_t>(impl_->rng.next_u64());
-            rt.sample_mode = 0u;
+            const bool use_ane = ane.interval && t % ane.interval == 0;
+            rt.sample_mode = use_ane ? 2u : 0u;
             rt.obs_row_offset = t * n_envs;
             rt.collect_obs_stats = stat_this ? 1u : 0u;
             rt.disable_auto_reset = 0u;
@@ -4926,7 +4980,7 @@ GpuSimPpoResult MetalTrainer::run_gpu_sim_ppo_update(const GpuPpoConfig& cfg, bo
             [enc setBuffer:impl_->sim_priv_bf16 offset:0 atIndex:6];
             [enc setBuffer:impl_->sim_obs_sum offset:0 atIndex:7];
             [enc setBuffer:impl_->sim_obs_sq offset:0 atIndex:8];
-            [enc setBuffer:impl_->sim_raw_debug offset:0 atIndex:9];
+            [enc setBuffer:(use_ane ? ane.observations : impl_->sim_raw_debug) offset:0 atIndex:9];
             [enc setBytes:&rt length:sizeof(rt) atIndex:10];
             [enc setTexture:impl_->sim_grip_tex atIndex:0];
             [enc dispatchThreadgroups:MTLSizeMake(n_envs, 1u, 1u)
@@ -4936,15 +4990,55 @@ GpuSimPpoResult MetalTrainer::run_gpu_sim_ppo_update(const GpuPpoConfig& cfg, bo
             // 1b. Actor forward directly over sim_obs_bf16[t * n_envs ..]
             const NSUInteger obs_off =
                 static_cast<NSUInteger>(static_cast<std::size_t>(t) * n_envs * kObsDim * sizeof(std::uint16_t));
-            impl_->enc_actor_fwd(enc, impl_->sim_obs_bf16, n_envs_pad, r_sc, false, obs_off);
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            if (use_ane) {
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.status != MTLCommandBufferStatusCompleted || !ane.predict()) {
+                    res.failed = true;
+                    return res;
+                }
+                // Check the live graph once before it can influence any action or gradient.
+                if (!ane.checked) {
+                    auto weights = std::make_unique<PolicyWeights>();
+                    std::array<float, kContActs> log_std{};
+                    download_actor(*weights, log_std);
+                    const auto* obs = static_cast<const _Float16*>(ane.observations.contents);
+                    const auto* logits = static_cast<const float*>(ane.logits.contents);
+                    const auto* bias = static_cast<const float*>(impl_->a_b3.f32.contents);
+                    float max_error = 0.0f;
+                    for (std::size_t row = 0; row < n_envs; row += 257) {
+                        std::array<float, kObsDim> x{};
+                        std::array<float, kActOut> y{};
+                        std::copy_n(obs + row * kObsDim, kObsDim, x.begin());
+                        evaluate_policy(*weights, x, y);
+                        for (std::size_t j = 0; j < kActOut; ++j) {
+                            const float error = std::abs(logits[16 * row + j] + bias[j] - y[j]);
+                            if (!std::isfinite(error) || error > 0.025f + 0.01f * std::abs(y[j])) {
+                                std::fprintf(stderr, "Core ML actor mismatch at row %zu output %zu (error %g)\n", row, j, error);
+                                res.failed = true;
+                                return res;
+                            }
+                            max_error = std::max(max_error, error);
+                        }
+                    }
+                    std::printf("Core ML actor vs CPU max absolute error %.6g\n", max_error);
+                    ane.checked = true;
+                }
+                ++res.ane_batches;
+                cb = [impl_->learn_q commandBuffer];
+                enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            } else {
+                impl_->enc_actor_fwd(enc, impl_->sim_obs_bf16, n_envs_pad, r_sc, false, obs_off);
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
 
             // 1c. Sample action + Shaper + 8x240Hz RX-7 physics + Camera + Reward + Auto-Reset
             [enc setComputePipelineState:impl_->p_sim_step];
             [enc setBuffer:impl_->sim_envs offset:0 atIndex:0];
             [enc setBuffer:impl_->sim_cfg offset:0 atIndex:1];
             [enc setBuffer:impl_->sim_tower offset:0 atIndex:2];
-            [enc setBuffer:r_sc.z3 offset:0 atIndex:3];
+            [enc setBuffer:(use_ane ? ane.logits : r_sc.z3) offset:0 atIndex:3];
             [enc setBuffer:impl_->a_b3.f32 offset:0 atIndex:4];
             [enc setBuffer:impl_->a_log_std.f32 offset:0 atIndex:5];
             [enc setBuffer:impl_->sim_old_y offset:0 atIndex:6];
@@ -5175,6 +5269,7 @@ GpuSimPpoResult MetalTrainer::run_gpu_sim_ppo_update(const GpuPpoConfig& cfg, bo
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) { res.failed = true; return res; }
         res.gpu_ms = std::chrono::duration<double, std::milli>(
                          std::chrono::steady_clock::now() - t_gpu0)
                          .count();
@@ -5202,6 +5297,8 @@ GpuSimPpoResult MetalTrainer::run_gpu_sim_ppo_update(const GpuPpoConfig& cfg, bo
         const double inv_ts = 1.0 / static_cast<double>(total_steps);
         const double st_steps = static_cast<double>(
             std::max<std::uint32_t>(1u, n_envs * (horizon > 1u ? horizon - 1u : 1u)));
+        res.continued = static_cast<int>(st[14]);
+        res.escaped = static_cast<int>(st[15]);
         res.crashes = static_cast<int>(std::lround(static_cast<double>(st[0])));
         res.ramps = static_cast<int>(std::lround(static_cast<double>(st[1])));
         res.floor_changes = static_cast<int>(std::lround(static_cast<double>(st[2])));
@@ -5286,6 +5383,8 @@ bool MetalTrainer::run_sim_parity_test() {
         scfg.use_curriculum = false;
         scfg.use_plr = false;
         scfg.allow_jitter = false;
+        scfg.tower = make_run_tower(42);
+        scfg.layouts = 2;
         scfg.seed = 42;
         if (!init_gpu_sim(scfg)) return false;
 
@@ -5299,10 +5398,10 @@ bool MetalTrainer::run_sim_parity_test() {
         upload_actor(pw, ls);
 
         const std::array<Garage, kEnvs> cpu_garages{
-            make_garage(Level::TokyoB2),
-            make_garage(Level::OpenDeck),
-            make_garage(Level::TokyoB2),
-            make_garage(Level::TokyoB2),
+            make_garage(Level::TokyoB2, scfg.tower),
+            make_garage(Level::OpenDeck, rollout_tower(scfg, 1)),
+            make_garage(Level::TokyoB2, scfg.tower),
+            make_garage(Level::TokyoB2, scfg.tower),
         };
         std::vector<Simulation> cpu_sims;
         cpu_sims.reserve(kEnvs);
@@ -5344,6 +5443,10 @@ bool MetalTrainer::run_sim_parity_test() {
         std::array<bool, kEnvs> cpu_tsync{};
 
         auto* gpu_envs = static_cast<GpuEnvState*>(impl_->sim_envs.contents);
+        // Verify the reset kernel assigned both layouts before installing the parity scenarios.
+        for (int e = 0; e < kEnvs; ++e) {
+            if (gpu_envs[e].layout_idx != static_cast<unsigned>(e / 2)) return false;
+        }
         std::memset(gpu_envs, 0, static_cast<std::size_t>(kEnvs) * sizeof(GpuEnvState));
 
         for (int e = 0; e < kEnvs; ++e) {
@@ -5353,6 +5456,7 @@ bool MetalTrainer::run_sim_parity_test() {
             const CarState& cs = cpu_sims[static_cast<std::size_t>(e)].state();
             const CameraView cv = cpu_cams[static_cast<std::size_t>(e)].view();
             GpuEnvState& ge = gpu_envs[e];
+            ge.layout_idx = e == 1 ? 1u : 0u;
             ge.pos_x = static_cast<float>(cs.pos.x);
             ge.pos_y = static_cast<float>(cs.pos.y);
             ge.yaw = static_cast<float>(cs.yaw);
@@ -5378,6 +5482,22 @@ bool MetalTrainer::run_sim_parity_test() {
             ge.sc_last_floor = cs.floor_index;
             ge.sc_last_pillar_id = -1;
             ge.ep_visited_mask = 1u << static_cast<unsigned>(std::clamp(cs.floor_index, 0, 7));
+            const auto pks = cpu_sims[static_cast<std::size_t>(e)].pickups();
+            const std::uint64_t pseed = cpu_sims[static_cast<std::size_t>(e)].pickup_seed();
+            ge.pk_seed = static_cast<std::uint32_t>(pseed ^ (pseed >> 32u));
+            ge.pk_visit_nonce = pks.empty() ? 0u : 1u;
+            ge.pk_total = static_cast<std::int32_t>(pks.size());
+            ge.pk_collected = 0;
+            ge.pk_collected_mask = 0u;
+            for (std::size_t pi = 0; pi < pks.size() && pi < 4u; ++pi) {
+                ge.pk_x[pi] = static_cast<float>(pks[pi].pos.x);
+                ge.pk_y[pi] = static_cast<float>(pks[pi].pos.y);
+                if (pks[pi].collected) {
+                    ge.pk_collected_mask |= (1u << static_cast<unsigned>(pi));
+                    ++ge.pk_collected;
+                }
+            }
+            ge.pk_flags = (ge.pk_total > 0 && ge.pk_collected >= ge.pk_total) ? 1u : 0u;
             ge.cam_pos_x = cv.eye.x; ge.cam_pos_y = cv.eye.y; ge.cam_pos_z = cv.eye.z;
             ge.cam_look_x = cv.look.x; ge.cam_look_y = cv.look.y; ge.cam_look_z = cv.look.z;
             ge.cam_fov = 1.08f;
@@ -5405,6 +5525,14 @@ bool MetalTrainer::run_sim_parity_test() {
         constexpr float kCtrlDt = static_cast<float>(kAiControlSubsteps * Simulation::kDt);
         std::array<std::uint8_t, kEnvs> cpu_ep_vis{};
         std::array<int, kEnvs> cpu_stall{};
+        std::array<curriculum::Progress, kEnvs> progress{};
+        std::array<curriculum::Recovery, kEnvs> recovery{};
+        // Even an episode eligible for stall recovery must terminate on impact.
+        recovery[3].remaining = -1;
+        gpu_envs[3].recovery_steps = -1;
+        bool saw_terminal = false;
+        id<MTLBuffer> terminal_flags = [impl_->dev newBufferWithLength:kSteps * kEnvs
+                                                               options:MTLResourceStorageModeShared];
         std::array<int, kEnvs> cpu_hb_hold{};
         std::array<int, kEnvs> cpu_cl_hold{};
         std::array<int, kEnvs> cpu_cruise{};
@@ -5427,35 +5555,49 @@ bool MetalTrainer::run_sim_parity_test() {
                                       : 0.0;
             const double cr = std::clamp(sc.drift_time / 4.0, 0.0, 1.0);
             double phi = 0.45 * std::min(sc.drift_time, 32.0) +
-                         4.50 * static_cast<double>(std::min(sc.floor_changes, 6)) +
+                         18.50 * static_cast<double>(std::min(sc.floors_cleared, 6)) +
                          0.65 * sq + 0.15 * std::min(spd / 12.0, 1.0) -
                          2.20 * idle_f * (0.4 + 0.6 * cr) -
-                         0.80 * sc.stale_heat - 0.60 * sc.zigzag_heat - 0.45 * tex;
+                         0.80 * sc.stale_heat - 1.80 * sc.zigzag_heat - 0.45 * tex;
             const ParkingTower* tower = s.tower();
-            if (tower != nullptr && cr > 0.0) {
-                if (st.ramp_index >= 0 && st.ramp_index < static_cast<int>(tower->ramps.size())) {
-                    const Ramp& r = tower->ramps[static_cast<std::size_t>(st.ramp_index)];
-                    const bool asc = (st.floor_index == r.lower_floor);
-                    const int dest = asc ? r.upper_floor : r.lower_floor;
-                    if (dest >= 0 && dest < ParkingTower::kFloorCount &&
-                        (ep_mask & static_cast<std::uint8_t>(1u << static_cast<unsigned>(dest))) == 0u) {
-                        const double rp = std::clamp(r.progress(st.pos.y), 0.0, 1.0);
-                        phi += cr * (2.2 + 5.5 * (asc ? rp : (1.0 - rp)));
+            const int pk_tot = static_cast<int>(s.pickups().size());
+            if (tower != nullptr && pk_tot > 0) {
+                if (!sc.gate_open) {
+                    phi += 2.2 * static_cast<double>(sc.pickups_collected);
+                    if (st.ramp_index < 0) {
+                        double bpd = 1e9;
+                        for (const FloorPickup& pk : s.pickups()) {
+                            if (pk.collected) continue;
+                            bpd = std::min(bpd, length(pk.pos - st.pos));
+                        }
+                        if (bpd < 1e8) phi += 3.0 / (1.0 + bpd / 16.0);
                     }
                 } else {
-                    double bd = 1e9;
-                    auto consid = [&](int ridx, bool asc) {
-                        if (ridx < 0) return;
-                        const Ramp& r = tower->ramps[static_cast<std::size_t>(ridx)];
-                        const int dest = asc ? r.upper_floor : r.lower_floor;
-                        if (dest < 0 || dest >= ParkingTower::kFloorCount) return;
-                        if ((ep_mask & static_cast<std::uint8_t>(1u << static_cast<unsigned>(dest))) != 0u) return;
-                        const Vec2 pt{0.5 * (r.min_x + r.max_x), asc ? r.low_y : r.high_y};
-                        bd = std::min(bd, length(pt - st.pos));
-                    };
-                    consid(tower->up_ramp_for_floor(st.floor_index), true);
-                    consid(tower->down_ramp_for_floor(st.floor_index), false);
-                    if (bd < 1e8) phi += cr * (2.2 / (1.0 + bd / 20.0));
+                    phi += 2.2 * static_cast<double>(pk_tot);
+                    if (st.ramp_index >= 0 && st.ramp_index < static_cast<int>(tower->ramps.size())) {
+                        const Ramp& r = tower->ramps[static_cast<std::size_t>(st.ramp_index)];
+                        const bool asc = (st.floor_index == r.lower_floor);
+                        const double rp = std::clamp(r.progress(st.pos.y), 0.0, 1.0);
+                        phi += 3.2 + 6.5 * (asc ? rp : (1.0 - rp));
+                    } else {
+                        double bd = 1e9, ba = 1e9;
+                        auto consid = [&](int ridx, bool asc) {
+                            if (ridx < 0) return;
+                            const Ramp& r = tower->ramps[static_cast<std::size_t>(ridx)];
+                            const Vec2 pt{0.5 * (r.min_x + r.max_x), asc ? r.low_y : r.high_y};
+                            const double d = length(pt - st.pos);
+                            ba = std::min(ba, d);
+                            const int dest = asc ? r.upper_floor : r.lower_floor;
+                            if (dest >= 0 && dest < ParkingTower::kFloorCount &&
+                                (ep_mask & static_cast<std::uint8_t>(1u << static_cast<unsigned>(dest))) == 0u) {
+                                bd = std::min(bd, d);
+                            }
+                        };
+                        consid(tower->up_ramp_for_floor(st.floor_index), true);
+                        consid(tower->down_ramp_for_floor(st.floor_index), false);
+                        const double ud = (bd < 1e8) ? bd : ba;
+                        if (ud < 1e8) phi += 3.2 / (1.0 + ud / 20.0);
+                    }
                 }
             }
             return phi;
@@ -5471,7 +5613,35 @@ bool MetalTrainer::run_sim_parity_test() {
             for (int f = 0; f < 7; ++f) {
                 out[static_cast<std::size_t>(f)] = (st.floor_index == f) ? 1.0f : 0.0f;
                 out[static_cast<std::size_t>(7 + f)] = ((sc.visited_floors_mask & (1u << static_cast<unsigned>(f))) != 0u) ? 1.0f : 0.0f;
-                out[static_cast<std::size_t>(14 + f)] = static_cast<float>(std::clamp(sc.floor_cooldown[static_cast<std::size_t>(f)] / 25.0, 0.0, 1.0));
+            }
+            {
+                const double cy = std::cos(st.yaw), sy = std::sin(st.yaw);
+                double bd = 1e9;
+                Vec2 bv{};
+                for (const FloorPickup& pk : s.pickups()) {
+                    if (pk.collected) continue;
+                    const Vec2 dv = pk.pos - st.pos;
+                    const double d = length(dv);
+                    if (d < bd) { bd = d; bv = dv; }
+                }
+                if (bd < 1e8 && st.ramp_index < 0) {
+                    const double inv_d = 1.0 / std::max(bd, 1e-4);
+                    const Vec2 ud = bv * inv_d;
+                    out[14] = static_cast<float>(1.0 / (1.0 + bd / 16.0));
+                    out[15] = static_cast<float>(ud.x * cy + ud.y * sy);
+                    out[16] = static_cast<float>(-ud.x * sy + ud.y * cy);
+                } else {
+                    out[14] = 0.0f; out[15] = 0.0f; out[16] = 0.0f;
+                }
+                out[17] = static_cast<float>(std::clamp(static_cast<double>(sc.floors_cleared) / 6.0, 0.0, 1.5));
+                out[18] = sc.gate_open ? 1.0f : 0.0f;
+                const int pk_tot = static_cast<int>(s.pickups().size());
+                out[19] = (pk_tot > 0)
+                              ? static_cast<float>(std::clamp(
+                                    static_cast<double>(pk_tot - sc.pickups_collected) / 4.0,
+                                    0.0, 1.0))
+                              : 0.0f;
+                out[20] = static_cast<float>(std::clamp(static_cast<double>(sc.early_ramp_entries) / 4.0, 0.0, 1.5));
             }
             if (tower != nullptr) {
                 for (std::size_t ri = 0; ri < std::min<std::size_t>(6u, tower->ramps.size()); ++ri) {
@@ -5508,7 +5678,7 @@ bool MetalTrainer::run_sim_parity_test() {
             out[38] = static_cast<float>(1.0 / (1.0 + pd2 / 4.0));
             out[39] = static_cast<float>(1.0 / (1.0 + bd1 / 4.0));
             out[40] = static_cast<float>(1.0 / (1.0 + bd2 / 4.0));
-            const double mcap = std::min(kMaxTowerMultiplier, 5.0 + kFloorMultiplierBoost * static_cast<double>(sc.floor_changes));
+            const double mcap = std::min(kMaxTowerMultiplier, 5.0 + kFloorMultiplierBoost * static_cast<double>(std::max(sc.floor_changes, sc.floors_cleared)));
             int ua = 0, ub = 0;
             for (int f = 0; f < 7; ++f) {
                 if ((sc.visited_floors_mask & (1u << static_cast<unsigned>(f))) != 0u) continue;
@@ -5587,8 +5757,12 @@ bool MetalTrainer::run_sim_parity_test() {
                 }
 
                 // Step CPU side identically (including full PBRS step_reward parity)
+                const bool prev_hb = cpu_pads[eu].button_a;
+                const double prev_st = static_cast<double>(cpu_pads[eu].left_stick_x) / 32767.0;
                 const ControllerInput raw = decode_controller_action(y, cpu_scd[eu], cpu_ccd[eu]);
                 cpu_pads[eu] = cpu_shapers[eu].apply(raw);
+                const bool hb_toggled = (cpu_pads[eu].button_a != prev_hb);
+                const double cur_st = static_cast<double>(cpu_pads[eu].left_stick_x) / 32767.0;
                 cpu_adps[eu].apply_camera_input(cpu_pads[eu], cpu_cams[eu]);
                 ControlInput ctrl = cpu_adps[eu].to_control_input(cpu_pads[eu]);
                 if (!cpu_tsync[eu]) {
@@ -5607,25 +5781,35 @@ bool MetalTrainer::run_sim_parity_test() {
                     cpu_sims[eu].step(ti);
                     const DriftScore& sc = cpu_sims[eu].score();
                     const CarState& st = cpu_sims[eu].state();
+                    const bool fresh = st.floor_index < prev_fl &&
+                        (cpu_ep_vis[eu] & (1u << static_cast<unsigned>(st.floor_index))) == 0u;
                     if (st.floor_index != prev_fl) {
                         cpu_ep_vis[eu] |= static_cast<std::uint8_t>(1u << static_cast<unsigned>(std::clamp(st.floor_index, 0, 7)));
                     }
                     const double hth = cpu_sims[eu].params().mass * cpu_sims[eu].garage().combo_crash_speed * 0.55;
                     const double imp = cpu_sims[eu].last_impact_impulse();
-                    if (sc.combo_lost_to_impact || (prev_c == 0.0 && imp > hth)) {
+                    if (sc.crashed) {
                         crashed = true;
                         step_r -= (prev_c / 50.0) + 3.5;
                         break;
                     }
                     if (imp > 50.0) step_r -= 0.25 * std::min(imp / std::max(hth, 1.0), 1.0);
                     step_r += ((sc.total + sc.combo) - prev_pts) / 50.0;
+                    if (sc.pickup_collected_this_tick) step_r += sc.drifting ? 2.5 : 1.5;
+                    step_r += progress[eu].reward(sc, st.floor_index != prev_fl, fresh);
+                    if (sc.early_ramp_penalty) step_r -= 18.0;
                     if (sc.rapid_flips > prev_flips) {
                         const int df = sc.rapid_flips - prev_flips;
-                        step_r -= ((sc.zigzag_heat > 0.50 || st.ramp_index >= 0) ? 0.65 : 0.35) * static_cast<double>(df);
+                        step_r -= ((sc.zigzag_heat > 0.50 || st.ramp_index >= 0) ? 4.5 : 2.8) * static_cast<double>(df);
                     }
                     if (sc.circling) step_r -= 0.025;
-                    if (sc.zigzagging) step_r -= 0.040;
+                    if (sc.zigzagging) step_r -= 0.120;
                     if (sc.scraping) step_r -= 0.015;
+                }
+                if (hb_toggled) step_r -= 0.18;
+                if (t > 0) {
+                    const double dst_abs = std::abs(cur_st - prev_st);
+                    if (dst_abs > 0.14) step_r -= 1.8 * (dst_abs - 0.14);
                 }
                 cpu_cams[eu].update(kCtrlDt, cpu_sims[eu].state(), cpu_sims[eu].garage());
                 const double spd = length(cpu_sims[eu].state().vel);
@@ -5636,7 +5820,7 @@ bool MetalTrainer::run_sim_parity_test() {
                 }
                 const bool stalled = !crashed && (cpu_stall[eu] >= 45);
                 if (!crashed && cpu_stall[eu] > 12) step_r -= 0.05;
-                if (stalled) step_r -= 10.0;
+                if (stalled && recovery[eu].remaining <= 0) step_r -= 10.0;
                 if (cpu_pads[eu].button_a) {
                     ++cpu_hb_hold[eu];
                     if (cpu_hb_hold[eu] > 15 || spd < 5.0) step_r -= 0.10;
@@ -5649,7 +5833,8 @@ bool MetalTrainer::run_sim_parity_test() {
                     ++cpu_cruise[eu];
                     if (cpu_cruise[eu] > 75) step_r -= 0.025;
                 } else cpu_cruise[eu] = 0;
-                const bool term = crashed || stalled;
+                const bool term = recovery[eu].terminate(cpu_sims[eu].state(), crashed, stalled, dr,
+                                                         cpu_sims[eu].score().scraping, step_r);
                 const double phi_after = term ? 0.0 : cpu_potential(cpu_sims[eu], cpu_ep_vis[eu]);
                 step_r += static_cast<double>(scfg.gamma) * phi_after - phi_before;
                 cpu_rew[eu] = step_r;
@@ -5691,7 +5876,7 @@ bool MetalTrainer::run_sim_parity_test() {
             [enc setBuffer:impl_->sim_old_y offset:0 atIndex:6];
             [enc setBuffer:impl_->sim_act offset:0 atIndex:7];
             [enc setBuffer:impl_->sim_rew offset:0 atIndex:8];
-            [enc setBuffer:impl_->sim_term offset:0 atIndex:9];
+            [enc setBuffer:terminal_flags offset:0 atIndex:9];
             [enc setBuffer:impl_->sim_trunc offset:0 atIndex:10];
             [enc setBuffer:impl_->sim_nv offset:0 atIndex:11];
             [enc setBuffer:impl_->sim_trunc_states offset:0 atIndex:12];
@@ -5744,16 +5929,23 @@ bool MetalTrainer::run_sim_parity_test() {
                 }
                 if (e == 2 && ge.ramp_index >= 0) saw_ramp_gpu = true;
                 if (e == 3 && ge.last_impact > 500.0f) saw_impact_gpu = true;
+                if (ge.recovery_steps != recovery[eu].remaining) return false;
+                if (e == 3 && cpu_sims[eu].score().crashed) {
+                    const auto* flags = static_cast<const std::uint8_t*>(terminal_flags.contents);
+                    if (flags[t * kEnvs + e] != 1u) return false;
+                    saw_terminal = true;
+                }
             }
         }
 
-        const bool ok = perm_ok && saw_ramp_gpu && saw_impact_gpu &&
+        const bool ok = perm_ok && saw_ramp_gpu && saw_impact_gpu && saw_terminal &&
                         (max_obs_err < 5e-3) && (max_priv_err < 5e-3) && (max_rew_err < 5e-3) &&
                         (max_pos_err < 1e-3) && (max_vel_err < 5e-3) && (max_yaw_err < 1e-3);
         std::printf(
-            "Metal 4 GPU Sim parity (4 scenarios x 32 steps / 256 ticks): "
-            "feistel=%s ramp=%s impact=%s | max_err=[pos=%.2em vel=%.2em/s yaw=%.2erad obs=%.2e priv=%.2e rew=%.2e] -> %s\n",
+            "Metal 4 GPU Sim parity (2 layouts, 4 scenarios x 32 steps / 256 ticks): "
+            "feistel=%s ramp=%s impact=%s terminal=%s | max_err=[pos=%.2em vel=%.2em/s yaw=%.2erad obs=%.2e priv=%.2e rew=%.2e] -> %s\n",
             perm_ok ? "ok" : "FAIL", saw_ramp_gpu ? "ok" : "FAIL", saw_impact_gpu ? "ok" : "FAIL",
+            saw_terminal ? "ok" : "FAIL",
             max_pos_err, max_vel_err, max_yaw_err, max_obs_err, max_priv_err, max_rew_err,
             ok ? "PASS" : "FAIL");
         return ok;

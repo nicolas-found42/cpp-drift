@@ -36,7 +36,11 @@ struct HudWheel {
 
 enum class HudButton { Mute = 0, Reset, Pause, Camera, NextFloor, Controls, Telemetry, None };
 
+enum class RunEnd { None, Crash, Finish, NoRoute };
+
 struct HudState {
+    RunEnd run_end{RunEnd::None};
+    bool planning{false};
     HudButton hovered{HudButton::None};
     double speed_kmh{0};
     double rpm{0};
@@ -58,6 +62,15 @@ struct HudState {
     bool zigzagging{false};  ///< straight-line fish-tailing ("manji"): penalized
     int links{0};            ///< drifts chained into the running combo
     int floor_changes{0};    ///< floors climbed/descended during the running combo
+    int pickups_collected{0}; ///< pickups collected on the active floor
+    int pickups_total{0};     ///< total pickups on the active floor (0 hides indicator)
+    int floors_cleared{0};    ///< floors cleared & banked through unlocked ramp gates
+    bool gate_open{false};    ///< true when all pickups on the current floor are collected
+    double pickup_pts{0};     ///< points added by most recent pickup
+    double pickup_age{1e9};   ///< seconds since last pickup
+    double gate_banked{0};    ///< points banked at most recent unlocked ramp gate
+    double gate_banked_age{1e9};
+    double early_ramp_age{1e9};
     double banked{0};        ///< points of the last combo that banked
     double banked_age{1e9};  ///< seconds since it banked
     double fps{0};
@@ -196,6 +209,9 @@ private:
         std::string level_name;
         std::string floor_code;
         bool on_ramp{false};
+        int pickups_collected{0};
+        int pickups_total{0};
+        bool gate_open{false};
         std::string paint_name;
         std::string diff_name;
         std::string engine_map_name;

@@ -25,6 +25,32 @@ Windows, use the `portable` preset and run the binary under `build/portable/bin`
 To launch the Mac app from the checkout's [home page](index.html), run `./setup-hub.command`
 once and use **Launch the native macOS app** in the macOS quick start.
 
+## Watch a roof-to-B2 run
+
+```sh
+build/release/bin/rx7drift --ai --mute
+build/release/drift_ai_bench --descent --seed 97001
+```
+
+The game starts on the roof with a fresh layout and pickup positions. During
+**PLANNING ROUTE** a worker searches a copy of the tower. It compares pickup
+orders, tries steering and pedal sequences through the 240 Hz simulation,
+and checks each ramp exit. The live car receives only shaped 30 Hz controller
+inputs. It must collect all four pickups on each of six floors, then bank
+each set on the downhill ramp. **B2 REACHED** ends the drive. Press **R**
+to roll another tower. If the search runs out of candidates, **NO ROUTE**
+ends the attempt. The planner never skips a floor or resets the car mid-run.
+
+This driver has access to the map and pickup positions. Use `--neural-ai` for
+the original camera-only policy starting on B2. The setup keys **B**, **V**
+and **X** are disabled during planned runs to preserve the simulated setup.
+
+The headless benchmark uses the supplied seed for both walls and pickups.
+It replays the planned controls from spawn. Add `--csv` for a single row or
+`--seconds 180` to impose a three-minute driving limit. It exits with status
+1 on a failed plan, collision or incomplete drive. Planning time is reported
+separately. This benchmark cannot promote a neural checkpoint.
+
 ## Courses
 
 All seven courses share a compact 100 m × 88 m parking-structure footprint and are stacked vertically into a single seven-story Tokyo parking tower (`B2F` through `RF`), linked by six alternating east/west express ramps (`N` or D-pad Up still jumps directly to any floor's start box).
@@ -39,6 +65,10 @@ All seven courses share a compact 100 m × 88 m parking-structure footprint and 
 | 4F | P3 Slalom | Two parallel slalom pillar rows and sweeping return boulevards feeding the rooftop ramp |
 | RF | Roof Deck | Open-air rooftop with night skyline, median planters and a painted drift ring around the centre mast |
 
+Each new run connects pillars on every floor with a different mix of straight and
+diagonal concrete walls. Amber strips mark their edges. Taking a ramp preserves
+the tower. Resetting or choosing another level rolls a fresh one.
+
 ## Controls
 
 | Key | Action | Gamepad |
@@ -52,7 +82,7 @@ All seven courses share a compact 100 m × 88 m parking-structure footprint and 
 | T | toggle auto / manual | |
 | V | cycle rear differential (2-Way LSD / 1.5-Way / OEM Torsen / Spool) | |
 | B | engine map: light street tune (~325 PS, default) / factory Series 8 (280 PS, 314 N·m) | |
-| R | reset to spawn and wipe the skid marks (the session's BEST is kept) | B |
+| R | reset to spawn, shuffle walls and pickups, and wipe the skid marks (the session's BEST is kept) | B |
 | M | mute (click-free ramp) | Back |
 | C | camera: chase (pulls back with speed) / low / wide / bonnet / TV / orbit | Y |
 | , / . | look left / right (bounded camera rotation in Chase / Low / Wide / Bonnet) | right stick X |
@@ -77,15 +107,22 @@ to compare the default 2-Way LSD against 1.5-Way LSD, OEM Torsen T-1, and welded
 **Scoring.** The combo grows with slip angle × speed and a multiplier that rises 0.5× every 2 s of
 unbroken drift (to 5× on a single floor, or up to **8×** when chaining across multiple stories).
 Drifting with 1.5 m or less between the car and a fresh pillar is a **pillar clip**: the combo and
-multiplier build 1.65× faster. Carrying a drift chain up or down a connecting ramp onto a new floor
-(with an extended 4.5 s link grace window on ramps and a 25 s per-floor revisit cooldown that
-prevents ramp ping-pong) raises the multiplier cap by `+0.5×`, resets spatial heat, and awards an
-escalating `+1,000 × multiplier × (1 + 0.5 × (new_floors − 1))` floor chain bonus. Going in circles or camping a single pillar is penalized: continuous same-direction
+multiplier build 1.65× faster. Collect the four pickups on a floor to open its gate.
+Each pickup is worth 600 points times your multiplier, with another 1.5× while drifting.
+Enter a ramp early and lose half your live combo and drift time. Finish a clean
+crossing with the gate open to bank the combo and a 1,500-point bonus scaled by
+multiplier and floors cleared. A fresh pickup set appears on arrival.
+Going in circles or camping a single pillar is penalized: continuous same-direction
 rotation beyond 243°, revisiting the same patch of concrete, or orbiting one pillar triggers
 `CIRCLING!`, halts scoring, and bleeds the multiplier and combo until you transition direction or
 sweep into fresh ground. Rapid straight-line fish-tailing or ramp weaving triggers `ZIG-ZAG!`,
-halts scoring, cancels floor-chain bonuses, and bleeds the combo until you commit to one clean arc. Touching a wall, pillar or barrier pauses the score. Contact above 4.2 m/s
-normal approach speed cancels the combo, or above 3.2 m/s on Gymkhana. Catching the next drift
+halts scoring, cancels floor-chain bonuses, and bleeds the combo until you commit to one clean arc. A graze pauses scoring while the car is in contact.
+A collision **ends the run immediately**, even with no active combo. The game measures
+how fast the contact point moves into the surface. The limit is 4.2 m/s on most
+floors and 3.2 m/s on Gymkhana. A glancing pass can be fast along the wall and
+still stay below the limit. **R** or **B** on the controller starts a fresh run.
+
+Catching the next drift
 within 1.2 s links it into the same combo; otherwise it banks into TOTAL. BEST keeps the session's
 best combo across resets.
 
@@ -114,6 +151,82 @@ and material sources. Its [print edition](docs/ui/RX-7-HUD-Art-Direction.pdf),
 [design board](docs/ui/rx7-hud-design.png), [review deck](docs/ui/RX-7-HUD-Review.pdf)
 and [reel](docs/ui/rx7-hud-before-after.mp4) show the earlier layout.
 
+## Training on Apple silicon
+
+For a quick warm start, run a sprint and check the saved driver on a different layout.
+
+```sh
+build/release/drift_ai_train --sprint --layouts 16 --seed 2027 --updates 1200 --out-bin build/trial.bin
+build/release/drift_ai_bench --weights build/trial.bin --seed 2028 --seconds 60
+build/release/drift_ai_bench --seed 2028 --seconds 60
+```
+
+A sprint starts from the bundled driver or `--init-bin FILE`. It stops after four
+checks without improvement following critic warmup. The update count is a cap.
+A best update of 1 usually means the original driver won. Compare points,
+pickups, gates and impacts against the bundled driver before keeping a trial.
+
+For a fixed number of training updates, use the efficient schedule.
+
+```sh
+build/release/drift_ai_train --efficient --init-pretrained --seed 2027 --updates 600 --out-bin build/driver.bin
+```
+
+The [efficient PPO preset](docs/neural-engine-research.md) uses the Neural Engine for
+one in four actor batches when supported. Use `--efficient --metal-only` for maximum
+measured throughput or omit both flags to keep the original two-epoch schedule.
+
+### Recovery and floor progression
+
+With `--layouts 16`, the Metal simulator trains on 16 towers and rotates cars
+between them at reset. The [wall generation notes](docs/training-wall-research.md)
+cover route and collision checks. The default randomized curriculum allocates
+12% of starts to recovering near pillars, barriers and diagonal link walls.
+The car starts at rest facing the obstacle with room to reverse. If no safe
+pose is available it uses the normal start. A quarter of other tower episodes
+get up to four seconds to recover from their first stall. A hard impact
+ends every episode, including drills and stall recovery. `--no-curriculum` disables both kinds of practice.
+
+A clean escape requires four metres of displacement, forward gear, speed
+of at least 4.5 m/s and no scraping. Resuming a drift increases the bonus.
+Finishing the pickup set earns six extra reward units. A clean bank into
+a new lower floor earns 32 instead of eight, followed by 12 for the first
+pickup there. Assisted ramp drills and repeat visits cannot earn that chain.
+These are trainer rewards. The points shown in the game are unchanged.
+
+### Checkpoints and driver acceptance
+
+The primary tower still supplies the dashboard and level sampling feedback.
+For seeded PPO and FastSAC runs the trainer selects checkpoints on three
+separate towers, normally seven starts each. Ranking combines 75% mean and
+25% weakest start. It rewards drifting and banked descents and penalizes
+inactivity, unresolved recoveries, early ramps, impacts and rough driving.
+Tokyo-only runs use one start per tower. Classic and skidpad modes keep their
+fixed layouts. `--no-eval` skips selection. JSONL records the validation seeds
+and each checkpoint's results separately from the primary course scores.
+
+Run the release check on the saved candidate with the same camera, gearbox,
+engine and differential options used for training.
+
+```sh
+build/release/drift_ai_train --verify-descent --init-bin build/trial.bin
+build/release/drift_ai_train --verify-descent --init-pretrained
+build/release/drift_ai_bench --seed 94001 --seconds 60 --weights build/trial.bin --csv
+```
+
+The benchmark reports per-course pickup, gate, recovery and inactivity
+metrics for any seed using the bundled car setup. Omit `--weights` to compare
+the shipped driver.
+
+Each neural acceptance test starts on the roof with no pickup credit. The driver must bank
+all six gates in order down to B2, with no premature ramp entry, on seeds
+93001, 93002 and 93003 within 180 simulated seconds per tower. Reserve these
+seeds for acceptance. Exit code 0 means pass, 2 means a failed drive and 1
+means invalid input. The trainer and recovery tool check this before writing
+`drift_ai_weights.cpp` via `--out-cpp`. Use a different filename for experiments.
+Check an external candidate's training history separately since raw weight
+files contain no seed metadata.
+
 ## Verification and tools
 
 ```bash
@@ -135,7 +248,7 @@ at wide and portrait sizes. [Automated and hands-on checks](docs/VALIDATION.md)
 - `game/` contains the SDL entry point, both renderers, procedural scenery, HUD and stereo DSP. The generated HUD atlas lives in `game/hud_atlas.hpp`/`game/hud_atlas.cpp`; regenerate it with `python3 tools/build_hud_atlas.py` from the OFL fonts in `game/assets/fonts/`, the VectorCraft pictogram sheet and the MaterialCraft graphite tile in `docs/ui/sources/`.
 - `docs/ui/` holds the HUD art-direction source files and printable artefacts produced with Storytold's open-source tools (FigCraft, VectorCraft, MaterialCraft, CADCraft, TextureCraft, PhotoCraft, LightCraft, EffectCraft, AniCraft, SoundCraft, FilmCraft, DeckCraft, DesignCraft, GridCraft, WordCraft and PDFCraft); [tool provenance and layout measurements](docs/ui/RX-7-HUD-Art-Direction.md) are recorded alongside them. No generative imagery was used.
 - `tools/drift_bench.cpp` reports handling figures by engine map and differential. The `car_glb` build target exports the current car for comparison with `tools/glb_scan.py`.
-- `tools/drift_ai_train.cpp`, `tools/drift_ai_recover.cpp` and `tools/drift_ai_bench.cpp` train, refine and benchmark the headless, muted neural drift AI (`physics/include/drift/drift_ai.hpp`) constrained strictly to player-camera-viewpoint perception (no 360° x-ray, through-wall GPS, or hidden physics/scoring internals), legal car/camera setup parity (transmission, diff, engine map, camera mode, bounded camera rotation & zoom), and 30 Hz 16-bit SDL2 gamepad inputs. Every AI path runs through a shared AI-only `AiInputShaper` (asymmetric steering slew/EMA, trigger deadband/EMA, optional dwell/slew limits), demo traces sample 15 Hz for 20 s with raw+shaped inputs, and `--ai` lets the trained policy drive in `rx7drift`. `--telemetry-csv` exports 75-channel 60 Hz telemetry including raw-vs-shaped controller columns. `drift_ai_recover` uses exact failure snapshots (including shaper state), early-rejection local corrective search, bounded demonstration/rehearsal memory, selective output-row updates, independent validation/holdout splits, protected regression gates and resumable checkpoints; the Metal trainer allocates only the PPO or FastSAC buffers needed by the active algorithm. [Human-like AI input shaper](docs/ai-input-realism.md) · [RL training and telemetry research](docs/drift-ai-training-research.md) · [failure-focused recovery trainer](docs/ai-recovery-training.md)
+- `tools/drift_ai_train.cpp`, `tools/drift_ai_recover.cpp` and `tools/drift_ai_bench.cpp` train, refine and benchmark the headless, muted neural drift AI (`physics/include/drift/drift_ai.hpp`) constrained strictly to player-camera-viewpoint perception (no 360° x-ray, through-wall GPS, or hidden physics/scoring internals), legal car/camera setup parity (transmission, diff, engine map, camera mode, bounded camera rotation & zoom), and 30 Hz 16-bit SDL2 gamepad inputs. Every AI path runs through a shared AI-only `AiInputShaper` (asymmetric steering slew/EMA, trigger deadband/EMA, optional dwell/slew limits), demo traces sample 15 Hz for 20 s with raw+shaped inputs, and `--neural-ai` lets the trained policy drive in `rx7drift`. `--telemetry-csv` exports 75-channel 60 Hz telemetry including raw-vs-shaped controller columns. `drift_ai_recover` uses exact failure snapshots (including shaper state), early-rejection local corrective search, bounded demonstration/rehearsal memory, selective output-row updates, independent validation/holdout splits, protected regression gates and resumable checkpoints; the Metal trainer allocates only the PPO or FastSAC buffers needed by the active algorithm. [Human-like AI input shaper](docs/ai-input-realism.md) · [RL training and telemetry research](docs/drift-ai-training-research.md) · [failure-focused recovery trainer](docs/ai-recovery-training.md)
 - `tools/drift_ai_tui.py` and `tools/drift_drone_render.cpp` (macOS Metal) provide a zero-dependency racing-HUD terminal dashboard (`--demo`, `--train`, `--watch-log`, `--snapshot`) with a 60 fps real-pixel overhead drone camera (Kitty shared-memory / iTerm2 / half-block fallback), strict camera-frustum AI Vision overlay (`V`), AI Brain & Frustum Radar view (`B`), 7-story garage cutaway, Braille gauges, and live score chart.
 - The SDL-free `handling_bench` runs 500 scripted driving cases and pairs results against a frozen baseline. [Handling benchmark and tuning workflow](docs/HANDLING.md)
 - `tools/glb_bake.py` creates the baked mesh header from a donor GLB. [Model reference catalogue](docs/rx7-fd3s-reference-images.md), [third-party notes](docs/THIRD_PARTY.md)

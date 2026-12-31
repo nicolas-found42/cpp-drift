@@ -416,135 +416,214 @@ Garage build_night_shift_floor(double base_z);
 Garage build_slalom_floor(double base_z);
 }  // namespace detail
 
+namespace {
+
+// Random priority per pair, with a separate stream per floor. Avoid implementation-
+// dependent shuffle distributions so a seed is replayable in native and web builds.
+void connect_pillars(Garage& g, std::uint64_t seed) {
+    struct Link {
+        OBB box;
+        std::uint64_t priority;
+        bool diagonal;
+    };
+    std::vector<Link> choices;
+    seed ^= (static_cast<std::uint64_t>(g.floor_index) + 1) * 0xd1b54a32d192ed03ULL;
+    auto next = [&] {
+        auto z = (seed += 0x9e3779b97f4a7c15ULL);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31);
+    };
+    const auto count = g.obstacles.size();
+    for (std::size_t i = 0; i < count; ++i) {
+        if (g.obstacles[i].kind != ObstacleKind::Pillar) continue;
+        for (std::size_t j = i + 1; j < count; ++j) {
+            if (g.obstacles[j].kind != ObstacleKind::Pillar) continue;
+            const Vec2 a = g.obstacles[i].box.center, b = g.obstacles[j].box.center;
+            const Vec2 d = b - a;
+            const double span = length(d);
+            if (span < 7.0 || span > 32.0 || std::max(std::abs(a.x), std::abs(b.x)) > 36.0) continue;
+            const OBB wall{(a + b) * 0.5, {span * 0.5, 0.22}, std::atan2(d.y, d.x)};
+            // Keep a clear launch lane and room to rotate around both ends. Reject
+            // links across islands, other columns and the ramp dividers.
+            if (collide_obb_obb(wall, {g.spawn_pos + Vec2{2.0, 0.0}, {7.0, 4.0}, 0.0}).hit) continue;
+            OBB lane = wall;
+            // Roof light posts sit at the tips of planters. Allow the wall to
+            // leave a post without extending through the planter behind it.
+            lane.half += g.open_air ? Vec2{0.5, 2.8} : Vec2{4.8, 4.8};
+            bool blocked = false;
+            for (std::size_t n = 0; n < count; ++n) {
+                if (n != i && n != j && collide_obb_obb(lane, g.obstacles[n].box).hit) {
+                    blocked = true;
+                    break;
+                }
+            }
+            if (!blocked) choices.push_back({wall, next(), d.x != 0.0 && d.y != 0.0});
+        }
+    }
+    std::sort(choices.begin(), choices.end(), [](const Link& a, const Link& b) {
+        return a.priority < b.priority;
+    });
+    // Alternate cuts and straights. A pillar can only anchor one wall, preventing
+    // closed loops. Keep a car-length buffer between independent walls.
+    for (bool diagonal : {true, false, true, false, true, false}) {
+        for (const auto& candidate : choices) {
+            if (candidate.diagonal != diagonal) continue;
+            OBB lane = candidate.box;
+            lane.half += Vec2{7.5, 7.5};
+            bool blocked = false;
+            for (std::size_t n = count; n < g.obstacles.size(); ++n) {
+                if (collide_obb_obb(lane, g.obstacles[n].box).hit) {
+                    blocked = true;
+                    break;
+                }
+            }
+            if (!blocked) {
+                g.obstacles.push_back({candidate.box, ObstacleKind::LinkWall});
+                break;
+            }
+        }
+    }
+}
+
+std::shared_ptr<const ParkingTower> build_tower(bool randomize, std::uint64_t seed) {
+    auto t = std::make_shared<ParkingTower>();
+    double z = 0.0;
+    t->floors[0] = build_tokyo_b2_floor();
+    t->floors[0].base_z = z;
+    t->floors[0].floor_index = 0;
+    z += t->floors[0].ceiling_height + kFloorSlabThickness;
+
+    t->floors[1] = detail::build_practice_floor(z);
+    t->floors[1].floor_index = 1;
+    z += t->floors[1].ceiling_height + kFloorSlabThickness;
+
+    t->floors[2] = detail::build_plaza_floor(z);
+    t->floors[2].floor_index = 2;
+    z += t->floors[2].ceiling_height + kFloorSlabThickness;
+
+    t->floors[3] = detail::build_figure_eight_floor(z);
+    t->floors[3].floor_index = 3;
+    z += t->floors[3].ceiling_height + kFloorSlabThickness;
+
+    t->floors[4] = detail::build_night_shift_floor(z);
+    t->floors[4].floor_index = 4;
+    z += t->floors[4].ceiling_height + kFloorSlabThickness;
+
+    t->floors[5] = detail::build_slalom_floor(z);
+    t->floors[5].floor_index = 5;
+    z += t->floors[5].ceiling_height + kFloorSlabThickness;
+
+    t->floors[6] = build_open_deck_floor(z);
+    t->floors[6].floor_index = 6;
+
+    // 6 alternating East / West express ramps connecting all 7 floors vertically.
+    t->ramps.reserve(ParkingTower::kFloorCount - 1);
+    for (int f = 0; f + 1 < ParkingTower::kFloorCount; ++f) {
+        const bool east = (f % 2 == 0);
+        Ramp r{};
+        r.lower_floor = f;
+        r.upper_floor = f + 1;
+        r.on_east = east;
+        r.min_x = east ? kRampInnerEdgeX : -kTowerHalfX;
+        r.max_x = east ? kTowerHalfX : -kRampInnerEdgeX;
+        r.low_y = east ? -kRampHalfY : kRampHalfY;
+        r.high_y = east ? kRampHalfY : -kRampHalfY;
+        r.low_z = t->floors[static_cast<std::size_t>(f)].base_z;
+        r.high_z = t->floors[static_cast<std::size_t>(f + 1)].base_z;
+        t->ramps.push_back(r);
+    }
+
+    for (Garage& fl : t->floors) {
+        fl.connected_tower = true;
+        fl.tower_ref = t.get();
+        attach_ramps_to_floor(fl, t->ramps);
+        if (randomize) connect_pillars(fl, seed);
+        // Build L1-resident 20x18 spatial grid once per floor (~1.7 KB).
+        auto grid = std::make_shared<ObstacleGrid>();
+        grid->min_x = fl.min_x;
+        grid->min_y = fl.min_y;
+        const double span_x = std::max(fl.max_x - fl.min_x, 1.0);
+        const double span_y = std::max(fl.max_y - fl.min_y, 1.0);
+        grid->inv_cell_x = static_cast<double>(ObstacleGrid::kNx) / span_x;
+        grid->inv_cell_y = static_cast<double>(ObstacleGrid::kNy) / span_y;
+        grid->obs_count = fl.obstacles.size();
+        if (!fl.obstacles.empty()) {
+            grid->first_x = fl.obstacles.front().box.center.x;
+            grid->last_x = fl.obstacles.back().box.center.x;
+        }
+        constexpr int kCells = ObstacleGrid::kNx * ObstacleGrid::kNy;
+        std::array<std::uint16_t, kCells> counts{};
+        std::array<std::uint16_t, kCells> pcounts{};
+        auto cell_bounds = [&](const OBB& b, int& x0, int& x1, int& y0, int& y1) noexcept {
+            const double r = b.half.x + b.half.y;
+            x0 = std::clamp(static_cast<int>(std::floor((b.center.x - r - grid->min_x) * grid->inv_cell_x)),
+                            0, ObstacleGrid::kNx - 1);
+            x1 = std::clamp(static_cast<int>(std::floor((b.center.x + r - grid->min_x) * grid->inv_cell_x)),
+                            0, ObstacleGrid::kNx - 1);
+            y0 = std::clamp(static_cast<int>(std::floor((b.center.y - r - grid->min_y) * grid->inv_cell_y)),
+                            0, ObstacleGrid::kNy - 1);
+            y1 = std::clamp(static_cast<int>(std::floor((b.center.y + r - grid->min_y) * grid->inv_cell_y)),
+                            0, ObstacleGrid::kNy - 1);
+        };
+        for (std::size_t idx = 0; idx < fl.obstacles.size(); ++idx) {
+            int x0, x1, y0, y1;
+            cell_bounds(fl.obstacles[idx].box, x0, x1, y0, y1);
+            const bool is_p = (fl.obstacles[idx].kind == ObstacleKind::Pillar);
+            for (int cy = y0; cy <= y1; ++cy) {
+                for (int cx = x0; cx <= x1; ++cx) {
+                    const auto cell = static_cast<std::size_t>(cy * ObstacleGrid::kNx + cx);
+                    ++counts[cell];
+                    if (is_p) ++pcounts[cell];
+                }
+            }
+        }
+        std::uint16_t acc = 0, pacc = 0;
+        for (int c = 0; c < kCells; ++c) {
+            const auto cu = static_cast<std::size_t>(c);
+            grid->cell_offsets[cu] = acc;
+            grid->pillar_offsets[cu] = pacc;
+            acc = static_cast<std::uint16_t>(acc + counts[cu]);
+            pacc = static_cast<std::uint16_t>(pacc + pcounts[cu]);
+        }
+        grid->cell_offsets[kCells] = acc;
+        grid->pillar_offsets[kCells] = pacc;
+        grid->obs_indices.resize(acc);
+        grid->pillar_indices.resize(pacc);
+        std::array<std::uint16_t, kCells> cursor = counts;
+        std::array<std::uint16_t, kCells> pcursor = pcounts;
+        for (int c = 0; c < kCells; ++c) {
+            const auto cu = static_cast<std::size_t>(c);
+            cursor[cu] = grid->cell_offsets[cu];
+            pcursor[cu] = grid->pillar_offsets[cu];
+        }
+        for (std::size_t idx = 0; idx < fl.obstacles.size(); ++idx) {
+            int x0, x1, y0, y1;
+            cell_bounds(fl.obstacles[idx].box, x0, x1, y0, y1);
+            const bool is_p = (fl.obstacles[idx].kind == ObstacleKind::Pillar);
+            for (int cy = y0; cy <= y1; ++cy) {
+                for (int cx = x0; cx <= x1; ++cx) {
+                    const auto cell = static_cast<std::size_t>(cy * ObstacleGrid::kNx + cx);
+                    grid->obs_indices[cursor[cell]++] = static_cast<std::uint16_t>(idx);
+                    if (is_p) {
+                        grid->pillar_indices[pcursor[cell]++] = static_cast<std::uint16_t>(idx);
+                    }
+                }
+            }
+        }
+        fl.obstacle_grid = std::move(grid);
+    }
+    return std::const_pointer_cast<const ParkingTower>(t);
+}
+
+}  // namespace
+
+std::shared_ptr<const ParkingTower> make_run_tower(std::uint64_t seed) {
+    return build_tower(true, seed);
+}
+
 std::shared_ptr<const ParkingTower> shared_parking_tower() {
-    static const std::shared_ptr<const ParkingTower> kTower = []() {
-        auto t = std::make_shared<ParkingTower>();
-        double z = 0.0;
-        t->floors[0] = build_tokyo_b2_floor();
-        t->floors[0].base_z = z;
-        t->floors[0].floor_index = 0;
-        z += t->floors[0].ceiling_height + kFloorSlabThickness;
-
-        t->floors[1] = detail::build_practice_floor(z);
-        t->floors[1].floor_index = 1;
-        z += t->floors[1].ceiling_height + kFloorSlabThickness;
-
-        t->floors[2] = detail::build_plaza_floor(z);
-        t->floors[2].floor_index = 2;
-        z += t->floors[2].ceiling_height + kFloorSlabThickness;
-
-        t->floors[3] = detail::build_figure_eight_floor(z);
-        t->floors[3].floor_index = 3;
-        z += t->floors[3].ceiling_height + kFloorSlabThickness;
-
-        t->floors[4] = detail::build_night_shift_floor(z);
-        t->floors[4].floor_index = 4;
-        z += t->floors[4].ceiling_height + kFloorSlabThickness;
-
-        t->floors[5] = detail::build_slalom_floor(z);
-        t->floors[5].floor_index = 5;
-        z += t->floors[5].ceiling_height + kFloorSlabThickness;
-
-        t->floors[6] = build_open_deck_floor(z);
-        t->floors[6].floor_index = 6;
-
-        // 6 alternating East / West express ramps connecting all 7 floors vertically.
-        t->ramps.reserve(ParkingTower::kFloorCount - 1);
-        for (int f = 0; f + 1 < ParkingTower::kFloorCount; ++f) {
-            const bool east = (f % 2 == 0);
-            Ramp r{};
-            r.lower_floor = f;
-            r.upper_floor = f + 1;
-            r.on_east = east;
-            r.min_x = east ? kRampInnerEdgeX : -kTowerHalfX;
-            r.max_x = east ? kTowerHalfX : -kRampInnerEdgeX;
-            r.low_y = east ? -kRampHalfY : kRampHalfY;
-            r.high_y = east ? kRampHalfY : -kRampHalfY;
-            r.low_z = t->floors[static_cast<std::size_t>(f)].base_z;
-            r.high_z = t->floors[static_cast<std::size_t>(f + 1)].base_z;
-            t->ramps.push_back(r);
-        }
-
-        for (Garage& fl : t->floors) {
-            fl.connected_tower = true;
-            fl.tower_ref = t.get();
-            attach_ramps_to_floor(fl, t->ramps);
-            // Build L1-resident 20x18 spatial grid once per floor (~1.7 KB).
-            auto grid = std::make_shared<ObstacleGrid>();
-            grid->min_x = fl.min_x;
-            grid->min_y = fl.min_y;
-            const double span_x = std::max(fl.max_x - fl.min_x, 1.0);
-            const double span_y = std::max(fl.max_y - fl.min_y, 1.0);
-            grid->inv_cell_x = static_cast<double>(ObstacleGrid::kNx) / span_x;
-            grid->inv_cell_y = static_cast<double>(ObstacleGrid::kNy) / span_y;
-            grid->obs_count = fl.obstacles.size();
-            if (!fl.obstacles.empty()) {
-                grid->first_x = fl.obstacles.front().box.center.x;
-                grid->last_x = fl.obstacles.back().box.center.x;
-            }
-            constexpr int kCells = ObstacleGrid::kNx * ObstacleGrid::kNy;
-            std::array<std::uint16_t, kCells> counts{};
-            std::array<std::uint16_t, kCells> pcounts{};
-            auto cell_bounds = [&](const OBB& b, int& x0, int& x1, int& y0, int& y1) noexcept {
-                const double r = b.half.x + b.half.y;
-                x0 = std::clamp(static_cast<int>(std::floor((b.center.x - r - grid->min_x) * grid->inv_cell_x)),
-                                0, ObstacleGrid::kNx - 1);
-                x1 = std::clamp(static_cast<int>(std::floor((b.center.x + r - grid->min_x) * grid->inv_cell_x)),
-                                0, ObstacleGrid::kNx - 1);
-                y0 = std::clamp(static_cast<int>(std::floor((b.center.y - r - grid->min_y) * grid->inv_cell_y)),
-                                0, ObstacleGrid::kNy - 1);
-                y1 = std::clamp(static_cast<int>(std::floor((b.center.y + r - grid->min_y) * grid->inv_cell_y)),
-                                0, ObstacleGrid::kNy - 1);
-            };
-            for (std::size_t idx = 0; idx < fl.obstacles.size(); ++idx) {
-                int x0, x1, y0, y1;
-                cell_bounds(fl.obstacles[idx].box, x0, x1, y0, y1);
-                const bool is_p = (fl.obstacles[idx].kind == ObstacleKind::Pillar);
-                for (int cy = y0; cy <= y1; ++cy) {
-                    for (int cx = x0; cx <= x1; ++cx) {
-                        const auto cell = static_cast<std::size_t>(cy * ObstacleGrid::kNx + cx);
-                        ++counts[cell];
-                        if (is_p) ++pcounts[cell];
-                    }
-                }
-            }
-            std::uint16_t acc = 0, pacc = 0;
-            for (int c = 0; c < kCells; ++c) {
-                const auto cu = static_cast<std::size_t>(c);
-                grid->cell_offsets[cu] = acc;
-                grid->pillar_offsets[cu] = pacc;
-                acc = static_cast<std::uint16_t>(acc + counts[cu]);
-                pacc = static_cast<std::uint16_t>(pacc + pcounts[cu]);
-            }
-            grid->cell_offsets[kCells] = acc;
-            grid->pillar_offsets[kCells] = pacc;
-            grid->obs_indices.resize(acc);
-            grid->pillar_indices.resize(pacc);
-            std::array<std::uint16_t, kCells> cursor = counts;
-            std::array<std::uint16_t, kCells> pcursor = pcounts;
-            for (int c = 0; c < kCells; ++c) {
-                const auto cu = static_cast<std::size_t>(c);
-                cursor[cu] = grid->cell_offsets[cu];
-                pcursor[cu] = grid->pillar_offsets[cu];
-            }
-            for (std::size_t idx = 0; idx < fl.obstacles.size(); ++idx) {
-                int x0, x1, y0, y1;
-                cell_bounds(fl.obstacles[idx].box, x0, x1, y0, y1);
-                const bool is_p = (fl.obstacles[idx].kind == ObstacleKind::Pillar);
-                for (int cy = y0; cy <= y1; ++cy) {
-                    for (int cx = x0; cx <= x1; ++cx) {
-                        const auto cell = static_cast<std::size_t>(cy * ObstacleGrid::kNx + cx);
-                        grid->obs_indices[cursor[cell]++] = static_cast<std::uint16_t>(idx);
-                        if (is_p) {
-                            grid->pillar_indices[pcursor[cell]++] = static_cast<std::uint16_t>(idx);
-                        }
-                    }
-                }
-            }
-            fl.obstacle_grid = std::move(grid);
-        }
-        return std::const_pointer_cast<const ParkingTower>(t);
-    }();
+    static const auto kTower = build_tower(false, 0);
     return kTower;
 }
 

@@ -112,3 +112,32 @@ TEST_CASE(effects, a_hard_hit_tints_the_paint_hot_and_it_fades_back) {
     }
     CHECK(prev == blue.r);
 }
+
+TEST_CASE(effects, floor_objective_props_render_uncollected_pickups_and_gate_states) {
+    drift::Simulation sim(drift::VehicleParams{}, drift::make_tokyo_garage());
+    REQUIRE(sim.pickups().size() == drift::kFloorPickupCount);
+
+    fx::FloorObjectiveProps locked_props;
+    locked_props.build(sim.garage(), sim.pickups(), /*gate_open=*/false, 1.0f);
+    CHECK(locked_props.vertices().size() > 200u);
+    CHECK(locked_props.vertices().size() % 3u == 0u);
+
+    // Collecting all pickups removes the crystal vertices and flips the ramp gate to emerald green.
+    std::array<drift::FloorPickup, drift::kFloorPickupCount> all_done{};
+    for (std::size_t i = 0; i < sim.pickups().size(); ++i) {
+        all_done[i] = sim.pickups()[i];
+        all_done[i].collected = true;
+    }
+    fx::FloorObjectiveProps open_props;
+    open_props.build(sim.garage(), all_done, /*gate_open=*/true, 1.0f);
+    CHECK(open_props.vertices().size() > 0u);
+    CHECK(open_props.vertices().size() < locked_props.vertices().size());
+    bool has_emerald_gate = false;
+    for (const gfx::Vertex& v : open_props.vertices()) {
+        if (v.g > 0.6f && v.r < 0.2f && v.mat == gfx::mat::Emissive) {
+            has_emerald_gate = true;
+            break;
+        }
+    }
+    CHECK(has_emerald_gate);
+}

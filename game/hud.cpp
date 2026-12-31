@@ -132,8 +132,24 @@ struct StatusLine {
     Rgba colour;
 };
 
-auto indicators(const HudState& s) {
-    return std::array<StatusLine, 4>{{
+auto indicators(const HudState& s, char (&pickup_buf)[32]) {
+    std::string_view pk_sv{};
+    Rgba pk_col = kYellow;
+    if (s.pickups_total > 0) {
+        if (s.gate_open) {
+            pk_sv = "GATE OPEN";
+            pk_col = kGreen;
+        } else {
+            char* p = append_sv(pickup_buf, "PICKUPS ");
+            p = append_ull(p, static_cast<unsigned long long>(std::max(0, s.pickups_collected)));
+            *p++ = '/';
+            p = append_ull(p, static_cast<unsigned long long>(s.pickups_total));
+            pk_sv = {pickup_buf, static_cast<std::size_t>(p - pickup_buf)};
+            pk_col = kYellow;
+        }
+    }
+    return std::array<StatusLine, 5>{{
+        {pk_sv, pk_col},
         {s.on_ramp ? "ON RAMP" : "", kYellow},
         {s.assist ? "ASSIST ON" : "", kCyan},
         {s.controller ? "GAMEPAD" : "", kDim},
@@ -272,7 +288,8 @@ void compute_static_layout(HudLayout& l, const HudState& s, std::uint32_t w, std
     l.status_compact = compact;
     const float sw = (compact ? (course ? 130.0f : 85.0f) : 146.0f) * u;
     float sh = (compact ? 18.0f : (course ? 53.0f : 22.0f)) * u;
-    for (const auto& line : indicators(s)) {
+    char pk_buf[32];
+    for (const auto& line : indicators(s, pk_buf)) {
         if (!line.text.empty()) sh += 11.0f * u;
     }
     l.status = {W - m - sw, m, sw, sh};
@@ -327,15 +344,38 @@ void update_banner_layout(HudLayout& L, const HudState& s, std::uint32_t w, std:
     if (s.impact_flash > 0.5) {
         title_sv = "CRASH!";
         colour = kRed;
+    } else if (s.early_ramp_age < 1.8) {
+        title_sv = "EARLY RAMP -50%";
+        line_sv = "CLEAR PICKUPS FIRST";
+        colour = kRed;
+    } else if (s.gate_banked > 0.0 && s.gate_banked_age < 2.2) {
+        title_sv = "GATE BANKED!";
+        char* p = line_buf;
+        *p++ = '+';
+        p = append_with_commas(p, s.gate_banked);
+        p = append_sv(p, " BANKED");
+        line_sv = {line_buf, static_cast<std::size_t>(p - line_buf)};
+        colour = kGreen;
+    } else if (s.gate_open && s.pickup_age < 2.0) {
+        title_sv = "GATE OPEN!";
+        line_sv = "HIT RAMP TO BANK";
+        colour = kGreen;
     } else if (s.drifting) {
         title_sv = s.zigzagging
                        ? "ZIG-ZAG!"
                        : (s.circling ? "CIRCLING!"
-                                     : (s.near_pillar ? "PILLAR CLIP!" : (s.scraping ? "SCRAPING" : "DRIFT!")));
-        colour = (s.zigzagging || s.circling) ? kRed : (s.near_pillar ? kCyan : (s.scraping ? kRed : kAmber));
+                                     : (s.pickup_age < 1.0 && s.pickup_pts > 0.0
+                                            ? "PICKUP!"
+                                            : (s.near_pillar ? "PILLAR CLIP!"
+                                                             : (s.scraping ? "SCRAPING" : "DRIFT!"))));
+        colour = (s.zigzagging || s.circling)
+                     ? kRed
+                     : ((s.pickup_age < 1.0 && s.pickup_pts > 0.0)
+                            ? kYellow
+                            : (s.near_pillar ? kCyan : (s.scraping ? kRed : kAmber)));
     } else if (s.combo > 0.0) {
-        title_sv = "LINK IT";
-        colour = kDim;
+        title_sv = (s.pickup_age < 1.0 && s.pickup_pts > 0.0) ? "PICKUP!" : "LINK IT";
+        colour = (s.pickup_age < 1.0 && s.pickup_pts > 0.0) ? kYellow : kDim;
     } else if (s.banked > 0.0 && s.banked_age < 1.6) {
         char* p = title_buf;
         *p++ = '+';
@@ -344,7 +384,10 @@ void update_banner_layout(HudLayout& L, const HudState& s, std::uint32_t w, std:
         colour = kYellow;
         line_sv = "BANKED";
     }
-    if (s.impact_flash <= 0.5 && s.combo > 0.0) {
+    const bool special_gate_banner =
+        (s.early_ramp_age < 1.8) || (s.gate_banked > 0.0 && s.gate_banked_age < 2.2) ||
+        (s.gate_open && s.pickup_age < 2.0);
+    if (s.impact_flash <= 0.5 && !special_gate_banner && s.combo > 0.0) {
         char* p = line_buf;
         *p++ = '+';
         p = append_with_commas(p, s.combo);
@@ -608,7 +651,8 @@ void draw_location(HudBatch& b, const HudLayout& l, const HudState& s) {
         right_label(b, safe_sv(s.engine_map_name), right - 5 * u, y + 16 * u, px, kDim);
         y += 22.0f * u;
     }
-    for (const auto& line : indicators(s)) {
+    char pk_buf[32];
+    for (const auto& line : indicators(s, pk_buf)) {
         if (line.text.empty()) continue;
         const float width = HudBatch::text_width(line.text, 8 * u) + 10 * u;
         b.rect(right - width, y, width, 11 * u, kPlate);
@@ -904,11 +948,18 @@ void draw_ticket(HudBatch& b, const HudLayout& l, const HudState& s, float W, fl
     }
 
     const float left = x + 12 * u;
-    b.text("PAUSED", left, label_y(y + 46 * u, 28 * u), 28 * u, kInk, false);
-    draw_text_right(b, "一時停止", split - 12 * u, label_y(y + 48 * u, 10 * u, Face::Serif), 10 * u, kInk,
-                    false, 0.5f * u, Face::Serif);
+    if (s.run_end == RunEnd::None) {
+        b.text("PAUSED", left, label_y(y + 46 * u, 28 * u), 28 * u, kInk, false);
+        draw_text_right(b, "一時停止", split - 12 * u, label_y(y + 48 * u, 10 * u, Face::Serif), 10 * u, kInk,
+                        false, 0.5f * u, Face::Serif);
+    } else {
+        const char* title = s.run_end == RunEnd::Crash ? "CRASHED" :
+                            s.run_end == RunEnd::Finish ? "B2 REACHED" : "NO ROUTE";
+        const float size = fit_text_px(title, 25 * u, 153 * u, 12 * u);
+        b.text(title, left, label_y(y + 46 * u, size), size, kInk, false);
+    }
     b.rect(left, y + 65 * u, split - left - 12 * u, u, kInk);
-    const char* labels[] = {"Resume",
+    const char* labels[] = {s.run_end == RunEnd::None ? "Resume" : "New run",
                             "Reset run",
                             "Next floor",
                             s.show_help ? "Close controls" : "Show controls",
@@ -1225,7 +1276,9 @@ const HudLayout& build_hud_cached(HudBatch& b, const HudState& s, std::uint32_t 
         k.handbrake == s.handbrake && k.redline == s.redline && k.rpm_max == s.rpm_max &&
         k.hovered == s.hovered &&
         k.camera_name == cam_sv && k.level_name == lvl_sv && k.floor_code == fcode_sv &&
-        k.on_ramp == s.on_ramp && k.paint_name == paint_sv && k.diff_name == diff_sv &&
+        k.on_ramp == s.on_ramp && k.pickups_collected == s.pickups_collected &&
+        k.pickups_total == s.pickups_total && k.gate_open == s.gate_open &&
+        k.paint_name == paint_sv && k.diff_name == diff_sv &&
         k.engine_map_name == map_sv;
 
     const float W = static_cast<float>(w);
@@ -1253,6 +1306,9 @@ const HudLayout& build_hud_cached(HudBatch& b, const HudState& s, std::uint32_t 
         b.static_key_.level_name.assign(lvl_sv.data(), lvl_sv.size());
         b.static_key_.floor_code.assign(fcode_sv.data(), fcode_sv.size());
         b.static_key_.on_ramp = s.on_ramp;
+        b.static_key_.pickups_collected = s.pickups_collected;
+        b.static_key_.pickups_total = s.pickups_total;
+        b.static_key_.gate_open = s.gate_open;
         b.static_key_.paint_name.assign(paint_sv.data(), paint_sv.size());
         b.static_key_.diff_name.assign(diff_sv.data(), diff_sv.size());
         b.static_key_.engine_map_name.assign(map_sv.data(), map_sv.size());
@@ -1289,6 +1345,11 @@ const HudLayout& build_hud_cached(HudBatch& b, const HudState& s, std::uint32_t 
     draw_needles(b, L, s);
     if (L.banner.visible()) draw_banner(b, L);
     if (L.telemetry.visible()) draw_telemetry(b, L, s);
+    if (s.planning && !s.paused) {
+        const float scale = std::min(L.u, W / 230.f);
+        b.rect(W * .5f - 107 * scale, H * .5f - 16 * scale, 214 * scale, 32 * scale, kYellow);
+        centred(b, "PLANNING ROUTE", W * .5f, H * .5f, 15 * scale, kInk, Face::Mono);
+    }
     if (L.pause.visible()) draw_ticket(b, L, s, W, H);
 
     b.end_frame();

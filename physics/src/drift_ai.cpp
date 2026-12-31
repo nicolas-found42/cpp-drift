@@ -304,11 +304,11 @@ float fp16_to_float(std::uint16_t bits) noexcept {
 void mirror_observation(std::span<float, kAiObsDim> o) noexcept {
     // 1) Odd-parity scalar channels (lateral kinematics, steer, G-ball lat, load L-R, stick X,
     //    camera look-yaw & relative yaw, and visible screen-X centroids).
-    constexpr std::array<std::size_t, 14> kFlipIdx{
+    constexpr std::array<std::size_t, 15> kFlipIdx{
         2, 3, 6, 7, 13,              // v_lat, sin(beta), yaw_rate, steer_angle, accel_lat
         50, 51,                      // rear & front L-R load balance
         52, 57, 59, 61,              // prev left_stick_x, right_stick_x, cam look_yaw, sin(cam_rel_yaw)
-        248, 252, 254,               // screen-X of closest visible pillar, visible up/down ramp
+        242, 248, 252, 254,          // screen-X of closest visible pickup, pillar, visible up/down ramp
     };
     for (std::size_t idx : kFlipIdx) o[idx] = -o[idx];
 
@@ -323,9 +323,14 @@ void mirror_observation(std::span<float, kAiObsDim> o) noexcept {
         std::swap(o[68 + i], o[68 + (kFrustumCols - 1 - i)]);
     }
 
-    // 4) 48-col camera frustum upper depth [116..163]: reverse left <-> right.
-    for (std::size_t i = 0; i < kFrustumCols / 2; ++i) {
-        std::swap(o[116 + i], o[116 + (kFrustumCols - 1 - i)]);
+    // 4a) 24-bin camera frustum upper depth [116..139]: reverse left <-> right.
+    for (std::size_t i = 0; i < kRampBins / 2; ++i) {
+        std::swap(o[116 + i], o[116 + (kRampBins - 1 - i)]);
+    }
+
+    // 4b) 24-bin camera frustum visible floor pickups [140..163]: reverse left <-> right.
+    for (std::size_t i = 0; i < kRampBins / 2; ++i) {
+        std::swap(o[140 + i], o[140 + (kRampBins - 1 - i)]);
     }
 
     // 5) 48-col camera frustum visible surface class [164..211]: reverse left <-> right.
@@ -338,9 +343,10 @@ void mirror_observation(std::span<float, kAiObsDim> o) noexcept {
         std::swap(o[212 + i], o[212 + (kRampBins - 1 - i)]);
     }
 
-    // 7) 8-strip screen min clearances [236..243]: reverse left <-> right.
-    for (std::size_t i = 0; i < 4; ++i) {
-        std::swap(o[236 + i], o[243 - i]);
+    // 7) 4-strip screen min clearances [236..239]: reverse left <-> right.
+    //    ([240..241] HUD pickup progress & gate-open, [243] pickup prox are even; [242] flipped above.)
+    for (std::size_t i = 0; i < 2; ++i) {
+        std::swap(o[236 + i], o[239 - i]);
     }
 
     // 8) Left/right screen half open-space averages [244] <-> [245].
@@ -819,6 +825,7 @@ void extract_observation(const Simulation& sim, const CameraView& cam_view,
 
     std::array<double, kFrustumCols> col_lower_d{};
     std::array<double, kFrustumCols> col_pillar_d{};
+    std::array<float, kFrustumCols> col_upper_prox{};
     col_pillar_d.fill(max_vis + 1.0);
 
     double best_pillar_d = max_vis + 1.0;
@@ -844,8 +851,7 @@ void extract_observation(const Simulation& sim, const CameraView& cam_view,
 
         // [68..115] Lower-band visible proximity to car (occluded by walls, pillars, and barriers).
         out[68u + i] = static_cast<float>(1.0 / (1.0 + d_car_lo / 6.0));
-        // [116..163] Upper-band visible proximity to car (sees over low barriers from chase eye).
-        out[116u + i] = static_cast<float>(1.0 / (1.0 + d_car_up / 6.0));
+        col_upper_prox[i] = static_cast<float>(1.0 / (1.0 + d_car_up / 6.0));
 
         // [164..211] Visible semantic surface class in column i (strictly unoccluded!).
         float surf_sig = 0.0f;
@@ -863,6 +869,89 @@ void extract_observation(const Simulation& sim, const CameraView& cam_view,
             surf_sig = -static_cast<float>(1.0 / (1.0 + d_car_lo / 6.0));
         }
         out[164u + i] = surf_sig;
+    }
+
+    // [116..139] 24-bin upper-band visible proximity to car (max proximity per adjacent pair).
+    for (std::size_t b = 0; b < kRampBins; ++b) {
+        out[116u + b] = std::max(col_upper_prox[b * 2u], col_upper_prox[b * 2u + 1u]);
+    }
+
+    // [140..163] 24-bin strictly camera-visible, line-of-sight occluded floor pickup retina.
+    // Nothing behind the camera, outside the 3D frustum, beyond fog range, or behind solid
+    // walls/pillars can leak into these channels.
+    double best_pk_prox = 0.0;
+    double best_pk_u = 0.0;
+    if (active_ramp == nullptr) {
+        for (const FloorPickup& pk : sim.pickups()) {
+            if (pk.collected) continue;
+            const double dx = pk.pos.x - eye_xy.x;
+            const double dy = pk.pos.y - eye_xy.y;
+            const double d_eye = std::hypot(dx, dy);
+            if (d_eye < 0.25 || d_eye >= max_vis) continue;
+            const double zf = dx * fwd_xy.x + dy * fwd_xy.y;
+            if (zf <= 0.25) continue;
+            const double xr = dx * right_xy.x + dy * right_xy.y;
+            const double u = xr / (zf * tan_half_x);
+            if (std::abs(u) > 1.0) continue;
+
+            // 3D vertical frustum check on the pickup beacon spire [road_z + 0.10 .. road_z + 2.40].
+            const float px = static_cast<float>(pk.pos.x);
+            const float py = static_cast<float>(pk.pos.y);
+            const Vec3f d_lo{px - eye.x, py - eye.y, static_cast<float>(road_z + 0.10) - eye.z};
+            const Vec3f d_hi{px - eye.x, py - eye.y, static_cast<float>(road_z + 2.40) - eye.z};
+            const float z_lo = dot3(d_lo, cam_fwd);
+            const float z_hi = dot3(d_hi, cam_fwd);
+            if (z_lo <= 0.05f && z_hi <= 0.05f) continue;
+            const float v_lo = (z_lo > 0.05f)
+                                   ? (dot3(d_lo, cam_up) / (z_lo * static_cast<float>(tan_half_y)))
+                                   : -2.0f;
+            const float v_hi = (z_hi > 0.05f)
+                                   ? (dot3(d_hi, cam_up) / (z_hi * static_cast<float>(tan_half_y)))
+                                   : 2.0f;
+            if (std::max(v_lo, v_hi) < -1.0f || std::min(v_lo, v_hi) > 1.0f) continue;
+
+            // Exact line-of-sight occlusion test along ray from eye to pickup spire.
+            const Vec2 dir{dx / d_eye, dy / d_eye};
+            bool occluded = false;
+            const double occ_lim = d_eye - 0.15;
+            for (const Wall& w : g.walls) {
+                const double denom = dot(w.normal, dir);
+                if (denom >= -1e-9) continue;
+                const double sd = dot(w.normal, eye_xy) - w.offset;
+                const double t = -sd / denom;
+                if (t > 0.0 && t < occ_lim) {
+                    occluded = true;
+                    break;
+                }
+            }
+            if (!occluded) {
+                for (const Obstacle& ob : g.obstacles) {
+                    if (!obstacle_blocks_upper_band(g, tower, ob, low_eye)) continue;
+                    const PrecompRayObs po = make_precomp_ray_obs(g, tower, ob, eye_xy, low_eye);
+                    const double proj = po.to_x * dir.x + po.to_y * dir.y;
+                    if (proj + po.r <= 0.0 || proj - po.r >= occ_lim) continue;
+                    const double perp = po.to_x * dir.y - po.to_y * dir.x;
+                    if (std::abs(perp) > po.r) continue;
+                    const double t = ray_precomp_obb(dir, po);
+                    if (t < occ_lim) {
+                        occluded = true;
+                        break;
+                    }
+                }
+            }
+            if (occluded) continue;
+
+            const double d_car = std::hypot(pk.pos.x - car_pos.x, pk.pos.y - car_pos.y);
+            const double prox = 1.0 / (1.0 + d_car / 14.0);
+            const auto bin = static_cast<std::size_t>(std::clamp(
+                static_cast<int>(std::floor((u + 1.0) * 0.5 * static_cast<double>(kRampBins))),
+                0, static_cast<int>(kRampBins) - 1));
+            out[140u + bin] = std::max(out[140u + bin], static_cast<float>(prox));
+            if (prox > best_pk_prox) {
+                best_pk_prox = prox;
+                best_pk_u = u;
+            }
+        }
     }
 
     int ramp_bins_vis = 0;
@@ -886,14 +975,25 @@ void extract_observation(const Simulation& sim, const CameraView& cam_view,
         }
     }
 
-    // [236..243] 8 horizontal screen-strip minimum visible clearances (strictly from frustum rays).
-    for (std::size_t st = 0; st < 8u; ++st) {
+    // [236..239] 4 horizontal screen-strip minimum visible clearances (strictly from frustum rays).
+    for (std::size_t st = 0; st < 4u; ++st) {
         double min_d = max_vis;
-        for (std::size_t k = 0; k < 6u; ++k) {
-            min_d = std::min(min_d, col_lower_d[st * 6u + k]);
+        for (std::size_t k = 0; k < 12u; ++k) {
+            min_d = std::min(min_d, col_lower_d[st * 12u + k]);
         }
         out[236u + st] = static_cast<float>(1.0 / (1.0 + min_d / 5.0));
     }
+
+    // [240..243] Visible HUD floor-pickup progress / gate-open badge & closest visible pickup.
+    const std::size_t pk_total = sim.pickups().size();
+    out[240] = (pk_total > 0u)
+                   ? safe_clamp(static_cast<double>(sc.pickups_collected) /
+                                    static_cast<double>(pk_total),
+                                0.0, 1.0)
+                   : 0.0f;
+    out[241] = (pk_total > 0u && sc.gate_open) ? 1.0f : 0.0f;
+    out[242] = safe_clamp(best_pk_u, -1.0, 1.0);
+    out[243] = safe_clamp(best_pk_prox, 0.0, 1.0);
 
     // [244..247] Visible left/right/center screen open-space & strictly in-FOV velocity clearance.
     double left_sum = 0.0, right_sum = 0.0, center_sum = 0.0;
@@ -973,8 +1073,19 @@ inline float dot_f32(const float* a, const float* b, std::size_t n) noexcept {
     for (; j < n; ++j) acc += a[j] * b[j];
     return acc;
 #else
-    float acc = 0.0f;
-    for (std::size_t j = 0; j < n; ++j) acc += a[j] * b[j];
+    // Independent accumulators let the portable compiler vectorize without
+    // fast-math. A fixed pairwise reduction avoids a 384-term rounding chain.
+    constexpr std::size_t lanes = 32;
+    std::array<float, lanes> partial{};
+    std::size_t j = 0;
+    for (; j + lanes <= n; j += lanes) {
+        for (std::size_t k = 0; k < lanes; ++k) partial[k] += a[j + k] * b[j + k];
+    }
+    for (std::size_t step = 1; step < lanes; step *= 2) {
+        for (std::size_t k = 0; k < lanes; k += step * 2) partial[k] += partial[k + step];
+    }
+    float acc = partial[0];
+    for (; j < n; ++j) acc += a[j] * b[j];
     return acc;
 #endif
 }
@@ -1017,14 +1128,14 @@ inline void matvec_tanh(const float* w, const float* b, const float* x, float* y
     }
 #endif
     for (; i < rows; ++i) {
-        y[i] = std::tanh(b[i] + dot_f32(w + i * cols, x, cols));
+        y[i] = static_cast<float>(std::tanh(static_cast<double>(b[i] + dot_f32(w + i * cols, x, cols))));
     }
 }
 
 }  // namespace
 
-void evaluate_policy(const PolicyWeights& weights, std::span<const float, kAiObsDim> obs,
-                     std::span<float, kAiActDim> out) noexcept {
+void evaluate_policy_hidden2(const PolicyWeights& weights, std::span<const float, kAiObsDim> obs,
+                             std::span<float, kAiHidden2> out_h2) noexcept {
     const float* p = weights.data.data();
     const float* w1 = p;
     p += kAiW1Size;
@@ -1033,21 +1144,28 @@ void evaluate_policy(const PolicyWeights& weights, std::span<const float, kAiObs
     const float* w2 = p;
     p += kAiW2Size;
     const float* b2 = p;
-    p += kAiB2Size;
-    const float* w3 = p;
-    p += kAiW3Size;
-    const float* b3 = p;
 
     alignas(16) std::array<float, kAiHidden1> h1{};
     matvec_tanh(w1, b1, obs.data(), h1.data(), kAiHidden1, kAiObsDim);
+    matvec_tanh(w2, b2, h1.data(), out_h2.data(), kAiHidden2, kAiHidden1);
+}
 
-    alignas(16) std::array<float, kAiHidden2> h2{};
-    matvec_tanh(w2, b2, h1.data(), h2.data(), kAiHidden2, kAiHidden1);
-
+void evaluate_policy_from_hidden2(const PolicyWeights& weights,
+                                  std::span<const float, kAiHidden2> h2,
+                                  std::span<float, kAiActDim> out) noexcept {
+    const float* w3 = weights.data.data() + kAiW1Size + kAiB1Size + kAiW2Size + kAiB2Size;
+    const float* b3 = w3 + kAiW3Size;
     for (std::size_t i = 0; i < kAiActDim; ++i) {
         const float acc = b3[i] + dot_f32(w3 + i * kAiHidden2, h2.data(), kAiHidden2);
         out[i] = std::isfinite(acc) ? acc : 0.0f;
     }
+}
+
+void evaluate_policy(const PolicyWeights& weights, std::span<const float, kAiObsDim> obs,
+                     std::span<float, kAiActDim> out) noexcept {
+    alignas(16) std::array<float, kAiHidden2> h2{};
+    evaluate_policy_hidden2(weights, obs, h2);
+    evaluate_policy_from_hidden2(weights, h2, out);
 }
 
 void AiInputShaper::reset() noexcept {
@@ -1196,7 +1314,12 @@ ControllerInput AiInputShaper::apply(const ControllerInput& raw) noexcept {
 ControllerInput decode_controller_action(std::span<const float, kAiActDim> logits,
                                          int& shift_cooldown, int& cam_cooldown) noexcept {
     ControllerInput pad{};
-    pad.left_stick_x = quantize_signed_axis(std::tanh(logits[0]));
+    // A one-ULP tanhf difference can move a stick by one count at the
+    // rounding boundary and feed back into every subsequent camera frame.
+    const auto stick = [](float x) {
+        return quantize_signed_axis(static_cast<float>(std::tanh(static_cast<double>(x))));
+    };
+    pad.left_stick_x = stick(logits[0]);
     pad.right_trigger = quantize_trigger_axis(sigmoid_f(logits[1]));
     pad.left_trigger = quantize_trigger_axis(sigmoid_f(logits[2]));
     pad.button_a = logits[3] > 0.0f;
@@ -1212,8 +1335,8 @@ ControllerInput decode_controller_action(std::span<const float, kAiActDim> logit
         shift_cooldown = 7;
     }
 
-    pad.right_stick_x = quantize_signed_axis(std::tanh(logits[7]));
-    pad.right_stick_y = quantize_signed_axis(std::tanh(logits[8]));
+    pad.right_stick_x = stick(logits[7]);
+    pad.right_stick_y = stick(logits[8]);
 
     if (cam_cooldown > 0) {
         --cam_cooldown;
@@ -1238,6 +1361,14 @@ ControllerInput DriftAiDriver::sample_controller(const Simulation& sim,
     std::array<float, kAiObsDim> obs{};
     std::array<float, kAiActDim> logits{};
     extract_observation(sim, last_cam_view_, last_pad_, obs);
+#ifndef DRIFT_AI_HAS_NEON
+    // Restrict rounding to live portable camera data. Generic policy evaluation
+    // needs full precision to preserve observation normalization and weight folding.
+    for (float& value : obs) {
+        const auto bits = std::bit_cast<std::uint32_t>(value);
+        value = std::bit_cast<float>((bits + 0x80u) & 0xffffff00u);
+    }
+#endif
     evaluate_policy(*weights_, obs, logits);
     last_raw_pad_ = decode_controller_action(logits, shift_cooldown_, cam_cooldown_);
     last_pad_ = shaper_.apply(last_raw_pad_);
@@ -1310,6 +1441,11 @@ AiEvalMetrics evaluate_policy_headless(const PolicyWeights& weights, const Garag
     double min_y = sim.state().pos.y, max_y = sim.state().pos.y;
     std::uint32_t floor_mask = 1u << static_cast<unsigned>(std::clamp(sim.state().floor_index, 0, 15));
     int prev_floor = sim.state().floor_index;
+    int stationary_ticks = 0;
+    unsigned consecutive_slow = 0;
+    bool recovering = false;
+    Vec2 recovery_start{};
+    AiDescentProgress descent(prev_floor);
     std::unordered_set<std::int64_t> cells;
     cells.reserve(256);
 
@@ -1321,7 +1457,6 @@ AiEvalMetrics evaluate_policy_headless(const PolicyWeights& weights, const Garag
     cells.insert(cell_key(sim.state().floor_index, sim.state().pos));
 
     for (int t = 0; t < total_ticks; ++t) {
-        const double prev_combo = sim.score().combo;
         const ControlInput in = driver.next_control(sim);
         if (t % kAiControlSubsteps == 0) {
             const ControllerInput shaped_pad = driver.last_controller();
@@ -1366,6 +1501,9 @@ AiEvalMetrics evaluate_policy_headless(const PolicyWeights& weights, const Garag
         max_x = std::max(max_x, st.pos.x);
         min_y = std::min(min_y, st.pos.y);
         max_y = std::max(max_y, st.pos.y);
+        if (spd < 1.0) ++stationary_ticks;
+        consecutive_slow = spd < 1.0 ? consecutive_slow + 1 : 0;
+        descent.observe(prev_floor, st.floor_index, sc);
         if (st.floor_index != prev_floor) {
             ++m.floor_changes;
             prev_floor = st.floor_index;
@@ -1388,11 +1526,21 @@ AiEvalMetrics evaluate_policy_headless(const PolicyWeights& weights, const Garag
         if (sc.circling) ++circle_ticks;
         if (sc.zigzagging) ++zigzag_ticks;
         if (sc.scraping) ++scrape_ticks;
-        if (sc.combo_lost_to_impact) {
+        if (sc.crashed) {
             ++m.impacts;
-        } else if (prev_combo == 0.0 && sim.last_impact_impulse() > 0.0 &&
-                   sim.last_impact_impulse() > configured.mass * sim.garage().combo_crash_speed * 0.5) {
-            ++m.impacts;
+            // Keep the requested evaluation horizon as the denominator so
+            // a short burst followed by a crash cannot win on points/sec.
+            stationary_ticks += total_ticks - t - 1;
+            break;
+        }
+        if (!recovering && consecutive_slow >= 2 * Simulation::kHz) {
+            recovering = true;
+            recovery_start = st.pos;
+            ++m.recovery_attempts;
+        } else if (recovering && !sc.scraping && st.gear > 0 && spd >= 4.5 &&
+                   length(st.pos - recovery_start) >= 4.0) {
+            ++m.recoveries;
+            recovering = false;
         }
         m.banked_score = sc.total;
     }
@@ -1410,6 +1558,12 @@ AiEvalMetrics evaluate_policy_headless(const PolicyWeights& weights, const Garag
     m.zigzag_fraction = static_cast<double>(zigzag_ticks) / static_cast<double>(total_ticks);
     m.scrape_fraction = static_cast<double>(scrape_ticks) / static_cast<double>(total_ticks);
     m.rapid_flips = final_sc.rapid_flips;
+    m.pickups_collected = final_sc.total_pickups_collected;
+    m.floors_cleared = final_sc.floors_cleared;
+    m.early_ramp_entries = final_sc.early_ramp_entries;
+    m.stationary_fraction = static_cast<double>(stationary_ticks) / static_cast<double>(total_ticks);
+    m.banked_descents = std::popcount(descent.mask);
+    m.completed_descent = descent.complete;
     m.mean_speed_ms = speed_sum / static_cast<double>(total_ticks);
     m.mean_beta_deg = (drift_ticks > 0) ? (drift_beta_sum / static_cast<double>(drift_ticks)) : 0.0;
     const double sample_denom =

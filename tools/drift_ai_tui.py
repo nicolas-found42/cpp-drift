@@ -1212,6 +1212,8 @@ class HudState:
         }
         self.plr = [1.0 / 7.0] * 7
         self.phase = "ppo"
+        self.best_step = 0
+        self.stopped_early = False
 
         self.courses: list[dict[str, Any]] = []
         self.eval_history: list[tuple[int, float]] = []  # real (update_step, mean_60s_score)
@@ -1444,7 +1446,10 @@ class HudState:
             self.phase = str(rec.get("phase", self.phase))
             self.wall_s = float(rec.get("wall_s", self.wall_s))
             step = int(rec.get("step", self.upd))
-            if self.phase == "es_polish":
+            if self.phase == "final":
+                self.best_step = int(rec.get("best_step", 0))
+                self.stopped_early = bool(rec.get("stopped_early", False))
+            if self.phase in ("es_polish", "final"):
                 self.upd = step
                 self.total_updates = max(1, int(rec.get("total", self.total_updates)))
             courses = list(rec.get("courses", []))
@@ -2555,6 +2560,9 @@ def draw_corner_minimap(can: PixelCanvas, st: HudState, df: DisplayFrame,
                 for px in range(min(x0, x1), max(x0, x1) + 1):
                     can.set_px(px, py, rc)
 
+    for ax, ay, bx, by in st.floors_by_idx.get(view_fl, {}).get("links", ()):
+        can.line(*to_mm(ax, ay), *to_mm(bx, by), C_AMBER)
+
     # Faint pillars
     fl_info = st.floors_by_idx.get(view_fl, {})
     for px_w, py_w in fl_info.get("pillars", []):
@@ -2619,6 +2627,9 @@ def draw_external_minimap(buf: ScreenBuffer, st: HudState, df: DisplayFrame,
             for py in range(min(y0, y1), max(y0, y1) + 1):
                 for px in range(min(x0, x1), max(x0, x1) + 1):
                     can.set_px(px, py, rc)
+
+    for ax, ay, bx, by in st.floors_by_idx.get(view_fl, {}).get("links", ()):
+        can.line(*to_mm(ax, ay), *to_mm(bx, by), C_AMBER)
 
     # Subtle structural pillars (blended softly so they never smear into solid walls)
     for px_w, py_w in st.floors_by_idx.get(view_fl, {}).get("pillars", []):
@@ -3004,6 +3015,9 @@ def render_map_panel(buf: ScreenBuffer, st: HudState, df: DisplayFrame,
                 else:
                     can.blend_px(p_c[0], p_c[1], MAP_DRIVE_TRAIL, 0.55 * fade)
         prev_s = sk
+
+    for ax, ay, bx, by in st.floors_by_idx.get(view_fl, {}).get("links", ()):
+        can.line(*world_to_px(ax, ay), *world_to_px(bx, by), C_AMBER)
 
     # 4. Solid Structural Pillars with Drop Shadow (popping off the floor in 2.5D)
     fl_info = st.floors_by_idx.get(view_fl, {})
@@ -4033,6 +4047,10 @@ def compose_screen(st: HudState, cols: int, rows: int) -> ScreenBuffer:
             f"Training {n_env} cars live · {st.sps/1000.0:.0f}k ticks/s · "
             f"Score accuracy {ev_s} · Exploration {sig_s} · Batch {st.mean_kmh_batch:.0f} km/h ({st.zz_flips_batch} flips)"
         )
+        if st.phase == "final":
+            sub_line = f"{n_env} cars · {st.upd} updates · Elapsed {fmt_hms(st.wall_s)}"
+            if st.best_step:
+                sub_line += f" · Best checkpoint at update {st.best_step}"
         buf.text(2, 1, sub_line, C_GRAY, BG_PANEL, max_w=cols - 4)
     else:
         buf.text(2, 1, "An AI driving a simulated Mazda RX-7 through a 7-floor Tokyo parking garage.", C_GRAY, BG_PANEL, max_w=cols - 4)
@@ -4040,6 +4058,8 @@ def compose_screen(st: HudState, cols: int, rows: int) -> ScreenBuffer:
     # Top-right: Replay OR Live progress (never both!)
     if st.mode == "LIVE":
         phase_name = "Live training (polish)" if st.phase == "es_polish" else "Live training"
+        if st.phase == "final":
+            phase_name = "Stopped early" if st.stopped_early else "Training complete"
         pct = clamp(st.upd / max(1, st.total_updates), 0.0, 1.0)
         prog_txt = f"{phase_name}  {st.upd}/{st.total_updates}  "
         end_txt = f"  {int(round(pct * 100)):3d}%"

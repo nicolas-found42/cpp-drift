@@ -111,6 +111,10 @@ enum class MetalTrainMode : std::uint8_t {
 };
 
 struct GpuSimInitConfig {
+    std::shared_ptr<const ParkingTower> tower;
+    unsigned layouts{1};
+    unsigned ane_every{};
+    bool ane_optional{};
     DriverSetup setup{};
     int train_mode{1};  // 0=Tokyo, 1=All, 2=Hybrid, 3=Skidpad
     int n_envs{768};
@@ -130,6 +134,9 @@ struct GpuSimInitConfig {
 };
 
 struct GpuSimPpoResult {
+    bool failed{};
+    unsigned ane_batches{};
+    int continued{}, escaped{};
     GpuPpoStats ppo{};
     double ev{0.0};
     double ret_mean{0.0};
@@ -224,7 +231,8 @@ public:
     void launch_fastsac_updates(const GpuFastSacConfig& cfg);
     GpuFastSacStats wait_fastsac_updates();
 
-    // Track C: 100% GPU-Resident 240 Hz RX-7 Simulator + Obs + GAE + Exact On-Policy Single-CB PPO
+    // Track C: Metal simulation, optional Core ML inference and on-policy PPO
+    bool ane_enabled() const;
     bool init_gpu_sim(const GpuSimInitConfig& sim_cfg);
     void reset_gpu_sim(bool skidpad_stage, std::uint64_t seed);
     void update_gpu_sim_plr(const float plr_probs[7]);

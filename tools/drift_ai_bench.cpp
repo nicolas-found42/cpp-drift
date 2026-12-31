@@ -1,19 +1,23 @@
 // Headless, muted evaluator for the trained drift AI policy.
 // Runs strictly through the legal 30 Hz 16-bit gamepad ControllerInput pipeline from genuine
 // Simulation::reset() on every course (zero SDL, zero audio, zero window dependencies).
-// Usage: drift_ai_bench [--seconds S] [--csv] [--baseline] [--trace-json COURSE_IDX]
+// Usage: drift_ai_bench [--weights FILE] [--seed N] [--seconds S] [--csv] [--baseline] [--trace-json COURSE_IDX]
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <memory>
 #include <string_view>
 
 #include <unordered_set>
 
 #include "drift/drift_ai.hpp"
+#include "drift/descent.hpp"
 
 namespace {
 
@@ -68,7 +72,6 @@ AiEvalMetrics run_scripted_baseline(const Garage& garage, double duration_s) noe
             held.shift = 0;
         }
 
-        const double prev_combo = sim.score().combo;
         sim.step(held);
         const DriftScore& sc = sim.score();
         const CarState& st = sim.state();
@@ -96,12 +99,9 @@ AiEvalMetrics run_scripted_baseline(const Garage& garage, double duration_s) noe
         if (sc.circling) ++circle_ticks;
         if (sc.zigzagging) ++zigzag_ticks;
         if (sc.scraping) ++scrape_ticks;
-        if (prev_combo > 0.0 && sc.combo == 0.0 && sc.total <= m.banked_score + 1e-9) {
+        if (sc.crashed) {
             ++m.impacts;
-        } else if (prev_combo == 0.0 &&
-                   sim.last_impact_impulse() >
-                       sim.params().mass * sim.garage().combo_crash_speed * 0.5) {
-            ++m.impacts;
+            break;
         }
         m.banked_score = sc.total;
     }
@@ -148,10 +148,9 @@ double measure_inference_us(const PolicyWeights& w, const DriverSetup& setup) no
 }
 
 void emit_trace_json(const PolicyWeights& policy, const DriverSetup& setup, int course_idx,
-                     double seconds) {
+                     double seconds, const std::shared_ptr<const ParkingTower>& tower) {
     const auto n_levels = static_cast<int>(Level::Count);
     const Level lv = static_cast<Level>(std::clamp(course_idx, 0, n_levels - 1));
-    const auto tower = shared_parking_tower();
     std::printf("{\"half_x\":%.1f,\"half_y\":%.1f,\"course_idx\":%d,\"actor_params\":%zu,"
                 "\"obs_dim\":%zu,\"setup\":{\"camera\":\"%s\",\"diff\":\"%s\",\"engine\":\"%s\","
                 "\"trans\":\"%s\"},\"floors\":[",
@@ -171,6 +170,16 @@ void emit_trace_json(const PolicyWeights& policy, const DriverSetup& setup, int 
             fp = false;
             std::printf("[%.1f,%.1f]", o.box.center.x, o.box.center.y);
         }
+        std::printf("],\"links\":[");
+        bool first_link = true;
+        for (const Obstacle& o : fl.obstacles) {
+            if (o.kind != ObstacleKind::LinkWall) continue;
+            if (!first_link) std::printf(",");
+            first_link = false;
+            const Vec2 d = heading_vec(o.box.angle) * o.box.half.x;
+            std::printf("[%.2f,%.2f,%.2f,%.2f]", o.box.center.x - d.x, o.box.center.y - d.y,
+                        o.box.center.x + d.x, o.box.center.y + d.y);
+        }
         std::printf("]}");
     }
     std::printf("],\"ramps\":[");
@@ -186,7 +195,7 @@ void emit_trace_json(const PolicyWeights& policy, const DriverSetup& setup, int 
     for (int i = 0; i < n_levels; ++i) {
         const Level clv = static_cast<Level>(i);
         const AiEvalMetrics m =
-            evaluate_policy_headless(policy, make_garage(clv), seconds, VehicleParams{}, setup);
+            evaluate_policy_headless(policy, make_garage(clv, tower), seconds, VehicleParams{}, setup);
         if (i > 0) std::printf(",");
         std::printf(
             "{\"idx\":%d,\"code\":\"%s\",\"name\":\"%s\",\"score\":%.0f,\"pts_s\":%.1f,"
@@ -204,7 +213,7 @@ void emit_trace_json(const PolicyWeights& policy, const DriverSetup& setup, int 
             m.throttle_brake_overlap_fraction);
     }
     std::printf("],\"trace\":[");
-    Simulation sim(apply_driver_setup(VehicleParams{}, setup), make_garage(lv));
+    Simulation sim(apply_driver_setup(VehicleParams{}, setup), make_garage(lv, tower));
     DriftAiDriver drv(policy, setup);
     const int total_ticks = static_cast<int>(std::llround(seconds * Simulation::kHz));
     constexpr int kSampleEvery = 16;  // 240 / 16 = 15 Hz smooth live playback
@@ -212,6 +221,7 @@ void emit_trace_json(const PolicyWeights& policy, const DriverSetup& setup, int 
     for (int t = 0; t < total_ticks; ++t) {
         const ControlInput in = drv.next_control(sim);
         sim.step(in);
+        if (sim.score().crashed) break;
         if (t % kSampleEvery != 0) continue;
         const CarState& st = sim.state();
         const DriftScore& sc = sim.score();
@@ -273,7 +283,8 @@ void emit_trace_json(const PolicyWeights& policy, const DriverSetup& setup, int 
 }
 
 void emit_telemetry_csv(const PolicyWeights& policy, const DriverSetup& setup, int course_idx,
-                        double seconds, int hz, const char* path) {
+                        double seconds, int hz, const char* path,
+                        const std::shared_ptr<const ParkingTower>& tower) {
     FILE* fp = std::fopen(path, "w");
     if (!fp) {
         std::fprintf(stderr, "failed to open telemetry CSV: %s\n", path);
@@ -281,7 +292,7 @@ void emit_telemetry_csv(const PolicyWeights& policy, const DriverSetup& setup, i
     }
     const auto n_levels = static_cast<int>(Level::Count);
     const Level lv = static_cast<Level>(std::clamp(course_idx, 0, n_levels - 1));
-    Simulation sim(apply_driver_setup(VehicleParams{}, setup), make_garage(lv));
+    Simulation sim(apply_driver_setup(VehicleParams{}, setup), make_garage(lv, tower));
     DriftAiDriver drv(policy, setup);
     const int sim_hz = static_cast<int>(Simulation::kHz);
     const int step_every = std::max(1, sim_hz / std::clamp(hz, 1, sim_hz));
@@ -303,6 +314,7 @@ void emit_telemetry_csv(const PolicyWeights& policy, const DriverSetup& setup, i
     for (int t = 0; t < total_ticks; ++t) {
         const ControlInput in = drv.next_control(sim);
         sim.step(in);
+        if (sim.score().crashed) break;
         if (t % step_every != 0) continue;
         const CarState& st = sim.state();
         const DriftScore& sc = sim.score();
@@ -358,11 +370,61 @@ void emit_telemetry_csv(const PolicyWeights& policy, const DriverSetup& setup, i
                 sim_hz / step_every, seconds, path);
 }
 
+// Play every planned command on a fresh live simulation. Search results
+// alone never count as passes, and a failed plan is a failed trial.
+int run_descent(std::uint64_t seed, double limit, bool csv) {
+    Simulation sim(apply_driver_setup(VehicleParams{}, pretrained_drift_setup()),
+                   make_garage(Level::OpenDeck, make_run_tower(seed)));
+    sim.set_pickup_seed(seed);
+    DescentDriver driver;
+    const auto start = std::chrono::steady_clock::now();
+    const bool planned = driver.plan(sim);
+    const auto planning = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    AiDescentProgress run(sim.state().floor_index);
+    unsigned scrapes = 0, drifting = 0;
+    const auto seconds = [&] { return static_cast<double>(sim.ticks()) * Simulation::kDt; };
+    while (planned && !driver.exhausted() && !run.complete && (limit == 0.0 || seconds() < limit)) {
+        const int from = sim.state().floor_index;
+        sim.step(driver.next_control());
+        const auto& sc = sim.score();
+        if (sc.crashed) break;
+        if (sc.scraping) ++scrapes;
+        if (sc.drifting) ++drifting;
+        run.observe(from, sim.state().floor_index, sc);
+        if (sc.gate_banked_this_tick && !csv)
+            std::printf("%6.2fs  %s -> %s   pickups %2d   banked %7.0f   total %7.0f\n",
+                        seconds(), floor_code(level_for_floor_index(from)), floor_code(sim.garage().level),
+                        sc.total_pickups_collected, sc.last_gate_bank, sc.total);
+    }
+    const auto& sc = sim.score();
+    const bool passed = run.complete && !sc.crashed && sc.early_ramp_entries == 0 &&
+                        sc.floors_cleared == ParkingTower::kFloorCount - 1 &&
+                        sc.total_pickups_collected == (ParkingTower::kFloorCount - 1) * kFloorPickupCount;
+    const double drift_pct = 100.0 * drifting / static_cast<double>(std::max<std::uint64_t>(sim.ticks(), 1));
+    if (csv) {
+        std::puts("seed,planned,completed,floor,pickups,banks,early,scrape_ticks,crashed,seconds,planning_s,drift_pct,score");
+        std::printf("%llu,%d,%d,%d,%d,%d,%d,%u,%d,%.3f,%.3f,%.2f,%.1f\n",
+                    static_cast<unsigned long long>(seed), planned, passed, sim.state().floor_index,
+                    sc.total_pickups_collected, sc.floors_cleared, sc.early_ramp_entries, scrapes,
+                    sc.crashed, seconds(), planning, drift_pct, sc.total);
+    } else {
+        std::printf("Map-assisted descent  seed %llu  planning %.2fs  driving %.2fs  drift %.1f%%\n"
+                    "Banks %d  early %d  scrape ticks %u  crashes %d  %s\n",
+                    static_cast<unsigned long long>(seed), planning, seconds(), drift_pct, sc.floors_cleared,
+                    sc.early_ramp_entries, scrapes, sc.crashed, passed ? "PASS" : planned ? "FAIL" : "NO ROUTE");
+    }
+    return passed ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     double seconds = 60.0;
+    const char* weights_path = nullptr;
+    auto tower = shared_parking_tower();
     bool csv = false;
+    bool descent = false, timed = false;
+    std::uint64_t seed = 2027;
     bool show_baseline = false;
     int trace_course = -1;
     int telem_course = 0;
@@ -371,11 +433,25 @@ int main(int argc, char** argv) {
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view a = argv[i];
-        if (a == "--csv") {
+        if (a == "--weights" && i + 1 < argc) {
+            weights_path = argv[++i];
+        } else if (a == "--seed" && i + 1 < argc) {
+            const std::string_view value = argv[++i];
+            const auto end = value.data() + value.size();
+            const auto parsed = std::from_chars(value.data(), end, seed);
+            if (parsed.ec != std::errc{} || parsed.ptr != end) {
+                std::fprintf(stderr, "--seed requires an unsigned integer\n");
+                return 2;
+            }
+            tower = make_run_tower(seed);
+        } else if (a == "--descent") {
+            descent = true;
+        } else if (a == "--csv") {
             csv = true;
         } else if (a == "--baseline") {
             show_baseline = true;
         } else if (a == "--seconds" && i + 1 < argc) {
+            timed = true;
             seconds = std::atof(argv[++i]);
         } else if (a == "--trace-json" && i + 1 < argc) {
             trace_course = std::atoi(argv[++i]);
@@ -386,12 +462,12 @@ int main(int argc, char** argv) {
         } else if (a == "--telemetry-hz" && i + 1 < argc) {
             telem_hz = std::atoi(argv[++i]);
         } else if (a == "--help" || a == "-h") {
-            std::printf("usage: %s [--seconds S] [--csv] [--baseline] [--trace-json COURSE_IDX] "
+            std::printf("usage: %s [--descent | --weights FILE] [--seed N] [--seconds S] [--csv] [--baseline] [--trace-json COURSE_IDX] "
                         "[--telemetry-csv PATH] [--telemetry-course IDX] [--telemetry-hz HZ]\n",
                         argv[0]);
             return 0;
         } else {
-            std::fprintf(stderr, "usage: %s [--seconds S] [--csv] [--baseline] [--trace-json COURSE_IDX] "
+            std::fprintf(stderr, "usage: %s [--descent | --weights FILE] [--seed N] [--seconds S] [--csv] [--baseline] [--trace-json COURSE_IDX] "
                                  "[--telemetry-csv PATH] [--telemetry-course IDX] [--telemetry-hz HZ]\n",
                          argv[0]);
             return 2;
@@ -402,14 +478,34 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    const PolicyWeights& policy = pretrained_drift_policy();
+    if (descent) {
+        if (weights_path || show_baseline || trace_course >= 0 || telem_csv_path) {
+            std::fprintf(stderr, "--descent accepts only --seed, --seconds and --csv\n");
+            return 2;
+        }
+        return run_descent(seed, timed ? seconds : 0.0, csv);
+    }
+    std::unique_ptr<PolicyWeights> loaded;
+    if (weights_path) {
+        loaded = std::make_unique<PolicyWeights>();
+        std::ifstream file(weights_path, std::ios::binary);
+        auto& values = loaded->data;
+        const auto bytes = static_cast<std::streamsize>(values.size() * sizeof(float));
+        if (!file.read(reinterpret_cast<char*>(values.data()), bytes) ||
+            file.peek() != std::char_traits<char>::eof() ||
+            !std::all_of(values.begin(), values.end(), [](float v) { return std::isfinite(v); })) {
+            std::fprintf(stderr, "Invalid policy file %s\n", weights_path);
+            return 2;
+        }
+    }
+    const PolicyWeights& policy = loaded ? *loaded : pretrained_drift_policy();
     const DriverSetup& setup = pretrained_drift_setup();
     if (telem_csv_path != nullptr) {
-        emit_telemetry_csv(policy, setup, telem_course, seconds, telem_hz, telem_csv_path);
+        emit_telemetry_csv(policy, setup, telem_course, seconds, telem_hz, telem_csv_path, tower);
         return 0;
     }
     if (trace_course >= 0) {
-        emit_trace_json(policy, setup, trace_course, seconds);
+        emit_trace_json(policy, setup, trace_course, seconds, tower);
         return 0;
     }
     const auto n_levels = static_cast<std::size_t>(Level::Count);
@@ -418,7 +514,8 @@ int main(int argc, char** argv) {
         std::printf("policy,course,seconds,score,points_per_s,max_mult,drift_pct,clip_pct,"
                     "circle_pct,zigzag_pct,rapid_flips,mean_kmh,mean_beta_deg,cells,span_m,"
                     "floors,links,impacts,shifts,max_gear,jitr,raw_jitr,th_rms,br_rms,th_rev,hb_tog,"
-                    "ped_ovl\n");
+                    "ped_ovl,pickups,banks,banked_descents,early_ramps,stationary_pct,"
+                    "recovery_attempts,recoveries,completed_descent\n");
     } else {
         const double infer_us = measure_inference_us(policy, setup);
         std::printf("RX-7 Drift AI Headless Benchmark (%.0fs, 30 Hz player-camera gamepad [%s, %s, %s, %s], %zu params, "
@@ -426,9 +523,9 @@ int main(int argc, char** argv) {
                     seconds, camera_mode_name(setup.camera_mode), diff_name(setup.diff_type),
                     engine_map_name(setup.engine_map),
                     setup.manual_transmission ? "MANUAL" : "AUTO", kAiParamCount, infer_us);
-        std::printf("%-14s %8s %7s %5s %5s %5s %5s %5s %5s %6s %6s %5s %4s %4s %4s %5s\n", "COURSE",
+        std::printf("%-14s %8s %7s %5s %5s %5s %5s %5s %5s %6s %6s %5s %4s %4s %4s %4s %5s\n", "COURSE",
                     "SCORE", "PTS/S", "MULT", "DRIFT", "CLIP", "CIRC", "ZZ", "FLIPS", "KM/H",
-                    "BETA", "CELLS", "FLRS", "IMP", "GEAR", "JITR");
+                    "BETA", "CELLS", "FLRS", "PKUP", "CLR", "IMP", "JITR");
     }
 
     double sum_pps = 0.0;
@@ -443,10 +540,13 @@ int main(int argc, char** argv) {
     double sum_ovl = 0.0;
     int total_flips = 0;
     int total_impacts = 0;
+    int total_pickups = 0;
+    int total_cleared = 0;
+    int total_early = 0;
     for (std::size_t i = 0; i < n_levels; ++i) {
         const Level lv = static_cast<Level>(i);
         const AiEvalMetrics m =
-            evaluate_policy_headless(policy, make_garage(lv), seconds, VehicleParams{}, setup);
+            evaluate_policy_headless(policy, make_garage(lv, tower), seconds, VehicleParams{}, setup);
         sum_pps += m.points_per_second;
         sum_circ += m.circle_fraction;
         sum_zz += m.zigzag_fraction;
@@ -459,8 +559,12 @@ int main(int argc, char** argv) {
         sum_ovl += m.throttle_brake_overlap_fraction;
         total_flips += m.rapid_flips;
         total_impacts += m.impacts;
+        total_pickups += m.pickups_collected;
+        total_cleared += m.floors_cleared;
+        total_early += m.early_ramp_entries;
         if (csv) {
-            std::printf("trained,%s,%.1f,%.1f,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%.1f,%.1f,%d,%.1f,%d,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%.2f,%.2f,%.4f\n",
+            std::printf("trained,%s,%.1f,%.1f,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%.1f,%.1f,%d,%.1f,%d,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%.2f,%.2f,%.4f,"
+                        "%d,%d,%d,%d,%.2f,%d,%d,%d\n",
                         level_name(lv), seconds, m.total_score, m.points_per_second,
                         m.max_multiplier, m.drift_fraction * 100.0, m.clip_fraction * 100.0,
                         m.circle_fraction * 100.0, m.zigzag_fraction * 100.0, m.rapid_flips,
@@ -468,23 +572,25 @@ int main(int argc, char** argv) {
                         m.floors_visited, m.links, m.impacts, m.shifts, m.max_gear,
                         m.steer_rms_dt, m.raw_steer_rms_dt, m.throttle_rms_dt, m.brake_rms_dt,
                         m.throttle_reversals_per_s, m.handbrake_toggles_per_s,
-                        m.throttle_brake_overlap_fraction);
+                        m.throttle_brake_overlap_fraction, m.pickups_collected, m.floors_cleared,
+                        m.banked_descents, m.early_ramp_entries, m.stationary_fraction * 100.0,
+                        m.recovery_attempts, m.recoveries, static_cast<int>(m.completed_descent));
         } else {
-            std::printf("%-14s %8.0f %7.1f %4.1fx %4.0f%% %4.0f%% %4.0f%% %4.0f%% %5d %6.1f %5.1f° %5d %4d %4d %4d %5.3f\n",
+            std::printf("%-14s %8.0f %7.1f %4.1fx %4.0f%% %4.0f%% %4.0f%% %4.0f%% %5d %6.1f %5.1f° %5d %4d %4d %4d %4d %5.3f\n",
                         level_name(lv), m.total_score, m.points_per_second, m.max_multiplier,
                         m.drift_fraction * 100.0, m.clip_fraction * 100.0,
                         m.circle_fraction * 100.0, m.zigzag_fraction * 100.0, m.rapid_flips,
                         m.mean_speed_ms * 3.6, m.mean_beta_deg, m.unique_cells, m.floors_visited,
-                        m.impacts, m.max_gear, m.steer_rms_dt);
+                        m.pickups_collected, m.floors_cleared, m.impacts, m.steer_rms_dt);
         }
     }
     if (!csv) {
         const double inv_n = 1.0 / static_cast<double>(n_levels);
-        std::printf("-----------------------------------------------------------------------------------------------------------\n");
-        std::printf("%-14s %8.0f %7.1f   circ: %.1f%%   zz: %.1f%%   flips: %d   cells: %.1f   impacts: %d\n",
+        std::printf("----------------------------------------------------------------------------------------------------------------\n");
+        std::printf("%-14s %8.0f %7.1f   circ: %.1f%%   zz: %.1f%%   flips: %d   cells: %.1f   pkup: %d   clr: %d   early: %d   impacts: %d\n",
                     "7-COURSE MEAN", sum_pps * inv_n * seconds, sum_pps * inv_n,
                     sum_circ * inv_n * 100.0, sum_zz * inv_n * 100.0, total_flips,
-                    sum_cells * inv_n, total_impacts);
+                    sum_cells * inv_n, total_pickups, total_cleared, total_early, total_impacts);
         std::printf("INPUT SMOOTHNESS: jitr=%.3f raw=%.3f | th_rms=%.3f | th_rev=%.2f/s | hb=%.2f/s | overlap=%.0f%%\n",
                     sum_jitr * inv_n, sum_raw_jitr * inv_n, sum_th_rms * inv_n,
                     sum_th_rev * inv_n, sum_hb_tog * inv_n, sum_ovl * inv_n * 100.0);
@@ -501,11 +607,13 @@ int main(int argc, char** argv) {
         int base_imp = 0;
         for (std::size_t i = 0; i < n_levels; ++i) {
             const Level lv = static_cast<Level>(i);
-            const AiEvalMetrics m = run_scripted_baseline(make_garage(lv), seconds);
+            const AiEvalMetrics m = run_scripted_baseline(make_garage(lv, tower), seconds);
             base_pps += m.points_per_second;
             base_imp += m.impacts;
             if (csv) {
-                std::printf("baseline,%s,%.1f,%.1f,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%.1f,%.1f,%d,%.1f,%d,%d,%d,%d,%d\n",
+                // The scripted baseline does not sample controller or progression metrics.
+                std::printf("baseline,%s,%.1f,%.1f,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%.1f,%.1f,%d,%.1f,%d,%d,%d,%d,%d"
+                            ",,,,,,,,,,,,,,,\n",
                             level_name(lv), seconds, m.total_score, m.points_per_second,
                             m.max_multiplier, m.drift_fraction * 100.0, m.clip_fraction * 100.0,
                             m.circle_fraction * 100.0, m.zigzag_fraction * 100.0, m.rapid_flips,
