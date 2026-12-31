@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -1090,7 +1091,7 @@ kernel void ppo_loss_and_grad(device const float* actor_z       [[buffer(0)]],
 
         for (uint i = 0; i < 5u; ++i) {
             uint li = kContIdx[i];
-            float ls = clamp(log_std_buf[i], -3.0f, 0.25f);
+            float ls = clamp(log_std_buf[i], -3.0f, -0.15f);
             float sd = exp(ls);
             float inv_sd = 1.0f / sd;
             float u = (a.z[i] - y[li]) * inv_sd;
@@ -1171,7 +1172,7 @@ kernel void ppo_loss_and_grad(device const float* actor_z       [[buffer(0)]],
             float ls_cur = log_std_buf[i];
             float g_ls = (coeff * dlogp_dls[i] + p.ent_coef * dent_dls[i]) * inv_ppo_b;
             if ((ls_cur <= -3.0f + 1e-4f && g_ls < 0.0f) ||
-                (ls_cur >= 0.25f - 1e-4f && g_ls > 0.0f)) {
+                (ls_cur >= -0.15f - 1e-4f && g_ls > 0.0f)) {
                 g_ls = 0.0f;
             }
             dls[i] = g_ls;
@@ -1773,7 +1774,7 @@ kernel void adamw_step_f32(device float* param        [[buffer(0)]],
     float step = (mi * p.inv_bc1) / (sqrt(vi * p.inv_bc2) + 1e-5f);
     float val = param[gid];
     val += p.sign_dir * p.lr * step - (p.lr * p.weight_decay) * val;
-    if (p.clamp_ls != 0u) val = clamp(val, -3.0f, 0.25f);
+    if (p.clamp_ls != 0u) val = clamp(val, -3.0f, -0.15f);
     param[gid] = val;
     if (p.write_bf16 != 0u) param_bf16[gid] = bfloat(val);
 }
@@ -2399,7 +2400,19 @@ void fill_gpu_sim_config(GpuSimConfig& out, const GpuSimInitConfig& in) noexcept
     out.jitter_yaw = in.jitter_yaw;
     out.gamma = in.gamma;
     out.gae_lambda = in.gae_lambda;
-    for (int i = 0; i < 7; ++i) out.plr_probs[i] = 1.0f / 7.0f;
+    out.descent_reward = in.descent_reward ? 1u : 0u;
+    out.descent_curriculum = in.descent_curriculum ? 1u : 0u;
+    if (in.descent_curriculum) {
+        float sum = 0.0f;
+        for (int i = 0; i < 7; ++i) {
+            const float wt = (floor_index_for_level(static_cast<Level>(i)) == 6) ? 2.0f : 1.0f;
+            out.plr_probs[i] = wt;
+            sum += wt;
+        }
+        for (int i = 0; i < 7; ++i) out.plr_probs[i] /= sum;
+    } else {
+        for (int i = 0; i < 7; ++i) out.plr_probs[i] = 1.0f / 7.0f;
+    }
 }
 
 }  // namespace
@@ -3526,6 +3539,78 @@ void MetalTrainer::download_actor(PolicyWeights& w, std::array<float, kContActs>
     off += kAiW3Size;
     std::memcpy(w.data.data() + off, impl_->a_b3.f32.contents, kAiB3Size * sizeof(float));
     std::memcpy(log_std.data(), impl_->a_log_std.f32.contents, kContActs * sizeof(float));
+}
+
+bool MetalTrainer::save_ppo_state(const std::string& path, const PolicyWeights& w,
+                                  const std::array<float, kContActs>& log_std) const {
+    if (!impl_) return false;
+    std::ofstream out(path, std::ios::binary);
+    if (!out) return false;
+    const std::uint64_t magic = 0x54534F5049415244ULL;
+    const std::uint32_t ver = 1u;
+    const std::uint32_t c_in = static_cast<std::uint32_t>(impl_->ppo_c.in_dim);
+    out.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
+    out.write(reinterpret_cast<const char*>(&ver), sizeof(ver));
+    out.write(reinterpret_cast<const char*>(&c_in), sizeof(c_in));
+    out.write(reinterpret_cast<const char*>(w.data.data()),
+              static_cast<std::streamsize>(w.data.size() * sizeof(float)));
+    out.write(reinterpret_cast<const char*>(log_std.data()),
+              static_cast<std::streamsize>(log_std.size() * sizeof(float)));
+    const std::int32_t c_step = impl_->ppo_c.adam_step;
+    out.write(reinterpret_cast<const char*>(&c_step), sizeof(c_step));
+    const ParamTensor* c_params[8] = {&impl_->ppo_c.w1, &impl_->ppo_c.g1, &impl_->ppo_c.n1,
+                                      &impl_->ppo_c.w2, &impl_->ppo_c.g2, &impl_->ppo_c.n2,
+                                      &impl_->ppo_c.w3, &impl_->ppo_c.b3};
+    for (const ParamTensor* pt : c_params) {
+        const std::streamsize nb = static_cast<std::streamsize>(pt->count * sizeof(float));
+        out.write(reinterpret_cast<const char*>(pt->f32.contents), nb);
+        out.write(reinterpret_cast<const char*>(pt->m.contents), nb);
+        out.write(reinterpret_cast<const char*>(pt->v.contents), nb);
+    }
+    return static_cast<bool>(out);
+}
+
+bool MetalTrainer::load_ppo_state(const std::string& path, PolicyWeights& w,
+                                  std::array<float, kContActs>& log_std) {
+    if (!impl_) return false;
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    std::uint64_t magic = 0;
+    std::uint32_t ver = 0, c_in = 0;
+    in.read(reinterpret_cast<char*>(&magic), sizeof(magic));
+    in.read(reinterpret_cast<char*>(&ver), sizeof(ver));
+    in.read(reinterpret_cast<char*>(&c_in), sizeof(c_in));
+    if (!in || magic != 0x54534F5049415244ULL || ver != 1u ||
+        c_in != static_cast<std::uint32_t>(impl_->ppo_c.in_dim)) {
+        return false;
+    }
+    in.read(reinterpret_cast<char*>(w.data.data()),
+            static_cast<std::streamsize>(w.data.size() * sizeof(float)));
+    in.read(reinterpret_cast<char*>(log_std.data()),
+            static_cast<std::streamsize>(log_std.size() * sizeof(float)));
+    if (!in) return false;
+    for (float& v : w.data) if (!std::isfinite(v)) return false;
+    for (float& v : log_std) {
+        if (!std::isfinite(v)) return false;
+        v = std::clamp(v, -3.0f, -0.15f);
+    }
+    std::int32_t c_step = 0;
+    in.read(reinterpret_cast<char*>(&c_step), sizeof(c_step));
+    if (!in || c_step < 0) return false;
+    ParamTensor* c_params[8] = {&impl_->ppo_c.w1, &impl_->ppo_c.g1, &impl_->ppo_c.n1,
+                                &impl_->ppo_c.w2, &impl_->ppo_c.g2, &impl_->ppo_c.n2,
+                                &impl_->ppo_c.w3, &impl_->ppo_c.b3};
+    for (ParamTensor* pt : c_params) {
+        const std::streamsize nb = static_cast<std::streamsize>(pt->count * sizeof(float));
+        in.read(reinterpret_cast<char*>(pt->f32.contents), nb);
+        in.read(reinterpret_cast<char*>(pt->m.contents), nb);
+        in.read(reinterpret_cast<char*>(pt->v.contents), nb);
+        if (!in) return false;
+        pt->sync_bf16();
+    }
+    impl_->ppo_c.adam_step = c_step;
+    upload_actor(w, log_std);
+    return in.peek() == std::char_traits<char>::eof();
 }
 
 void MetalTrainer::reset_actor_optimizer() {

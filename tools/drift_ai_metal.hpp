@@ -126,6 +126,8 @@ struct GpuSimInitConfig {
     bool allow_shift{false};
     bool allow_cam_switch{false};
     bool skidpad_stage{false};
+    bool descent_reward{false};
+    bool descent_curriculum{false};
     float jitter_pos{2.0f};
     float jitter_yaw{0.30f};
     float gamma{0.996f};
@@ -183,6 +185,10 @@ public:
     // Upload/download FP32 actor master weights + log_std (automatically syncs BF16 shadows).
     void upload_actor(const PolicyWeights& w, const std::array<float, kContActs>& log_std);
     void download_actor(PolicyWeights& w, std::array<float, kContActs>& log_std) const;
+    bool save_ppo_state(const std::string& path, const PolicyWeights& w,
+                        const std::array<float, kContActs>& log_std) const;
+    bool load_ppo_state(const std::string& path, PolicyWeights& w,
+                        std::array<float, kContActs>& log_std);
     void sync_infer_weights();  // race-free snapshot of actor weights for async infer_q
     void reset_actor_optimizer();
     void reset_critics(std::uint64_t seed);
