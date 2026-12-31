@@ -35,6 +35,7 @@ struct RenderFrame {
     std::array<M4, 4> wheels{};           ///< per-wheel transforms (steer + spin)
     std::array<M4, 4> calipers{};         ///< non-spinning brake caliper transforms (steer only)
     std::array<M4, 2> headlight_pods{};   ///< articulated left/right pop-up headlight pods
+    const std::vector<Vertex>* props{nullptr};  ///< dynamic opaque world geometry (pickups & gates)
     const std::vector<Vertex>* skids{nullptr};
     std::uint64_t skid_epoch{0};
     std::uint64_t skid_writes{0};

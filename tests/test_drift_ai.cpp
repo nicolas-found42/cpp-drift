@@ -370,6 +370,62 @@ TEST_CASE(ai, ramp_portal_is_invisible_behind_camera_or_divider_wall) {
     }
 }
 
+TEST_CASE(ai, pickup_observation_is_camera_occluded_and_mirror_symmetric) {
+    // 1) Behind-camera / off-screen / pillar-occluded pickups must produce BIT-IDENTICAL zero
+    //    pickup retina channels [140..163] and [242..243].
+    Garage g = make_empty_skidpad();
+    g.obstacles.push_back({OBB{{10.0, 0.0}, {1.5, 3.0}, 0.0}, ObstacleKind::Pillar});
+    Simulation sim_none(VehicleParams{}, g);
+    Simulation sim_hidden(VehicleParams{}, g);
+    const std::array<FloorPickup, 3> hidden_pks{{
+        {{-14.0, 0.0}, false},   // behind camera
+        {{0.0, -24.0}, false},   // outside horizontal FOV (right)
+        {{18.0, 0.0}, false},    // directly occluded behind pillar at (10, 0)
+    }};
+    sim_hidden.set_pickups(hidden_pks);
+
+    PlayerCamera cam{};
+    cam.reset(CameraMode::Chase);
+    cam.update(0.0f, sim_none.state(), sim_none.garage());
+    std::array<float, kAiObsDim> o_none{}, o_hid{};
+    extract_observation(sim_none, cam.view(), ControllerInput{}, o_none);
+    extract_observation(sim_hidden, cam.view(), ControllerInput{}, o_hid);
+    for (std::size_t b = 140; b <= 163; ++b) {
+        CHECK(o_hid[b] == 0.0f);
+        CHECK(o_hid[b] == o_none[b]);
+    }
+    CHECK(o_hid[242] == 0.0f && o_hid[243] == 0.0f);
+
+    // Rotating the camera right reveals the previously off-screen pickup at (0, -24).
+    cam.set_user_control(+1.0f, 0.0f);
+    for (int i = 0; i < 60; ++i) cam.update(1.0f / 30.0f, sim_hidden.state(), sim_hidden.garage());
+    std::array<float, kAiObsDim> o_rot{};
+    extract_observation(sim_hidden, cam.view(), ControllerInput{}, o_rot);
+    CHECK_MSG(o_rot[243] > 0.25f, "rotating camera right should reveal pickup at (0,-24), got %.3f",
+              static_cast<double>(o_rot[243]));
+
+    // 2) Exact mirror involution with symmetric visible pickups left/right of the nose.
+    Garage g_sym = make_empty_skidpad();
+    Simulation sim_l(VehicleParams{}, g_sym);
+    Simulation sim_r(VehicleParams{}, g_sym);
+    const std::array<FloorPickup, 2> pk_l{{{{16.0, 5.0}, false}, {{26.0, -7.0}, false}}};
+    const std::array<FloorPickup, 2> pk_r{{{{16.0, -5.0}, false}, {{26.0, 7.0}, false}}};
+    sim_l.set_pickups(pk_l);
+    sim_r.set_pickups(pk_r);
+    PlayerCamera cam_sym{};
+    cam_sym.reset(CameraMode::Wide);
+    cam_sym.update(0.0f, sim_l.state(), sim_l.garage());
+    std::array<float, kAiObsDim> ol{}, or_{};
+    extract_observation(sim_l, cam_sym.view(), ControllerInput{}, ol);
+    extract_observation(sim_r, cam_sym.view(), ControllerInput{}, or_);
+    mirror_observation(or_);
+    for (std::size_t i = 0; i < kAiObsDim; ++i) {
+        CHECK_MSG(std::abs(ol[i] - or_[i]) < 1e-4f,
+                  "pickup obs[%zu] mirror mismatch: %.6f vs %.6f", i,
+                  static_cast<double>(ol[i]), static_cast<double>(or_[i]));
+    }
+}
+
 TEST_CASE(ai, frustum_covers_obstacles_and_walls_beyond_stack_cache) {
     const VehicleParams vp{};
     const double barrier_front_x = 16.0;

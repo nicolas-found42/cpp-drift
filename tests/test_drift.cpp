@@ -1050,3 +1050,149 @@ TEST_CASE(drift, straight_line_zigzag_and_ramp_fishtailing_are_penalized_while_c
     CHECK(clean.links == 3);
     CHECK_MSG(clean.combo > 1200.0, "clean S-turn combo=%.1f", clean.combo);
 }
+
+TEST_CASE(drift, floor_pickups_spawn_clear_across_all_floors_and_seeds) {
+    const auto tower = shared_parking_tower();
+    for (int f = 0; f < ParkingTower::kFloorCount; ++f) {
+        const Garage& g = tower->floor(f);
+        std::array<FloorPickup, kFloorPickupCount> first_seed{};
+        std::array<FloorPickup, kFloorPickupCount> repeat_seed{};
+        std::array<FloorPickup, kFloorPickupCount> other_seed{};
+
+        const std::size_t n1 = generate_floor_pickups(g, 12345ULL, f, 0u, g.spawn_pos, first_seed);
+        const std::size_t n2 = generate_floor_pickups(g, 12345ULL, f, 0u, g.spawn_pos, repeat_seed);
+        const std::size_t n3 = generate_floor_pickups(g, 98765ULL, f, 0u, g.spawn_pos, other_seed);
+        REQUIRE(n1 == kFloorPickupCount);
+        REQUIRE(n2 == kFloorPickupCount);
+        REQUIRE(n3 == kFloorPickupCount);
+
+        bool any_diff = false;
+        for (std::size_t i = 0; i < kFloorPickupCount; ++i) {
+            CHECK(first_seed[i] == repeat_seed[i]);  // deterministic for identical seed
+            if (length(first_seed[i].pos - other_seed[i].pos) > 1.0) any_diff = true;
+        }
+        CHECK_MSG(any_diff, "floor %d pickups did not vary across seeds", f);
+
+        // Stress-test 50 seeds per floor for clearance, quadrant spread, and non-ramp placement.
+        for (std::uint64_t seed = 1; seed <= 50; ++seed) {
+            std::array<FloorPickup, kFloorPickupCount> pks{};
+            const std::size_t n = generate_floor_pickups(g, seed * 0x9e3779b97f4a7c15ULL, f, 0u,
+                                                         g.spawn_pos, pks);
+            REQUIRE(n == kFloorPickupCount);
+            std::uint8_t quad_mask = 0u;
+            for (std::size_t i = 0; i < n; ++i) {
+                CHECK(!pks[i].collected);
+                CHECK(std::abs(pks[i].pos.x) <= kRampInnerEdgeX - 3.4);
+                CHECK(is_clear(g, OBB{pks[i].pos, {2.0, 2.0}, 0.0}));
+                const unsigned q = (pks[i].pos.x >= 0.0 ? 1u : 0u) | (pks[i].pos.y >= 0.0 ? 2u : 0u);
+                quad_mask |= static_cast<std::uint8_t>(1u << q);
+                for (std::size_t j = i + 1; j < n; ++j) {
+                    CHECK_MSG(length(pks[i].pos - pks[j].pos) >= 10.0,
+                              "floor %d seed %llu pickups %zu & %zu too close: %.2f m",
+                              f, static_cast<unsigned long long>(seed), i, j,
+                              length(pks[i].pos - pks[j].pos));
+                }
+            }
+            CHECK_MSG(quad_mask == 0x0Fu, "floor %d seed %llu did not cover all 4 quadrants",
+                      f, static_cast<unsigned long long>(seed));
+        }
+    }
+}
+
+TEST_CASE(drift, pickups_unlock_ramp_gate_bank_and_early_ramp_is_penalized) {
+    const VehicleParams vp{};
+    const Garage b2 = make_tokyo_garage();
+    const ParkingTower* tower = b2.parking_tower();
+    REQUIRE(tower != nullptr);
+    const int up_r = tower->up_ramp_for_floor(0);
+    REQUIRE(up_r >= 0);
+    const Ramp& r = tower->ramps[static_cast<std::size_t>(up_r)];
+    const double rx = 0.5 * (r.min_x + r.max_x);
+    const double dir_y = (r.high_y > r.low_y) ? 1.0 : -1.0;
+
+    // 1) Entering a ramp BEFORE collecting all floor pickups triggers the -50% early-ramp penalty
+    //    and awards zero floor-clear bonus on arrival.
+    {
+        Simulation sim(vp, b2);
+        REQUIRE(sim.pickups().size() == kFloorPickupCount);
+        CHECK(!sim.ramp_gate_open());
+
+        // Give the car a live combo right outside the locked UP ramp portal and drive into it.
+        const std::array<FloorPickup, 2> two{{{{-20.0, -20.0}, false}, {{20.0, 20.0}, false}}};
+        sim.set_pickups(two);
+        CarState st = make_rest_state(vp, {rx, r.low_y - dir_y * 2.0}, dir_y > 0.0 ? 0.5 * kPi : -0.5 * kPi);
+        st.vel = {0.0, dir_y * 14.0};
+        st.gear = 2;
+        st.engine_rpm = 5500.0;
+        st.wheel_omega.fill(14.0 / vp.wheel_radius);
+        sim.set_state(st);
+        // Collect a temporary pickup nearby first to seed an active combo without clearing the floor.
+        const std::array<FloorPickup, 2> near_one{{
+            FloorPickup{{rx, r.low_y - dir_y * 1.5}, false},
+            FloorPickup{{-25.0, -25.0}, false},
+        }};
+        sim.set_pickups(near_one);
+
+        bool saw_early_pen = false;
+        double combo_before_ramp = 0.0;
+        double combo_after_ramp = 0.0;
+        for (int t = 0; t < 240 * 5; ++t) {
+            if (sim.state().ramp_index < 0 && sim.score().combo > 0.0) {
+                combo_before_ramp = sim.score().combo;
+            }
+            sim.step({.throttle = 0.8});
+            if (sim.score().early_ramp_penalty) {
+                saw_early_pen = true;
+                combo_after_ramp = sim.score().combo;
+            }
+            if (sim.state().floor_index == 1 && sim.state().ramp_index < 0) break;
+        }
+        CHECK(saw_early_pen);
+        CHECK(sim.score().early_ramp_entries >= 1);
+        CHECK(sim.score().floors_cleared == 0);
+        CHECK_MSG(combo_before_ramp >= kPickupBasePoints && combo_after_ramp <= combo_before_ramp * 0.55,
+                  "expected -50%% early-ramp combo penalty (before=%.1f after=%.1f)",
+                  combo_before_ramp, combo_after_ramp);
+        CHECK(sim.state().floor_index == 1);
+        CHECK(sim.pickups().size() == kFloorPickupCount);  // fresh wave spawned on B1F
+        CHECK(!sim.ramp_gate_open());
+    }
+
+    // 2) Collecting all floor pickups opens the ramp gate; crossing into the next floor banks the
+    //    entire combo + floor-clear gate bonus into total and spawns fresh pickups on the next floor.
+    {
+        Simulation sim(vp, b2);
+        const std::array<FloorPickup, 2> path_pks{{
+            FloorPickup{{rx, r.low_y - dir_y * 6.0}, false},
+            FloorPickup{{rx, r.low_y - dir_y * 2.5}, false},
+        }};
+        sim.set_pickups(path_pks);
+        CarState st = make_rest_state(vp, {rx, r.low_y - dir_y * 9.0}, dir_y > 0.0 ? 0.5 * kPi : -0.5 * kPi);
+        st.vel = {0.0, dir_y * 15.0};
+        st.gear = 2;
+        st.engine_rpm = 5500.0;
+        st.wheel_omega.fill(15.0 / vp.wheel_radius);
+        sim.set_state(st);
+
+        bool saw_gate_open = false;
+        bool saw_gate_bank = false;
+        for (int t = 0; t < 240 * 5; ++t) {
+            sim.step({.throttle = 0.85});
+            if (sim.ramp_gate_open()) saw_gate_open = true;
+            if (sim.score().gate_banked_this_tick) saw_gate_bank = true;
+            if (sim.state().floor_index == 1 && sim.state().ramp_index < 0) break;
+        }
+        CHECK(saw_gate_open);
+        CHECK(saw_gate_bank);
+        CHECK(sim.score().early_ramp_entries == 0);
+        CHECK(sim.score().floors_cleared == 1);
+        CHECK(sim.score().total_pickups_collected == 2);
+        CHECK_MSG(sim.score().total >= 2.0 * kPickupBasePoints + kFloorClearGateBonus,
+                  "expected banked pickups + gate bonus >= %.0f, got %.1f",
+                  2.0 * kPickupBasePoints + kFloorClearGateBonus, sim.score().total);
+        CHECK(sim.score().combo == 0.0);  // cleanly banked into total!
+        CHECK(sim.state().floor_index == 1);
+        CHECK(sim.pickups().size() == kFloorPickupCount);
+        CHECK(!sim.ramp_gate_open());
+    }
+}

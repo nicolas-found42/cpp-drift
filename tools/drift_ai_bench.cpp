@@ -426,9 +426,9 @@ int main(int argc, char** argv) {
                     seconds, camera_mode_name(setup.camera_mode), diff_name(setup.diff_type),
                     engine_map_name(setup.engine_map),
                     setup.manual_transmission ? "MANUAL" : "AUTO", kAiParamCount, infer_us);
-        std::printf("%-14s %8s %7s %5s %5s %5s %5s %5s %5s %6s %6s %5s %4s %4s %4s %5s\n", "COURSE",
+        std::printf("%-14s %8s %7s %5s %5s %5s %5s %5s %5s %6s %6s %5s %4s %4s %4s %4s %5s\n", "COURSE",
                     "SCORE", "PTS/S", "MULT", "DRIFT", "CLIP", "CIRC", "ZZ", "FLIPS", "KM/H",
-                    "BETA", "CELLS", "FLRS", "IMP", "GEAR", "JITR");
+                    "BETA", "CELLS", "FLRS", "PKUP", "CLR", "IMP", "JITR");
     }
 
     double sum_pps = 0.0;
@@ -443,6 +443,9 @@ int main(int argc, char** argv) {
     double sum_ovl = 0.0;
     int total_flips = 0;
     int total_impacts = 0;
+    int total_pickups = 0;
+    int total_cleared = 0;
+    int total_early = 0;
     for (std::size_t i = 0; i < n_levels; ++i) {
         const Level lv = static_cast<Level>(i);
         const AiEvalMetrics m =
@@ -459,6 +462,9 @@ int main(int argc, char** argv) {
         sum_ovl += m.throttle_brake_overlap_fraction;
         total_flips += m.rapid_flips;
         total_impacts += m.impacts;
+        total_pickups += m.pickups_collected;
+        total_cleared += m.floors_cleared;
+        total_early += m.early_ramp_entries;
         if (csv) {
             std::printf("trained,%s,%.1f,%.1f,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%.1f,%.1f,%d,%.1f,%d,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%.2f,%.2f,%.4f\n",
                         level_name(lv), seconds, m.total_score, m.points_per_second,
@@ -470,21 +476,21 @@ int main(int argc, char** argv) {
                         m.throttle_reversals_per_s, m.handbrake_toggles_per_s,
                         m.throttle_brake_overlap_fraction);
         } else {
-            std::printf("%-14s %8.0f %7.1f %4.1fx %4.0f%% %4.0f%% %4.0f%% %4.0f%% %5d %6.1f %5.1f° %5d %4d %4d %4d %5.3f\n",
+            std::printf("%-14s %8.0f %7.1f %4.1fx %4.0f%% %4.0f%% %4.0f%% %4.0f%% %5d %6.1f %5.1f° %5d %4d %4d %4d %4d %5.3f\n",
                         level_name(lv), m.total_score, m.points_per_second, m.max_multiplier,
                         m.drift_fraction * 100.0, m.clip_fraction * 100.0,
                         m.circle_fraction * 100.0, m.zigzag_fraction * 100.0, m.rapid_flips,
                         m.mean_speed_ms * 3.6, m.mean_beta_deg, m.unique_cells, m.floors_visited,
-                        m.impacts, m.max_gear, m.steer_rms_dt);
+                        m.pickups_collected, m.floors_cleared, m.impacts, m.steer_rms_dt);
         }
     }
     if (!csv) {
         const double inv_n = 1.0 / static_cast<double>(n_levels);
-        std::printf("-----------------------------------------------------------------------------------------------------------\n");
-        std::printf("%-14s %8.0f %7.1f   circ: %.1f%%   zz: %.1f%%   flips: %d   cells: %.1f   impacts: %d\n",
+        std::printf("----------------------------------------------------------------------------------------------------------------\n");
+        std::printf("%-14s %8.0f %7.1f   circ: %.1f%%   zz: %.1f%%   flips: %d   cells: %.1f   pkup: %d   clr: %d   early: %d   impacts: %d\n",
                     "7-COURSE MEAN", sum_pps * inv_n * seconds, sum_pps * inv_n,
                     sum_circ * inv_n * 100.0, sum_zz * inv_n * 100.0, total_flips,
-                    sum_cells * inv_n, total_impacts);
+                    sum_cells * inv_n, total_pickups, total_cleared, total_early, total_impacts);
         std::printf("INPUT SMOOTHNESS: jitr=%.3f raw=%.3f | th_rms=%.3f | th_rev=%.2f/s | hb=%.2f/s | overlap=%.0f%%\n",
                     sum_jitr * inv_n, sum_raw_jitr * inv_n, sum_th_rms * inv_n,
                     sum_th_rev * inv_n, sum_hb_tog * inv_n, sum_ovl * inv_n * 100.0);

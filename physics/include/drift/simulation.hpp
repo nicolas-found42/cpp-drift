@@ -5,11 +5,26 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <span>
 
 #include "drift/garage.hpp"
 #include "drift/vehicle.hpp"
 
 namespace drift {
+
+/// Number of seeded random collectible pickups placed across the 4 floor quadrants on each
+/// connected-tower story. Collecting all of them unlocks the ramp gate to bank points.
+inline constexpr std::size_t kFloorPickupCount = 4;
+inline constexpr double kPickupRadius = 3.2;            ///< m, car center to pickup center
+inline constexpr double kPickupBasePoints = 600.0;      ///< base pts (x1.5 while drifting, x mult)
+inline constexpr double kFloorClearGateBonus = 1500.0;  ///< bonus added & banked at unlocked gate
+inline constexpr double kEarlyRampComboKeep = 0.50;     ///< combo kept on premature ramp rush (-50%)
+
+struct FloorPickup {
+    Vec2 pos{};
+    bool collected{false};
+    bool operator==(const FloorPickup&) const noexcept = default;
+};
 
 struct DriftScore {
     static constexpr std::size_t kTrailSize = 32;  ///< 16 s of spatial history at 0.5 s cadence
@@ -28,9 +43,21 @@ struct DriftScore {
     bool zigzagging{false};   ///< rapid straight-line fish-tailing ("manji"): penalized
     bool combo_lost_to_impact{false};  ///< true only on the tick a collision wipes a running combo
     int links{0};             ///< drifts chained into the running combo after the first
-    int floor_changes{0};     ///< distinct new floors reached during the current drift chain
+    int floor_changes{0};     ///< distinct new floors reached / cleared during the tower run
     int rapid_flips{0};       ///< shallow/rapid left-right drift reversals detected in this run
     double circle_penalty_rate{0.0};  ///< 0 = fresh line, 1 = full anti-circle / anti-zigzag penalty
+
+    // Floor collectible pickups & ramp-gate banking state:
+    int pickups_collected{0};       ///< pickups collected on the active floor
+    int total_pickups_collected{0}; ///< cumulative pickups collected across the entire run
+    int floors_cleared{0};          ///< floors cleared (all pickups collected) and banked at gate
+    int early_ramp_entries{0};      ///< premature ramp entries taken before clearing floor pickups
+    double last_gate_bank{0.0};     ///< total banked by the most recent unlocked ramp gate
+    double last_pickup_pts{0.0};    ///< points awarded by the most recent pickup
+    bool gate_open{false};          ///< true when all pickups on the active floor are collected
+    bool pickup_collected_this_tick{false};
+    bool gate_banked_this_tick{false};
+    bool early_ramp_penalty{false}; ///< true on the tick a premature ramp entry is penalized
 
     // Internal anti-circle / anti-zigzag / spatial-freshness state (value-typed for equality):
     double same_dir_turn_rad{0.0};    ///< accumulated signed yaw (rad) in current drift direction
@@ -73,7 +100,8 @@ inline constexpr double kRampGraceSeconds = 4.5;
 /// `pillar_id` identifies the clipped pillar (-1 for synthetic single-pillar/unit-test calls).
 void update_drift_score(DriftScore& score, const CarState& s, double dt, bool impact,
                         double pillar_gap = std::numeric_limits<double>::infinity(),
-                        bool contact = false, int pillar_id = -1) noexcept;
+                        bool contact = false, int pillar_id = -1,
+                        bool pickup_gated = false) noexcept;
 
 /// Rate-limits raw (often digital keyboard) controls toward their targets.
 ControlInput shape_input(const ControlInput& previous, const ControlInput& raw, double dt) noexcept;
@@ -85,12 +113,29 @@ public:
     static constexpr double kMaxSweepStep = 0.15;  ///< m of travel per collision sub-test
     static constexpr double kRestitution = 0.25;
     static constexpr double kWallFriction = 0.30;
+    static constexpr std::uint64_t kDefaultPickupSeed = 0x51A7C0DE1337BEEFULL;
 
     Simulation();
     Simulation(const VehicleParams& params, Garage garage);
 
     /// Back to the spawn point at rest: every field equals a freshly constructed simulation.
     void reset();
+
+    /// Configure the deterministic PRNG seed for random floor pickups and respawn the active floor.
+    void set_pickup_seed(std::uint64_t seed) noexcept;
+    std::uint64_t pickup_seed() const noexcept { return pickup_seed_; }
+
+    /// Active floor's collectible pickups (empty on non-tower flat pads unless set explicitly).
+    std::span<const FloorPickup> pickups() const noexcept {
+        return std::span<const FloorPickup>(pickups_.data(), pickup_count_);
+    }
+    /// Directly populate pickups on the active floor (for unit tests).
+    void set_pickups(std::span<const FloorPickup> list) noexcept;
+
+    /// True when the active floor's ramp gate is unlocked (all pickups collected, or disabled).
+    bool ramp_gate_open() const noexcept {
+        return pickup_count_ == 0u || score_.gate_open;
+    }
 
     /// One fixed step. `shift`/`toggle_auto` are edge events: pass them for one step only.
     void step(const ControlInput& raw) { step_dt(raw, kDt); }
@@ -130,8 +175,16 @@ public:
     void set_sweep_enabled(bool enabled) noexcept { sweep_enabled_ = enabled; }
 
     bool operator==(const Simulation& o) const noexcept {
-        return current_ == o.current_ && previous_ == o.previous_ && shaped_ == o.shaped_ &&
-               score_ == o.score_ && last_impact_ == o.last_impact_ && ticks_ == o.ticks_;
+        if (!(current_ == o.current_ && previous_ == o.previous_ && shaped_ == o.shaped_ &&
+              score_ == o.score_ && last_impact_ == o.last_impact_ && ticks_ == o.ticks_ &&
+              pickup_count_ == o.pickup_count_ && pickup_seed_ == o.pickup_seed_ &&
+              pickup_visit_nonce_ == o.pickup_visit_nonce_)) {
+            return false;
+        }
+        for (std::size_t i = 0; i < pickup_count_; ++i) {
+            if (!(pickups_[i] == o.pickups_[i])) return false;
+        }
+        return true;
     }
 
 private:
@@ -141,6 +194,7 @@ private:
         bool touched{false};
     };
     const Garage& floor_layout(int floor_idx) const noexcept;
+    void spawn_floor_pickups(int floor_idx, Vec2 avoid_pos) noexcept;
     void sync_surface(CarState& s) const noexcept;
     void advance_surface_mode(Vec2 pos, int& floor_idx, int& ramp_idx) const noexcept;
     Contact probe_contact(const OBB& box, int floor_idx, int ramp_idx) const noexcept;
@@ -155,6 +209,16 @@ private:
     double last_impact_{0.0};
     std::uint64_t ticks_{0};
     bool sweep_enabled_{true};
+    std::array<FloorPickup, kFloorPickupCount> pickups_{};
+    std::size_t pickup_count_{0};
+    std::uint64_t pickup_seed_{kDefaultPickupSeed};
+    std::uint32_t pickup_visit_nonce_{0};
 };
+
+/// Deterministically generates `kFloorPickupCount` well-spaced, collision-free random pickups
+/// across the 4 quadrants of a floor layout (shared exact algorithm with GPU-Sim MSL).
+std::size_t generate_floor_pickups(const Garage& g, std::uint64_t seed, int floor_index,
+                                   std::uint32_t visit_nonce, Vec2 avoid_pos,
+                                   std::span<FloorPickup, kFloorPickupCount> out) noexcept;
 
 }  // namespace drift

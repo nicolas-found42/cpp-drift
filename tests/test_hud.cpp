@@ -533,3 +533,58 @@ TEST_CASE(hud, session_best_survives_a_reset_and_rises_with_the_running_combo) {
     CHECK(gfx::session_best(std::nan(""), std::nan(""), 5.0) == 5.0);
     CHECK(gfx::session_best(-4.0, -1.0, -2.0) == 0.0);
 }
+
+TEST_CASE(hud, pickup_and_gate_banners_stay_clear_of_all_panels) {
+    auto check_clear = [](const gfx::HudState& s, std::uint32_t w, std::uint32_t h) {
+        gfx::HudBatch b;
+        const gfx::HudLayout L = gfx::build_hud(b, s, w, h);
+        const auto panels = L.panels();
+        for (std::size_t i = 0; i < panels.size(); ++i) {
+            if (!panels[i].visible()) continue;
+            CHECK(panels[i].x >= -0.5f && panels[i].y >= -0.5f);
+            CHECK(panels[i].x + panels[i].w <= static_cast<float>(w) + 0.5f);
+            CHECK(panels[i].y + panels[i].h <= static_cast<float>(h) + 0.5f);
+            for (std::size_t j = i + 1; j < panels.size(); ++j) {
+                CHECK(!panels[i].overlaps(panels[j]));
+            }
+        }
+        return L;
+    };
+
+    gfx::HudState base{};
+    base.level_name = "ROOF DECK";
+    base.floor_code = "RF";
+    base.pickups_total = 4;
+    base.pickups_collected = 2;
+    base.combo = 3200.0;
+    base.multiplier = 3.0;
+    base.drifting = true;
+
+    // 1) In-progress floor pickups
+    const gfx::HudLayout l_prog = check_clear(base, 1280, 720);
+    CHECK(l_prog.status.visible());
+    check_clear(base, 640, 360);
+
+    // 2) Gate unlocked banner
+    gfx::HudState open = base;
+    open.pickups_collected = 4;
+    open.gate_open = true;
+    open.pickup_age = 0.3;
+    const gfx::HudLayout l_open = check_clear(open, 1280, 720);
+    CHECK(l_open.banner_title == "GATE OPEN!");
+    CHECK(l_open.banner_line == "HIT RAMP TO BANK");
+
+    // 3) Gate banked banner
+    gfx::HudState banked = base;
+    banked.pickups_collected = 0;
+    banked.gate_banked = 14500.0;
+    banked.gate_banked_age = 0.4;
+    const gfx::HudLayout l_bank = check_clear(banked, 1280, 720);
+    CHECK(l_bank.banner_title == "GATE BANKED!");
+
+    // 4) Early ramp penalty banner
+    gfx::HudState early = base;
+    early.early_ramp_age = 0.2;
+    const gfx::HudLayout l_early = check_clear(early, 1280, 720);
+    CHECK(l_early.banner_title == "EARLY RAMP -50%");
+}

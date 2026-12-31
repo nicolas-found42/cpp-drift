@@ -555,22 +555,13 @@ struct Renderer::Context {
                 }
             }
         }
-        draw(body, frame.car_body);
-        for (std::size_t i = 0; i < pods.size(); ++i) draw(pods[i], frame.headlight_pods[i]);
-        for (std::size_t i = 0; i < wheels.size(); ++i) {
-            draw(wheels[i], frame.wheels[i]);
-            draw(calipers[i], frame.calipers[i]);
-        }
-        gl.DepthMask(GL_FALSE);
-        gl.Enable(GL_BLEND);
-        gl.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-
+        const std::size_t props_n = frame.props ? frame.props->size() : 0;
         const std::size_t skid_n = frame.skids ? frame.skids->size() : 0;
         const bool retained_skids = skid_n > 0 && frame.skid_epoch != 0;
         const std::size_t fallback_skid_n = retained_skids ? 0 : skid_n;
         const std::size_t smoke_n = frame.smoke ? frame.smoke->size() : 0;
         const std::size_t flame_n = frame.flames ? frame.flames->size() : 0;
-        const std::size_t fx_total = fallback_skid_n + smoke_n + flame_n;
+        const std::size_t fx_total = props_n + fallback_skid_n + smoke_n + flame_n;
         if (fx_total > 0) {
             const std::size_t need = fx_total * sizeof(Vertex);
             gl.BindBuffer(GL_ARRAY_BUFFER, fx_buf);
@@ -579,6 +570,12 @@ struct Renderer::Context {
             }
             gl.BufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(fx_cap), nullptr, GL_STREAM_DRAW);
             std::size_t byte_off = 0;
+            if (props_n > 0) {
+                const std::size_t b = props_n * sizeof(Vertex);
+                gl.BufferSubData(GL_ARRAY_BUFFER, static_cast<GLintptr>(byte_off),
+                                 static_cast<GLsizeiptr>(b), frame.props->data());
+                byte_off += b;
+            }
             if (fallback_skid_n > 0) {
                 const std::size_t b = fallback_skid_n * sizeof(Vertex);
                 gl.BufferSubData(GL_ARRAY_BUFFER, static_cast<GLintptr>(byte_off),
@@ -597,6 +594,21 @@ struct Renderer::Context {
                                  static_cast<GLsizeiptr>(b), frame.flames->data());
             }
         }
+        if (props_n > 0) {
+            gl.BindVertexArray(fx_vao);
+            gl.UniformMatrix4fv(model, 1, GL_FALSE, identity.m);
+            gl.DrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(props_n));
+        }
+        draw(body, frame.car_body);
+        for (std::size_t i = 0; i < pods.size(); ++i) draw(pods[i], frame.headlight_pods[i]);
+        for (std::size_t i = 0; i < wheels.size(); ++i) {
+            draw(wheels[i], frame.wheels[i]);
+            draw(calipers[i], frame.calipers[i]);
+        }
+        gl.DepthMask(GL_FALSE);
+        gl.Enable(GL_BLEND);
+        gl.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
         if (retained_skids) {
             sync_retained_skids(frame);
             gl.BindVertexArray(skid_vao);
@@ -605,14 +617,15 @@ struct Renderer::Context {
         } else if (fallback_skid_n > 0) {
             gl.BindVertexArray(fx_vao);
             gl.UniformMatrix4fv(model, 1, GL_FALSE, identity.m);
-            gl.DrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(fallback_skid_n));
+            gl.DrawArrays(GL_TRIANGLES, static_cast<GLint>(props_n),
+                          static_cast<GLsizei>(fallback_skid_n));
         }
         draw(shadow, frame.car_ground);
         draw(glass, frame.car_body);
         if (smoke_n + flame_n > 0) {
             gl.BindVertexArray(fx_vao);
             gl.UniformMatrix4fv(model, 1, GL_FALSE, identity.m);
-            gl.DrawArrays(GL_TRIANGLES, static_cast<GLint>(fallback_skid_n),
+            gl.DrawArrays(GL_TRIANGLES, static_cast<GLint>(props_n + fallback_skid_n),
                           static_cast<GLsizei>(smoke_n + flame_n));
         }
         if (frame.hud != nullptr && !frame.hud->verts.empty()) {

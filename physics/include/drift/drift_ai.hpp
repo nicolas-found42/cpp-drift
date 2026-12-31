@@ -178,6 +178,16 @@ void extract_observation(const Simulation& sim, const ControllerInput& prev_pad,
 /// the horizontal camera frustum scanlines left <-> right.
 void mirror_observation(std::span<float, kAiObsDim> obs) noexcept;
 
+/// Evaluates the MLP policy's second hidden layer h2[0..kAiHidden2-1] using the exact same
+/// SIMD/scalar kernels as evaluate_policy().
+void evaluate_policy_hidden2(const PolicyWeights& weights, std::span<const float, kAiObsDim> obs,
+                             std::span<float, kAiHidden2> out_h2) noexcept;
+
+/// Evaluates the MLP policy output head y[0..9] from a cached second hidden layer h2.
+void evaluate_policy_from_hidden2(const PolicyWeights& weights,
+                                  std::span<const float, kAiHidden2> h2,
+                                  std::span<float, kAiActDim> out) noexcept;
+
 /// Evaluates the MLP policy on a normalized observation vector. Outputs raw logits y[0..9].
 void evaluate_policy(const PolicyWeights& weights, std::span<const float, kAiObsDim> obs,
                      std::span<float, kAiActDim> out) noexcept;
@@ -297,6 +307,9 @@ struct AiEvalMetrics {
     int unique_cells{0};            ///< distinct 10 m x 10 m floor cells traversed
     int floors_visited{1};          ///< distinct tower stories visited during episode
     int floor_changes{0};           ///< vertical floor transitions made via ramps
+    int pickups_collected{0};       ///< total floor collectible pickups gathered in episode
+    int floors_cleared{0};          ///< floors cleared (all pickups collected) & banked at gate
+    int early_ramp_entries{0};      ///< premature ramp entries penalized before floor clear
     int rapid_flips{0};             ///< rapid / shallow drift sign reversals (manji count)
     int impacts{0};                 ///< combo-wiping impacts (normal speed > combo_crash_speed)
     int links{0};                   ///< max drift links in a combo

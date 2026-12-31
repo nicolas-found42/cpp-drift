@@ -869,9 +869,41 @@ void extract_privileged_extra(const Simulation& sim, std::span<float, kPrivExtra
                           static_cast<std::uint8_t>(1u << static_cast<unsigned>(f))) != 0u;
         out[7u + static_cast<std::size_t>(f)] = vis ? 1.0f : 0.0f;
     }
-    // [+14..+20] Per-floor revisit cooldowns (7).
-    for (std::size_t f = 0; f < 7u; ++f) {
-        out[14u + f] = static_cast<float>(std::clamp(sc.floor_cooldown[f] / 25.0, 0.0, 1.0));
+    // [+14..+20] Privileged floor-pickup & ramp-gate features for the asymmetric critic only!
+    {
+        const double cy = std::cos(s.yaw);
+        const double sy = std::sin(s.yaw);
+        double best_d = 1e9;
+        Vec2 best_v{};
+        for (const FloorPickup& pk : sim.pickups()) {
+            if (pk.collected) continue;
+            const Vec2 dv = pk.pos - s.pos;
+            const double d = length(dv);
+            if (d < best_d) {
+                best_d = d;
+                best_v = dv;
+            }
+        }
+        if (best_d < 1e8 && s.ramp_index < 0) {
+            const double inv_d = 1.0 / std::max(best_d, 1e-4);
+            const Vec2 udir = best_v * inv_d;
+            out[14u] = static_cast<float>(1.0 / (1.0 + best_d / 16.0));
+            out[15u] = static_cast<float>(udir.x * cy + udir.y * sy);
+            out[16u] = static_cast<float>(-udir.x * sy + udir.y * cy);
+        } else {
+            out[14u] = 0.0f;
+            out[15u] = 0.0f;
+            out[16u] = 0.0f;
+        }
+        out[17u] = static_cast<float>(std::clamp(static_cast<double>(sc.floors_cleared) / 6.0, 0.0, 1.5));
+        out[18u] = sc.gate_open ? 1.0f : 0.0f;
+        const int pk_tot = static_cast<int>(sim.pickups().size());
+        out[19u] = (pk_tot > 0)
+                       ? static_cast<float>(std::clamp(
+                             static_cast<double>(pk_tot - sc.pickups_collected) / 4.0,
+                             0.0, 1.0))
+                       : 0.0f;
+        out[20u] = static_cast<float>(std::clamp(static_cast<double>(sc.early_ramp_entries) / 4.0, 0.0, 1.5));
     }
     // [+21..+32] Distances and unvisited flags for all 6 tower connecting ramps (12).
     for (std::size_t ri = 0; ri < 6u; ++ri) {
@@ -934,8 +966,9 @@ void extract_privileged_extra(const Simulation& sim, std::span<float, kPrivExtra
     out[40u] = static_cast<float>(1.0 / (1.0 + b_d2 / 4.0));
 
     // [+41..+48] Tower progression, scoring caps, altitude, and course properties (8).
-    const double mult_cap = std::min(kMaxTowerMultiplier,
-                                     5.0 + kFloorMultiplierBoost * static_cast<double>(sc.floor_changes));
+    const double mult_cap = std::min(
+        kMaxTowerMultiplier,
+        5.0 + kFloorMultiplierBoost * static_cast<double>(std::max(sc.floor_changes, sc.floors_cleared)));
     int unvis_above = 0, unvis_below = 0;
     for (int f = 0; f < ParkingTower::kFloorCount; ++f) {
         if ((sc.visited_floors_mask & static_cast<std::uint8_t>(1u << static_cast<unsigned>(f))) != 0u) {
@@ -1542,7 +1575,7 @@ struct SymObsNorm {
 
     static bool is_odd_channel(std::size_t j) noexcept {
         return j == 2 || j == 3 || j == 6 || j == 7 || j == 13 || j == 50 || j == 51 ||
-               j == 52 || j == 57 || j == 59 || j == 61 || j == 248 || j == 252 || j == 254;
+               j == 52 || j == 57 || j == 59 || j == 61 || j == 242 || j == 248 || j == 252 || j == 254;
     }
 
     static std::size_t mirror_partner(std::size_t j) noexcept {
@@ -1551,10 +1584,11 @@ struct SymObsNorm {
         if (j >= 40 && j < 44) return j + 4;
         if (j >= 44 && j < 48) return j - 4;
         if (j >= 68 && j < 116) return 68 + (47 - (j - 68));
-        if (j >= 116 && j < 164) return 116 + (47 - (j - 116));
+        if (j >= 116 && j < 140) return 116 + (23 - (j - 116));
+        if (j >= 140 && j < 164) return 140 + (23 - (j - 140));
         if (j >= 164 && j < 212) return 164 + (47 - (j - 164));
         if (j >= 212 && j < 236) return 212 + (23 - (j - 212));
-        if (j >= 236 && j < 244) return 236 + (7 - (j - 236));
+        if (j >= 236 && j < 240) return 236 + (3 - (j - 236));
         if (j == 244) return 245;
         if (j == 245) return 244;
         return j;
@@ -1994,47 +2028,55 @@ struct DriftEnv {
                                      : 0.0;
         const double chain_ready = std::clamp(sc.drift_time / 4.0, 0.0, 1.0);
         double phi = 0.45 * std::min(sc.drift_time, 32.0) +
-                     4.50 * static_cast<double>(std::min(sc.floor_changes, 6)) +
+                     18.50 * static_cast<double>(std::min(sc.floors_cleared, 6)) +
                      0.65 * slide_q + 0.15 * std::min(speed / 12.0, 1.0) -
                      2.20 * idle_frac * (0.4 + 0.6 * chain_ready) -
-                     0.80 * sc.stale_heat - 0.60 * sc.zigzag_heat - 0.45 * turn_excess;
+                     0.80 * sc.stale_heat - 1.80 * sc.zigzag_heat - 0.45 * turn_excess;
         const ParkingTower* tower = s.tower();
-        if (tower != nullptr && chain_ready > 0.0) {
-            if (st.ramp_index >= 0 && st.ramp_index < static_cast<int>(tower->ramps.size())) {
-                const Ramp& r = tower->ramps[static_cast<std::size_t>(st.ramp_index)];
-                const bool asc = (st.floor_index == r.lower_floor);
-                const int dest = asc ? r.upper_floor : r.lower_floor;
-                const bool unvisited =
-                    dest >= 0 && dest < ParkingTower::kFloorCount &&
-                    (ep_visited_mask &
-                     static_cast<std::uint8_t>(1u << static_cast<unsigned>(dest))) == 0u;
-                if (unvisited) {
-                    const double raw_p = std::clamp(r.progress(st.pos.y), 0.0, 1.0);
-                    const double prog = asc ? raw_p : (1.0 - raw_p);
-                    phi += chain_ready * (2.2 + 5.5 * prog);
+        const int pk_tot = static_cast<int>(s.pickups().size());
+        if (tower != nullptr && pk_tot > 0) {
+            if (!sc.gate_open) {
+                phi += 2.2 * static_cast<double>(sc.pickups_collected);
+                if (st.ramp_index < 0) {
+                    double best_pk_d = 1e9;
+                    for (const FloorPickup& pk : s.pickups()) {
+                        if (pk.collected) continue;
+                        best_pk_d = std::min(best_pk_d, length(pk.pos - st.pos));
+                    }
+                    if (best_pk_d < 1e8) {
+                        phi += 3.0 / (1.0 + best_pk_d / 16.0);
+                    }
                 }
             } else {
-                // Smooth bounded PBRS beacon toward an unvisited floor's ramp mouth (continuous
-                // in both drift_time and portal distance) so chains carry cleanly onto the ramp.
-                double best_d = 1e9;
-                const int up_r = tower->up_ramp_for_floor(st.floor_index);
-                const int dn_r = tower->down_ramp_for_floor(st.floor_index);
-                auto consider = [&](int ridx, bool asc) {
-                    if (ridx < 0) return;
-                    const Ramp& r = tower->ramps[static_cast<std::size_t>(ridx)];
-                    const int dest = asc ? r.upper_floor : r.lower_floor;
-                    if (dest < 0 || dest >= ParkingTower::kFloorCount) return;
-                    if ((ep_visited_mask &
-                         static_cast<std::uint8_t>(1u << static_cast<unsigned>(dest))) != 0u) {
-                        return;
+                phi += 2.2 * static_cast<double>(pk_tot);
+                if (st.ramp_index >= 0 && st.ramp_index < static_cast<int>(tower->ramps.size())) {
+                    const Ramp& r = tower->ramps[static_cast<std::size_t>(st.ramp_index)];
+                    const bool asc = (st.floor_index == r.lower_floor);
+                    const double raw_p = std::clamp(r.progress(st.pos.y), 0.0, 1.0);
+                    const double prog = asc ? raw_p : (1.0 - raw_p);
+                    phi += 3.2 + 6.5 * prog;
+                } else {
+                    double best_d = 1e9;
+                    double best_any = 1e9;
+                    auto consider = [&](int ridx, bool asc) {
+                        if (ridx < 0) return;
+                        const Ramp& r = tower->ramps[static_cast<std::size_t>(ridx)];
+                        const Vec2 portal{0.5 * (r.min_x + r.max_x), asc ? r.low_y : r.high_y};
+                        const double d = length(portal - st.pos);
+                        best_any = std::min(best_any, d);
+                        const int dest = asc ? r.upper_floor : r.lower_floor;
+                        if (dest >= 0 && dest < ParkingTower::kFloorCount &&
+                            (ep_visited_mask &
+                             static_cast<std::uint8_t>(1u << static_cast<unsigned>(dest))) == 0u) {
+                            best_d = std::min(best_d, d);
+                        }
+                    };
+                    consider(tower->up_ramp_for_floor(st.floor_index), true);
+                    consider(tower->down_ramp_for_floor(st.floor_index), false);
+                    const double use_d = (best_d < 1e8) ? best_d : best_any;
+                    if (use_d < 1e8) {
+                        phi += 3.2 / (1.0 + use_d / 20.0);
                     }
-                    const Vec2 portal{0.5 * (r.min_x + r.max_x), asc ? r.low_y : r.high_y};
-                    best_d = std::min(best_d, length(portal - st.pos));
-                };
-                consider(up_r, true);
-                consider(dn_r, false);
-                if (best_d < 1e8) {
-                    phi += chain_ready * (2.2 / (1.0 + best_d / 20.0));
                 }
             }
         }
@@ -2084,6 +2126,7 @@ struct DriftEnv {
                 st.wheel_omega.fill(spd / vp.wheel_radius);
                 sim.set_state(st);
             }
+
             adapter.reset();
             shaper.reset();
             camera.reset(setup.camera_mode);
@@ -2239,6 +2282,19 @@ struct DriftEnv {
             }
         }
 
+        // Randomize per-episode floor pickup locations so the policy generalizes to arbitrary seeds.
+        sim.set_pickup_seed(rng.next_u64());
+        if (use_curriculum && scenario_u >= rolling_cut && scenario_u < ramp_cut &&
+            !sim.pickups().empty() && rng.uniform01() < 0.75) {
+            std::array<FloorPickup, kFloorPickupCount> cleared{};
+            const auto cur_pks = sim.pickups();
+            for (std::size_t i = 0; i < cur_pks.size(); ++i) {
+                cleared[i] = cur_pks[i];
+                cleared[i].collected = true;
+            }
+            sim.set_pickups(std::span<const FloorPickup>(cleared.data(), cur_pks.size()));
+        }
+
         adapter.reset();
         shaper.reset();
         camera.reset(setup.camera_mode);
@@ -2276,8 +2332,11 @@ struct DriftEnv {
 
     StepResult step(const SampledAction& act) noexcept {
         const double phi_before = potential(sim);
+        const bool prev_hb = last_pad.button_a;
+        const float prev_st = static_cast<float>(last_pad.left_stick_x) / kAxisMax;
         const ControllerInput raw_pad = action_to_controller(act, shift_cooldown, cam_cooldown);
         const ControllerInput pad = shaper.apply(raw_pad);
+        const bool hb_toggled = (pad.button_a != prev_hb);
         const float raw_steer = static_cast<float>(raw_pad.left_stick_x) / kAxisMax;
         const float shaped_steer = static_cast<float>(pad.left_stick_x) / kAxisMax;
         last_pad = pad;
@@ -2345,17 +2404,31 @@ struct DriftEnv {
 
             const double delta = now_pts - prev_pts;
             step_reward += delta / 50.0;
+            if (sc.pickup_collected_this_tick) {
+                step_reward += sc.drifting ? 2.5 : 1.5;
+            }
+            if (sc.gate_banked_this_tick) {
+                step_reward += 8.0;
+            }
+            if (sc.early_ramp_penalty) {
+                step_reward -= 18.0;
+            }
             if (sc.rapid_flips > prev_flips) {
                 const int df = sc.rapid_flips - prev_flips;
                 new_flips += df;
-                const double flip_pen = (sc.zigzag_heat > 0.50 || st.ramp_index >= 0) ? 0.65 : 0.35;
+                const double flip_pen = (sc.zigzag_heat > 0.50 || st.ramp_index >= 0) ? 4.5 : 2.8;
                 step_reward -= flip_pen * static_cast<double>(df);
             }
             if (sc.circling) step_reward -= 0.025;
-            if (sc.zigzagging) step_reward -= 0.040;
+            if (sc.zigzagging) step_reward -= 0.120;
             if (sc.scraping) step_reward -= 0.015;
         }
 
+        if (hb_toggled) step_reward -= 0.18;
+        if (step_count > 0) {
+            const double dst_abs = std::abs(static_cast<double>(shaped_steer) - static_cast<double>(prev_st));
+            if (dst_abs > 0.14) step_reward -= 1.8 * (dst_abs - 0.14);
+        }
         ++step_count;
         constexpr float kCtrlDt = static_cast<float>(kAiControlSubsteps * Simulation::kDt);
         camera.update(kCtrlDt, sim.state(), sim.garage());

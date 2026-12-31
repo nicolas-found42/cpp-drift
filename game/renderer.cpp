@@ -436,7 +436,8 @@ bool Renderer::encode_frame(MTL::CommandBuffer* cmd, MTL::Texture* resolve_targe
     }
     const auto s = static_cast<std::size_t>(slot);
 
-    // ---- upload per-frame geometry: uniforms | incremental skids | smoke | flames | dyn HUD ---
+    // ---- upload per-frame geometry: uniforms | props | incremental skids | smoke | flames | dyn HUD
+    const std::size_t props_bytes = f.props ? f.props->size() * sizeof(Vertex) : 0;
     const std::size_t skid_verts = f.skids ? f.skids->size() : 0;
     const std::size_t skid_bytes = skid_verts * sizeof(Vertex);
     const std::size_t smoke_bytes = f.smoke ? f.smoke->size() * sizeof(Vertex) : 0;
@@ -515,7 +516,8 @@ bool Renderer::encode_frame(MTL::CommandBuffer* cmd, MTL::Texture* resolve_targe
     constexpr std::size_t kOffGeomBase = kOffHudUniforms + 256;
 
     const std::size_t dyn_skid_bytes = use_retained_skids ? 0 : skid_bytes;
-    const std::size_t off_dyn_skid = kOffGeomBase;
+    const std::size_t off_props = kOffGeomBase;
+    const std::size_t off_dyn_skid = off_props + align_up(props_bytes, 256);
     const std::size_t off_smoke = off_dyn_skid + align_up(dyn_skid_bytes, 256);
     const std::size_t off_flame = off_smoke + align_up(smoke_bytes, 256);
     const std::size_t off_hud_pre = off_flame + align_up(flame_bytes, 256);
@@ -550,6 +552,7 @@ bool Renderer::encode_frame(MTL::CommandBuffer* cmd, MTL::Texture* resolve_targe
         hu->material[3] = hud_atlas::kMaterialV1 - hud_atlas::kMaterialV0;
     }
 
+    if (props_bytes) std::memcpy(base + off_props, f.props->data(), props_bytes);
     if (dyn_skid_bytes) std::memcpy(base + off_dyn_skid, f.skids->data(), dyn_skid_bytes);
     if (smoke_bytes) std::memcpy(base + off_smoke, f.smoke->data(), smoke_bytes);
     if (flame_bytes) std::memcpy(base + off_flame, f.flames->data(), flame_bytes);
@@ -614,6 +617,10 @@ bool Renderer::encode_frame(MTL::CommandBuffer* cmd, MTL::Texture* resolve_targe
                                     static_cast<NS::UInteger>(slices[si].count));
             }
         }
+    }
+    if (props_bytes) {
+        draw(dynamic_[s], static_cast<NS::UInteger>(off_props),
+             static_cast<NS::UInteger>(f.props->size()), 0);
     }
     draw_indexed(body_buf_, body_idx_, body_count_, 1);
     draw_indexed(pod_buf_[0], pod_idx_[0], pod_count_[0], 2);

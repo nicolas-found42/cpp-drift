@@ -141,7 +141,8 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
                                        std::uint64_t skid_writes = 0,
                                        const M4* precomputed_view = nullptr,
                                        const M4* precomputed_car_ground = nullptr,
-                                       const M4* precomputed_car_body = nullptr) {
+                                       const M4* precomputed_car_body = nullptr,
+                                       const std::vector<gfx::Vertex>* props = nullptr) {
     gfx::RenderFrame rf{};
     const float aspect = static_cast<float>(dw) / static_cast<float>(dh);
     const M4 viewm = precomputed_view ? *precomputed_view : gfx::look_at(eye, look, {0, 1, 0});
@@ -291,6 +292,7 @@ gfx::RenderFrame populate_render_frame(const drift::Garage& garage, const drift:
         rf.calipers[w] = hub;
         rf.wheels[w] = hub * gfx::rotate_z(-static_cast<float>(car.wheel_angle[w]));
     }
+    rf.props = props;
     rf.skids = skids;
     rf.skid_epoch = skid_epoch;
     rf.skid_writes = skid_writes;
@@ -823,6 +825,7 @@ int run_game(const app::Options& options) {
     SkidMarks skids;
     Smoke smoke;
     ExhaustFlames flames;
+    fx::FloorObjectiveProps obj_props;
     gfx::HudBatch hud;
     gfx::HudState hud_state{};
     bool running = true;
@@ -858,6 +861,11 @@ int run_game(const app::Options& options) {
     double best_this_session = 0.0;  // survives R; BEST rises live with the running combo
     double banked_points = 0.0;
     double banked_at = -1e9;
+    double pickup_pts = 0.0;
+    double pickup_at = -1e9;
+    double gate_banked_pts = 0.0;
+    double gate_banked_at = -1e9;
+    double early_ramp_at = -1e9;
     double last_total = 0.0;
     const gfx::HudLayout* hud_layout = nullptr;
     double fps_avg = 60.0;
@@ -865,6 +873,9 @@ int run_game(const app::Options& options) {
     const Uint64 freq = SDL_GetPerformanceFrequency();
     const Uint64 started = SDL_GetPerformanceCounter();
     Uint64 last = started;
+    if (!window_smoke.enabled()) {
+        sim.set_pickup_seed(drift::Simulation::kDefaultPickupSeed ^ static_cast<std::uint64_t>(started));
+    }
 
     std::printf("RX-7 garage drift — W/S throttle/brake, A/D steer, SPACE handbrake, SHIFT clutch, "
                 "R reset, M mute, C camera, ,/. look, -/= zoom, L lights, K paint, V diff, "
@@ -872,11 +883,16 @@ int run_game(const app::Options& options) {
                 "F fullscreen, H help, Cmd+Q quit\n");
 
     auto reset_run = [&] {
+        if (!window_smoke.enabled()) {
+            sim.set_pickup_seed(sim.pickup_seed() ^
+                                (static_cast<std::uint64_t>(SDL_GetPerformanceCounter()) * 0x9e3779b97f4a7c15ULL));
+        }
         sim.reset();
         ai_driver.reset();
         skids.clear();
         smoke.clear();
         flames.clear();
+        obj_props.clear();
         key_cam_zoom = 0.0f;
         camera.set_user_control(0.0f, 0.0f);
         if (options.ai) {
@@ -892,6 +908,11 @@ int run_game(const app::Options& options) {
         last_total = 0.0;
         banked_points = 0.0;
         banked_at = -1e9;
+        pickup_pts = 0.0;
+        pickup_at = -1e9;
+        gate_banked_pts = 0.0;
+        gate_banked_at = -1e9;
+        early_ramp_at = -1e9;
     };
     auto toggle_assist = [&] { sim.set_stability_assist(sim.params().stability_assist > 0.0 ? 0.0 : 1.0); };
     // Next level: the car keeps its setup (diff, engine map, assist) and starts in the new
@@ -1106,6 +1127,17 @@ int run_game(const app::Options& options) {
                 if (window_smoke.enabled()) window_smoke.observe(sim);
                 best_this_session = std::max(best_this_session, sim.score().combo);
                 max_impact = std::max(max_impact, sim.last_impact_impulse());
+                if (sim.score().pickup_collected_this_tick) {
+                    pickup_pts = sim.score().last_pickup_pts;
+                    pickup_at = elapsed;
+                }
+                if (sim.score().gate_banked_this_tick) {
+                    gate_banked_pts = sim.score().last_gate_bank;
+                    gate_banked_at = elapsed;
+                }
+                if (sim.score().early_ramp_penalty) {
+                    early_ramp_at = elapsed;
+                }
             }
             elapsed += static_cast<double>(frame_dt);
         } else {
@@ -1223,6 +1255,15 @@ int run_game(const app::Options& options) {
             hud_state.zigzagging = sc.zigzagging;
             hud_state.links = sc.links;
             hud_state.floor_changes = sc.floor_changes;
+            hud_state.pickups_collected = sc.pickups_collected;
+            hud_state.pickups_total = static_cast<int>(sim.pickups().size());
+            hud_state.floors_cleared = sc.floors_cleared;
+            hud_state.gate_open = sc.gate_open;
+            hud_state.pickup_pts = pickup_pts;
+            hud_state.pickup_age = elapsed - pickup_at;
+            hud_state.gate_banked = gate_banked_pts;
+            hud_state.gate_banked_age = elapsed - gate_banked_at;
+            hud_state.early_ramp_age = elapsed - early_ramp_at;
             hud_state.banked = banked_points;
             hud_state.banked_age = elapsed - banked_at;
             hud_state.assist = vp.stability_assist > 0.0;
@@ -1253,12 +1294,14 @@ int run_game(const app::Options& options) {
             hud_layout = &gfx::build_hud_cached(hud, hud_state, static_cast<std::uint32_t>(dw), static_cast<std::uint32_t>(dh));
 
             const float time_s = static_cast<float>(std::fmod(elapsed, 3600.0));
+            obj_props.build(sim.garage(), sim.pickups(), sim.ramp_gate_open(), time_s);
             const gfx::RenderFrame rf = populate_render_frame(
                 sim.garage(), vp, car, eye, camera.look(), camera.fov(),
                 static_cast<std::uint32_t>(dw), static_cast<std::uint32_t>(dh), time_s,
                 headlight_open, paint_index, &skids.vertices(), &smoke.vertices(), &hud, impact_flash,
                 static_cast<std::uint32_t>(std::max(0, cached_logical_h)), &flames.vertices(),
-                skids.epoch(), skids.write_count(), &viewm, &car_ground, &car_body);
+                skids.epoch(), skids.write_count(), &viewm, &car_ground, &car_body,
+                &obj_props.vertices());
             if (window_smoke.enabled() && window_smoke.capture_due(window)) {
                 std::string error;
                 if (!renderer.render_window_to_ppm(rf, window_smoke.capture_path(), error)) {

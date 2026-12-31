@@ -105,17 +105,18 @@ inline void mirror_obs_src(uint j, thread uint& src_j, thread float& sgn) {
     sgn = 1.0f;
     if (j == 2u || j == 3u || j == 6u || j == 7u || j == 13u ||
         j == 50u || j == 51u || j == 52u || j == 57u || j == 59u || j == 61u ||
-        j == 248u || j == 252u || j == 254u) {
+        j == 242u || j == 248u || j == 252u || j == 254u) {
         sgn = -1.0f;
     } else if (j >= 32u && j < 36u) { src_j = j + 4u; }
     else if (j >= 36u && j < 40u) { src_j = j - 4u; }
     else if (j >= 40u && j < 44u) { src_j = j + 4u; }
     else if (j >= 44u && j < 48u) { src_j = j - 4u; }
     else if (j >= 68u && j < 116u) { src_j = 68u + (47u - (j - 68u)); }
-    else if (j >= 116u && j < 164u) { src_j = 116u + (47u - (j - 116u)); }
+    else if (j >= 116u && j < 140u) { src_j = 116u + (23u - (j - 116u)); }
+    else if (j >= 140u && j < 164u) { src_j = 140u + (23u - (j - 140u)); }
     else if (j >= 164u && j < 212u) { src_j = 164u + (47u - (j - 164u)); }
     else if (j >= 212u && j < 236u) { src_j = 212u + (23u - (j - 212u)); }
-    else if (j >= 236u && j < 244u) { src_j = 236u + (7u - (j - 236u)); }
+    else if (j >= 236u && j < 240u) { src_j = 236u + (3u - (j - 236u)); }
     else if (j == 244u) { src_j = 245u; }
     else if (j == 245u) { src_j = 244u; }
 }
@@ -5378,6 +5379,22 @@ bool MetalTrainer::run_sim_parity_test() {
             ge.sc_last_floor = cs.floor_index;
             ge.sc_last_pillar_id = -1;
             ge.ep_visited_mask = 1u << static_cast<unsigned>(std::clamp(cs.floor_index, 0, 7));
+            const auto pks = cpu_sims[static_cast<std::size_t>(e)].pickups();
+            const std::uint64_t pseed = cpu_sims[static_cast<std::size_t>(e)].pickup_seed();
+            ge.pk_seed = static_cast<std::uint32_t>(pseed ^ (pseed >> 32u));
+            ge.pk_visit_nonce = pks.empty() ? 0u : 1u;
+            ge.pk_total = static_cast<std::int32_t>(pks.size());
+            ge.pk_collected = 0;
+            ge.pk_collected_mask = 0u;
+            for (std::size_t pi = 0; pi < pks.size() && pi < 4u; ++pi) {
+                ge.pk_x[pi] = static_cast<float>(pks[pi].pos.x);
+                ge.pk_y[pi] = static_cast<float>(pks[pi].pos.y);
+                if (pks[pi].collected) {
+                    ge.pk_collected_mask |= (1u << static_cast<unsigned>(pi));
+                    ++ge.pk_collected;
+                }
+            }
+            ge.pk_flags = (ge.pk_total > 0 && ge.pk_collected >= ge.pk_total) ? 1u : 0u;
             ge.cam_pos_x = cv.eye.x; ge.cam_pos_y = cv.eye.y; ge.cam_pos_z = cv.eye.z;
             ge.cam_look_x = cv.look.x; ge.cam_look_y = cv.look.y; ge.cam_look_z = cv.look.z;
             ge.cam_fov = 1.08f;
@@ -5427,35 +5444,49 @@ bool MetalTrainer::run_sim_parity_test() {
                                       : 0.0;
             const double cr = std::clamp(sc.drift_time / 4.0, 0.0, 1.0);
             double phi = 0.45 * std::min(sc.drift_time, 32.0) +
-                         4.50 * static_cast<double>(std::min(sc.floor_changes, 6)) +
+                         18.50 * static_cast<double>(std::min(sc.floors_cleared, 6)) +
                          0.65 * sq + 0.15 * std::min(spd / 12.0, 1.0) -
                          2.20 * idle_f * (0.4 + 0.6 * cr) -
-                         0.80 * sc.stale_heat - 0.60 * sc.zigzag_heat - 0.45 * tex;
+                         0.80 * sc.stale_heat - 1.80 * sc.zigzag_heat - 0.45 * tex;
             const ParkingTower* tower = s.tower();
-            if (tower != nullptr && cr > 0.0) {
-                if (st.ramp_index >= 0 && st.ramp_index < static_cast<int>(tower->ramps.size())) {
-                    const Ramp& r = tower->ramps[static_cast<std::size_t>(st.ramp_index)];
-                    const bool asc = (st.floor_index == r.lower_floor);
-                    const int dest = asc ? r.upper_floor : r.lower_floor;
-                    if (dest >= 0 && dest < ParkingTower::kFloorCount &&
-                        (ep_mask & static_cast<std::uint8_t>(1u << static_cast<unsigned>(dest))) == 0u) {
-                        const double rp = std::clamp(r.progress(st.pos.y), 0.0, 1.0);
-                        phi += cr * (2.2 + 5.5 * (asc ? rp : (1.0 - rp)));
+            const int pk_tot = static_cast<int>(s.pickups().size());
+            if (tower != nullptr && pk_tot > 0) {
+                if (!sc.gate_open) {
+                    phi += 2.2 * static_cast<double>(sc.pickups_collected);
+                    if (st.ramp_index < 0) {
+                        double bpd = 1e9;
+                        for (const FloorPickup& pk : s.pickups()) {
+                            if (pk.collected) continue;
+                            bpd = std::min(bpd, length(pk.pos - st.pos));
+                        }
+                        if (bpd < 1e8) phi += 3.0 / (1.0 + bpd / 16.0);
                     }
                 } else {
-                    double bd = 1e9;
-                    auto consid = [&](int ridx, bool asc) {
-                        if (ridx < 0) return;
-                        const Ramp& r = tower->ramps[static_cast<std::size_t>(ridx)];
-                        const int dest = asc ? r.upper_floor : r.lower_floor;
-                        if (dest < 0 || dest >= ParkingTower::kFloorCount) return;
-                        if ((ep_mask & static_cast<std::uint8_t>(1u << static_cast<unsigned>(dest))) != 0u) return;
-                        const Vec2 pt{0.5 * (r.min_x + r.max_x), asc ? r.low_y : r.high_y};
-                        bd = std::min(bd, length(pt - st.pos));
-                    };
-                    consid(tower->up_ramp_for_floor(st.floor_index), true);
-                    consid(tower->down_ramp_for_floor(st.floor_index), false);
-                    if (bd < 1e8) phi += cr * (2.2 / (1.0 + bd / 20.0));
+                    phi += 2.2 * static_cast<double>(pk_tot);
+                    if (st.ramp_index >= 0 && st.ramp_index < static_cast<int>(tower->ramps.size())) {
+                        const Ramp& r = tower->ramps[static_cast<std::size_t>(st.ramp_index)];
+                        const bool asc = (st.floor_index == r.lower_floor);
+                        const double rp = std::clamp(r.progress(st.pos.y), 0.0, 1.0);
+                        phi += 3.2 + 6.5 * (asc ? rp : (1.0 - rp));
+                    } else {
+                        double bd = 1e9, ba = 1e9;
+                        auto consid = [&](int ridx, bool asc) {
+                            if (ridx < 0) return;
+                            const Ramp& r = tower->ramps[static_cast<std::size_t>(ridx)];
+                            const Vec2 pt{0.5 * (r.min_x + r.max_x), asc ? r.low_y : r.high_y};
+                            const double d = length(pt - st.pos);
+                            ba = std::min(ba, d);
+                            const int dest = asc ? r.upper_floor : r.lower_floor;
+                            if (dest >= 0 && dest < ParkingTower::kFloorCount &&
+                                (ep_mask & static_cast<std::uint8_t>(1u << static_cast<unsigned>(dest))) == 0u) {
+                                bd = std::min(bd, d);
+                            }
+                        };
+                        consid(tower->up_ramp_for_floor(st.floor_index), true);
+                        consid(tower->down_ramp_for_floor(st.floor_index), false);
+                        const double ud = (bd < 1e8) ? bd : ba;
+                        if (ud < 1e8) phi += 3.2 / (1.0 + ud / 20.0);
+                    }
                 }
             }
             return phi;
@@ -5471,7 +5502,35 @@ bool MetalTrainer::run_sim_parity_test() {
             for (int f = 0; f < 7; ++f) {
                 out[static_cast<std::size_t>(f)] = (st.floor_index == f) ? 1.0f : 0.0f;
                 out[static_cast<std::size_t>(7 + f)] = ((sc.visited_floors_mask & (1u << static_cast<unsigned>(f))) != 0u) ? 1.0f : 0.0f;
-                out[static_cast<std::size_t>(14 + f)] = static_cast<float>(std::clamp(sc.floor_cooldown[static_cast<std::size_t>(f)] / 25.0, 0.0, 1.0));
+            }
+            {
+                const double cy = std::cos(st.yaw), sy = std::sin(st.yaw);
+                double bd = 1e9;
+                Vec2 bv{};
+                for (const FloorPickup& pk : s.pickups()) {
+                    if (pk.collected) continue;
+                    const Vec2 dv = pk.pos - st.pos;
+                    const double d = length(dv);
+                    if (d < bd) { bd = d; bv = dv; }
+                }
+                if (bd < 1e8 && st.ramp_index < 0) {
+                    const double inv_d = 1.0 / std::max(bd, 1e-4);
+                    const Vec2 ud = bv * inv_d;
+                    out[14] = static_cast<float>(1.0 / (1.0 + bd / 16.0));
+                    out[15] = static_cast<float>(ud.x * cy + ud.y * sy);
+                    out[16] = static_cast<float>(-ud.x * sy + ud.y * cy);
+                } else {
+                    out[14] = 0.0f; out[15] = 0.0f; out[16] = 0.0f;
+                }
+                out[17] = static_cast<float>(std::clamp(static_cast<double>(sc.floors_cleared) / 6.0, 0.0, 1.5));
+                out[18] = sc.gate_open ? 1.0f : 0.0f;
+                const int pk_tot = static_cast<int>(s.pickups().size());
+                out[19] = (pk_tot > 0)
+                              ? static_cast<float>(std::clamp(
+                                    static_cast<double>(pk_tot - sc.pickups_collected) / 4.0,
+                                    0.0, 1.0))
+                              : 0.0f;
+                out[20] = static_cast<float>(std::clamp(static_cast<double>(sc.early_ramp_entries) / 4.0, 0.0, 1.5));
             }
             if (tower != nullptr) {
                 for (std::size_t ri = 0; ri < std::min<std::size_t>(6u, tower->ramps.size()); ++ri) {
@@ -5508,7 +5567,7 @@ bool MetalTrainer::run_sim_parity_test() {
             out[38] = static_cast<float>(1.0 / (1.0 + pd2 / 4.0));
             out[39] = static_cast<float>(1.0 / (1.0 + bd1 / 4.0));
             out[40] = static_cast<float>(1.0 / (1.0 + bd2 / 4.0));
-            const double mcap = std::min(kMaxTowerMultiplier, 5.0 + kFloorMultiplierBoost * static_cast<double>(sc.floor_changes));
+            const double mcap = std::min(kMaxTowerMultiplier, 5.0 + kFloorMultiplierBoost * static_cast<double>(std::max(sc.floor_changes, sc.floors_cleared)));
             int ua = 0, ub = 0;
             for (int f = 0; f < 7; ++f) {
                 if ((sc.visited_floors_mask & (1u << static_cast<unsigned>(f))) != 0u) continue;
@@ -5587,8 +5646,12 @@ bool MetalTrainer::run_sim_parity_test() {
                 }
 
                 // Step CPU side identically (including full PBRS step_reward parity)
+                const bool prev_hb = cpu_pads[eu].button_a;
+                const double prev_st = static_cast<double>(cpu_pads[eu].left_stick_x) / 32767.0;
                 const ControllerInput raw = decode_controller_action(y, cpu_scd[eu], cpu_ccd[eu]);
                 cpu_pads[eu] = cpu_shapers[eu].apply(raw);
+                const bool hb_toggled = (cpu_pads[eu].button_a != prev_hb);
+                const double cur_st = static_cast<double>(cpu_pads[eu].left_stick_x) / 32767.0;
                 cpu_adps[eu].apply_camera_input(cpu_pads[eu], cpu_cams[eu]);
                 ControlInput ctrl = cpu_adps[eu].to_control_input(cpu_pads[eu]);
                 if (!cpu_tsync[eu]) {
@@ -5619,13 +5682,21 @@ bool MetalTrainer::run_sim_parity_test() {
                     }
                     if (imp > 50.0) step_r -= 0.25 * std::min(imp / std::max(hth, 1.0), 1.0);
                     step_r += ((sc.total + sc.combo) - prev_pts) / 50.0;
+                    if (sc.pickup_collected_this_tick) step_r += sc.drifting ? 2.5 : 1.5;
+                    if (sc.gate_banked_this_tick) step_r += 8.0;
+                    if (sc.early_ramp_penalty) step_r -= 18.0;
                     if (sc.rapid_flips > prev_flips) {
                         const int df = sc.rapid_flips - prev_flips;
-                        step_r -= ((sc.zigzag_heat > 0.50 || st.ramp_index >= 0) ? 0.65 : 0.35) * static_cast<double>(df);
+                        step_r -= ((sc.zigzag_heat > 0.50 || st.ramp_index >= 0) ? 4.5 : 2.8) * static_cast<double>(df);
                     }
                     if (sc.circling) step_r -= 0.025;
-                    if (sc.zigzagging) step_r -= 0.040;
+                    if (sc.zigzagging) step_r -= 0.120;
                     if (sc.scraping) step_r -= 0.015;
+                }
+                if (hb_toggled) step_r -= 0.18;
+                if (t > 0) {
+                    const double dst_abs = std::abs(cur_st - prev_st);
+                    if (dst_abs > 0.14) step_r -= 1.8 * (dst_abs - 0.14);
                 }
                 cpu_cams[eu].update(kCtrlDt, cpu_sims[eu].state(), cpu_sims[eu].garage());
                 const double spd = length(cpu_sims[eu].state().vel);

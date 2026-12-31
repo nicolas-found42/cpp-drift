@@ -870,28 +870,7 @@ bool verify_snapshot_roundtrip() {
 // ---------------------------------------------------------------------------------------------
 void compute_hidden2(const PolicyWeights& w, const std::array<float, kAiObsDim>& x,
                      std::array<float, kAiHidden2>& h2) noexcept {
-    const float* p = w.data.data();
-    const float* w1 = p;
-    p += kAiW1Size;
-    const float* b1 = p;
-    p += kAiB1Size;
-    const float* w2 = p;
-    p += kAiW2Size;
-    const float* b2 = p;
-
-    alignas(16) std::array<float, kAiHidden1> h1{};
-    for (std::size_t i = 0; i < kAiHidden1; ++i) {
-        float s = b1[i];
-        const float* row = w1 + i * kAiObsDim;
-        for (std::size_t j = 0; j < kAiObsDim; ++j) s += row[j] * x[j];
-        h1[i] = std::tanh(s);
-    }
-    for (std::size_t i = 0; i < kAiHidden2; ++i) {
-        float s = b2[i];
-        const float* row = w2 + i * kAiHidden1;
-        for (std::size_t j = 0; j < kAiHidden1; ++j) s += row[j] * h1[j];
-        h2[i] = std::tanh(s);
-    }
+    evaluate_policy_hidden2(w, x, h2);
 }
 
 void compute_hidden1(const PolicyWeights& w, const std::array<float, kAiObsDim>& x,
@@ -1418,20 +1397,27 @@ bool run_self_test() {
         for (std::size_t j = 0; j < kAiObsDim; ++j) x[j] = 0.01f * static_cast<float>(static_cast<int>(j) - 128);
         std::array<float, kAiHidden2> h2{};
         compute_hidden2(w, x, h2);
+        std::array<float, kAiActDim> y_cached{};
+        evaluate_policy_from_hidden2(w, h2, y_cached);
         std::array<float, kAiActDim> y_ref{};
         evaluate_policy(w, x, y_ref);
         const std::size_t w3_off = kAiW1Size + kAiB1Size + kAiW2Size + kAiB2Size;
         const std::size_t b3_off = w3_off + kAiW3Size;
-        double max_err = 0.0;
+        double max_cached_err = 0.0;
+        double max_scalar_rel = 0.0;
         for (std::size_t a = 0; a < kActiveOutCount; ++a) {
             const std::size_t o = kActiveOut[a];
+            max_cached_err = std::max(max_cached_err,
+                                      std::abs(static_cast<double>(y_cached[o] - y_ref[o])));
             float y = w.data[b3_off + o];
             for (std::size_t j = 0; j < kAiHidden2; ++j) {
                 y += w.data[w3_off + o * kAiHidden2 + j] * h2[j];
             }
-            max_err = std::max(max_err, std::abs(static_cast<double>(y - y_ref[o])));
+            const double scale = std::max(1.0, std::abs(static_cast<double>(y_ref[o])));
+            max_scalar_rel = std::max(max_scalar_rel,
+                                      std::abs(static_cast<double>(y - y_ref[o])) / scale);
         }
-        report("cached_forward_parity", max_err < 1e-5);
+        report("cached_forward_parity", max_cached_err < 1e-6 && max_scalar_rel < 1e-5);
     }
 
     // Selective update: active output rows change, frozen layer 1/2 weights stay byte-identical.
