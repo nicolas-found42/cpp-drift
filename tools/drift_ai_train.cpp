@@ -136,6 +136,8 @@ struct Config {
     DriverSetup setup{};
     bool symmetry_aug{false};
     bool curriculum{true};
+    bool descent_reward{false};
+    bool descent_curriculum{false};
     bool plr{true};
     bool init_pretrained{false};
     bool sym_distill{false};
@@ -149,6 +151,8 @@ struct Config {
     double es_lr_end{0.0002};
     std::uint64_t seed{42};
     std::string init_bin{};
+    std::string load_state{};
+    std::string save_state{};
     std::string out_bin{};
     std::string out_cpp{};
     std::string log_jsonl{};
@@ -2007,6 +2011,8 @@ struct DriftEnv {
     Level level{Level::TokyoB2};
     bool allow_jitter{true};
     bool use_curriculum{true};
+    bool descent_reward{false};
+    bool descent_curriculum{false};
     bool is_skidpad{false};
     double jitter_pos{2.0};
     double jitter_yaw{0.30};
@@ -2082,6 +2088,9 @@ struct DriftEnv {
                 } else {
                     double best_d = 1e9;
                     double best_any = 1e9;
+                    const int up_r = tower->up_ramp_for_floor(st.floor_index);
+                    const int dn_r = tower->down_ramp_for_floor(st.floor_index);
+                    const bool prefer_down = descent_reward && (dn_r >= 0);
                     auto consider = [&](int ridx, bool asc) {
                         if (ridx < 0) return;
                         const Ramp& r = tower->ramps[static_cast<std::size_t>(ridx)];
@@ -2089,14 +2098,15 @@ struct DriftEnv {
                         const double d = length(portal - st.pos);
                         best_any = std::min(best_any, d);
                         const int dest = asc ? r.upper_floor : r.lower_floor;
-                        if (dest >= 0 && dest < ParkingTower::kFloorCount &&
-                            (ep_visited_mask &
-                             static_cast<std::uint8_t>(1u << static_cast<unsigned>(dest))) == 0u) {
+                        if ((prefer_down && !asc) ||
+                            (dest >= 0 && dest < ParkingTower::kFloorCount &&
+                             (ep_visited_mask &
+                              static_cast<std::uint8_t>(1u << static_cast<unsigned>(dest))) == 0u)) {
                             best_d = std::min(best_d, d);
                         }
                     };
-                    consider(tower->up_ramp_for_floor(st.floor_index), true);
-                    consider(tower->down_ramp_for_floor(st.floor_index), false);
+                    if (!prefer_down) consider(up_r, true);
+                    consider(dn_r, false);
                     const double use_d = (best_d < 1e8) ? best_d : best_any;
                     if (use_d < 1e8) {
                         phi += 3.2 / (1.0 + use_d / 20.0);
@@ -2261,7 +2271,8 @@ struct DriftEnv {
                 const int dn_r = tower->down_ramp_for_floor(g.floor_index);
                 bool ascending = true;
                 int ridx = up_r;
-                if (up_r < 0 || (dn_r >= 0 && rng.uniform01() < 0.45)) {
+                const double dn_prob = descent_curriculum ? 0.85 : 0.45;
+                if (up_r < 0 || (dn_r >= 0 && rng.uniform01() < dn_prob)) {
                     ridx = dn_r;
                     ascending = false;
                 }
@@ -2329,12 +2340,14 @@ struct DriftEnv {
             }
         }
 
-        if (tower_drill && recovery.remaining == 0 && rng.uniform01() < 0.25)
+        const double rec_prob = descent_curriculum ? 1.0 : 0.25;
+        if (tower_drill && recovery.remaining == 0 && rng.uniform01() < rec_prob)
             recovery.remaining = -1;
         // Randomize per-episode floor pickup locations so the policy generalizes to arbitrary seeds.
         sim.set_pickup_seed(rng.next_u64());
+        const double free_gate_prob = descent_curriculum ? 0.30 : 0.75;
         if (use_curriculum && scenario_u >= rolling_cut && scenario_u < ramp_cut &&
-            !sim.pickups().empty() && rng.uniform01() < 0.75) {
+            !sim.pickups().empty() && rng.uniform01() < free_gate_prob) {
             std::array<FloorPickup, kFloorPickupCount> cleared{};
             const auto cur_pks = sim.pickups();
             for (std::size_t i = 0; i < cur_pks.size(); ++i) {
@@ -2442,7 +2455,7 @@ struct DriftEnv {
                 crashed = true;
                 // Exact telescoping reward: subtract the ENTIRE wiped unbanked combo (no phantom
                 // profit for reckless wall slams!) plus a strong impact penalty worse than stalling.
-                step_reward -= (prev_combo / 50.0) + 18.0;
+                step_reward -= (prev_combo / 50.0) + (descent_reward ? 36.0 : 18.0);
                 break;
             }
             // Gently discourage low-speed bumper docking into walls/pillars (which otherwise
@@ -2452,15 +2465,15 @@ struct DriftEnv {
             }
 
             const double delta = now_pts - prev_pts;
-            step_reward += delta / 50.0;
+            step_reward += delta / (descent_reward ? 250.0 : 50.0);
             if (sc.pickup_collected_this_tick) {
                 step_reward += sc.drifting ? 2.5 : 1.5;
             }
             step_reward += progress.reward(sc, st.floor_index != prev_fl, fresh_descent);
             // Strongly favor descending the tower over banking upward or looping.
             if (sc.gate_banked_this_tick && st.floor_index != prev_fl) {
-                if (progress.follow_through) step_reward += 16.0;
-                else if (st.floor_index > prev_fl) step_reward -= 24.0;
+                if (progress.follow_through) step_reward += (descent_reward ? 64.0 : 16.0);
+                else if (st.floor_index > prev_fl) step_reward -= (descent_reward ? 36.0 : 24.0);
             }
             if (sc.early_ramp_penalty) {
                 step_reward -= 18.0;
@@ -2532,6 +2545,9 @@ struct DriftEnv {
 
         const bool terminated = recovery.terminate(sim.state(), crashed, stalled, sim.score().drifting,
                                                    sim.score().scraping, step_reward);
+        if (!crashed && descent_reward && speed < 1.0 && !sim.score().drifting && step_count > 30) {
+            step_reward -= 0.04;
+        }
         const double phi_after = terminated ? 0.0 : potential(sim);
         step_reward += gamma * phi_after - phi_before;
 
@@ -3093,6 +3109,18 @@ bool parse_args(int argc, char** argv, Config& cfg) {
             const char* v = need("--init-bin");
             if (!v) return false;
             cfg.init_bin = v;
+        } else if (a == "--load-state") {
+            const char* v = need("--load-state");
+            if (!v) return false;
+            cfg.load_state = v;
+        } else if (a == "--save-state") {
+            const char* v = need("--save-state");
+            if (!v) return false;
+            cfg.save_state = v;
+        } else if (a == "--descent-reward") {
+            cfg.descent_reward = true;
+        } else if (a == "--descent-curriculum") {
+            cfg.descent_curriculum = true;
         } else if (a == "--init-pretrained") {
             cfg.init_pretrained = true;
         } else if (a == "--out-bin") {
@@ -3347,6 +3375,15 @@ int drift_main(int argc, char** argv) {
         std::fprintf(stderr, "--sprint, --efficient, --metal-only and --ane require Metal GPU-Sim PPO, --ane requires 2048 envs\n");
         return 1;
     }
+    if ((!cfg.load_state.empty() || !cfg.save_state.empty()) &&
+        (!want_gpu_sim || effective_algo != TrainAlgo::Ppo || cfg.sym_distill || cfg.es_polish)) {
+        std::fprintf(stderr, "--save-state and --load-state require Metal GPU-Sim PPO\n");
+        return 1;
+    }
+    if (!cfg.load_state.empty() && (cfg.init_pretrained || !cfg.init_bin.empty())) {
+        std::fprintf(stderr, "--load-state cannot be combined with --init-bin or --init-pretrained\n");
+        return 1;
+    }
     const int hw_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
     // GPU simulation leaves the host pool available for parallel evaluation.
     const int default_threads =
@@ -3439,11 +3476,11 @@ int drift_main(int argc, char** argv) {
     }
     if (!use_gpu) init_critic(critic, cfg.seed ^ 0x123456789abcdef0ULL);
 
-    const bool warm_start = cfg.init_pretrained || !cfg.init_bin.empty();
+    const bool warm_start = cfg.init_pretrained || !cfg.init_bin.empty() || !cfg.load_state.empty();
     if (warm_start) {
         if (cfg.init_pretrained) {
             actor.w = pretrained_drift_policy();
-        } else if (!read_weights_bin(cfg.init_bin, actor.w)) {
+        } else if (!cfg.init_bin.empty() && !read_weights_bin(cfg.init_bin, actor.w)) {
             std::fprintf(stderr, "failed to read init weights: %s\n", cfg.init_bin.c_str());
             return 1;
         }
@@ -4039,6 +4076,8 @@ int drift_main(int argc, char** argv) {
             scfg.max_steps = std::max(1, static_cast<int>(std::llround(cfg.ep_seconds * Simulation::kHz)) /
                                              kAiControlSubsteps);
             scfg.use_curriculum = cfg.curriculum;
+            scfg.descent_reward = cfg.descent_reward;
+            scfg.descent_curriculum = cfg.descent_curriculum;
             scfg.use_plr = cfg.plr;
             scfg.allow_jitter = true;
             scfg.allow_shift = cfg.allow_shift;
@@ -4247,14 +4286,36 @@ int drift_main(int argc, char** argv) {
                     envs[e].init(lv, &env_garages, &open_bay_garage, cfg.setup, true, cfg.curriculum,
                                  cfg.jitter_pos, cfg.jitter_yaw, cfg.ep_seconds, cfg.gamma,
                                  cfg.mode == TrainMode::Skidpad, cfg.seed + 1009ULL * (e + 1));
+                    envs[e].descent_reward = cfg.descent_reward;
+                    envs[e].descent_curriculum = cfg.descent_curriculum;
                     if (skidpad_upds > 0) envs[e].reset_with_level(lv, true);
                 }
             }
 
             SymObsNorm obs_norm{};
             const bool allow_obs_norm = cfg.use_obs_norm && !warm_start;
+            bool fold_obs_norm = allow_obs_norm;
             gpu.upload_obs_norm(obs_norm.mean_f.data(), obs_norm.inv_std_f.data());
-            gpu.upload_actor(actor.w, actor.log_std);
+            if (!cfg.load_state.empty()) {
+                if (!gpu.load_ppo_state(cfg.load_state, actor.w, actor.log_std,
+                                        obs_norm.mean_f.data(), obs_norm.inv_std_f.data())) {
+                    std::fprintf(stderr, "failed to load PPO state: %s\n", cfg.load_state.c_str());
+                    stop_evaluator();
+                    return 1;
+                }
+                for (std::size_t i = 0; i < kAiObsDim; ++i) {
+                    if (obs_norm.mean_f[i] != 0.0f || obs_norm.inv_std_f[i] != 1.0f) {
+                        fold_obs_norm = true;
+                        break;
+                    }
+                }
+                std::printf("  [Loaded PPO state from %s | sig=%.2f/%.2f/%.2f | fold_norm=%s]\n",
+                            cfg.load_state.c_str(), std::exp(actor.log_std[0]),
+                            std::exp(actor.log_std[1]), std::exp(actor.log_std[2]),
+                            fold_obs_norm ? "on" : "off");
+            } else {
+                gpu.upload_actor(actor.w, actor.log_std);
+            }
 
             // Calibrate obs_norm while algebraically rescaling actor (W1, b1) so policy outputs
             // remain 100% invariant (zero KL spike / zero policy destruction!).
@@ -4448,7 +4509,9 @@ int drift_main(int argc, char** argv) {
                                         std::clamp((ref_pps - aeval.last_pps[lv]) / ref_pps, -0.5, 1.5);
                                     const double imp_w =
                                         1.0 + 0.35 * static_cast<double>(std::min(aeval.last_imp[lv], 8));
-                                    w_fl[lv] = std::max(0.25, (1.0 + 0.9 * gap) * imp_w);
+                                    const double roof_w = (cfg.descent_curriculum &&
+                                        floor_index_for_level(static_cast<Level>(lv)) == 6) ? 2.0 : 1.0;
+                                    w_fl[lv] = std::max(0.25, (1.0 + 0.9 * gap) * imp_w * roof_w);
                                     sum_w += w_fl[lv];
                                 }
                                 for (std::size_t lv = 0; lv < n_levels; ++lv) {
@@ -4509,14 +4572,15 @@ int drift_main(int argc, char** argv) {
                         (upd + 1) % cfg.eval_every == 0 || upd + 1 == cfg.updates)) {
                         gpu.download_actor(actor.w, actor.log_std);
                         const PolicyWeights folded =
-                            allow_obs_norm ? obs_norm.fold_into_weights(actor.w) : actor.w;
+                            fold_obs_norm ? obs_norm.fold_into_weights(actor.w) : actor.w;
                         char pbuf[260];
                         std::snprintf(
                             pbuf, sizeof(pbuf),
-                            "gsim %4d/%d [%5.1fs %.0fk decisions/s | gpu=%.1fms] ev=%.2f kl=%.4f%s clp=%.2f lr=%.1e sig=%.2f cr=%3d",
+                            "gsim %4d/%d [%5.1fs %.0fk decisions/s | gpu=%.1fms] ev=%.2f kl=%.4f%s clp=%.2f lr=%.1e sig=%.2f/%.2f/%.2f cr=%3d",
                             upd + 1, cfg.updates, wall, sps / 1000.0, acc_gpu_ms / prof_cnt,
                             gres.ev, gres.ppo.mean_kl, gres.ppo.kl_early_stopped ? "*" : " ",
-                            gres.ppo.mean_clip, lr, std::exp(actor.log_std[0]), gres.crashes);
+                            gres.ppo.mean_clip, lr, std::exp(actor.log_std[0]),
+                            std::exp(actor.log_std[1]), std::exp(actor.log_std[2]), gres.crashes);
                         submit_async_eval(folded, upd + 1, wall, "gpu_sim_ppo", pbuf, upd + 1 == cfg.updates);
                         if (cfg.sprint && aeval.stale >= 4 && upd + 1 < cfg.updates) {
                             completed_updates = upd + 1;
@@ -4526,6 +4590,15 @@ int drift_main(int argc, char** argv) {
                     }
                 }
                 gpu.download_actor(actor.w, actor.log_std);
+                if (!cfg.save_state.empty()) {
+                    if (!gpu.save_ppo_state(cfg.save_state, actor.w, actor.log_std)) {
+                        std::fprintf(stderr, "failed to save PPO state: %s\n", cfg.save_state.c_str());
+                    } else {
+                        std::printf("  [Saved PPO state to %s | sig=%.2f/%.2f/%.2f]\n",
+                                    cfg.save_state.c_str(), std::exp(actor.log_std[0]),
+                                    std::exp(actor.log_std[1]), std::exp(actor.log_std[2]));
+                    }
+                }
             } else if (is_sac) {
                 gpu.set_fastsac_alpha(static_cast<float>(cfg.sac_alpha));
                 const int n_step = cfg.n_step;
@@ -4888,7 +4961,7 @@ int drift_main(int argc, char** argv) {
                     if (!in_skidpad_stage &&
                         (upd == skidpad_upds || (upd + 1) % cfg.eval_every == 0 || upd + 1 == cfg.updates)) {
                         const PolicyWeights folded =
-                            allow_obs_norm ? obs_norm.fold_into_weights(actor.w) : actor.w;
+                            fold_obs_norm ? obs_norm.fold_into_weights(actor.w) : actor.w;
                         char pbuf[220];
                         std::snprintf(
                             pbuf, sizeof(pbuf),
@@ -5480,7 +5553,7 @@ int drift_main(int argc, char** argv) {
                     if (!in_skidpad_stage &&
                         (upd == skidpad_upds || (upd + 1) % cfg.eval_every == 0 || upd + 1 == cfg.updates)) {
                         const PolicyWeights folded =
-                            allow_obs_norm ? obs_norm.fold_into_weights(actor.w) : actor.w;
+                            fold_obs_norm ? obs_norm.fold_into_weights(actor.w) : actor.w;
                         char pbuf[260];
                         std::snprintf(
                             pbuf, sizeof(pbuf),
@@ -5499,7 +5572,7 @@ int drift_main(int argc, char** argv) {
             // Cleanly stop async evaluator and print final deterministic 30s & 60s reports!
             stop_evaluator();
 
-            PolicyWeights final_last = allow_obs_norm ? obs_norm.fold_into_weights(actor.w) : actor.w;
+            PolicyWeights final_last = fold_obs_norm ? obs_norm.fold_into_weights(actor.w) : actor.w;
             if (!cfg.out_bin.empty()) {
                 write_weights_bin(cfg.out_bin + ".last", final_last);
             }
@@ -5574,6 +5647,8 @@ int drift_main(int argc, char** argv) {
         envs[e].init(lv, &env_garages, &open_bay_garage, cfg.setup, true, cfg.curriculum,
                      cfg.jitter_pos, cfg.jitter_yaw, cfg.ep_seconds, cfg.gamma,
                      cfg.mode == TrainMode::Skidpad, cfg.seed + 1009ULL * (e + 1));
+        envs[e].descent_reward = cfg.descent_reward;
+        envs[e].descent_curriculum = cfg.descent_curriculum;
         if (skidpad_upds > 0) {
             envs[e].reset_with_level(lv, /*skidpad_stage=*/true);
         }

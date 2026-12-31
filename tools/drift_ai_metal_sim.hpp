@@ -225,7 +225,7 @@ struct alignas(16) GpuSimConfig {
     float gamma;
     float gae_lambda;
     float plr_probs[7];
-    std::uint32_t layout_count, pad_end1, pad_end2, pad_end3;
+    std::uint32_t layout_count, descent_reward, descent_curriculum, pad_end3;
 };
 
 struct alignas(16) GpuEnvState {
@@ -474,7 +474,7 @@ struct GpuSimConfig {
     int max_steps;
     float jitter_pos, jitter_yaw, gamma, gae_lambda;
     float plr_probs[7];
-    uint layout_count, pad_end1, pad_end2, pad_end3;
+    uint layout_count, descent_reward, descent_curriculum, pad_end3;
 };
 
 struct GpuEnvState {
@@ -2103,7 +2103,8 @@ inline float cam_fov_gpu(thread const GpuEnvState& e) {
 }
 
 // ---------------- Potential Function (Exact DriftEnv::potential Parity) ----------------
-inline float env_potential_gpu(thread const GpuEnvState& e, constant GpuTowerData& tw) {
+inline float env_potential_gpu(thread const GpuEnvState& e, constant GpuTowerData& tw,
+                               constant GpuSimConfig& cfg) {
     float2 vel = float2(e.vel_x, e.vel_y);
     float speed = length(vel);
     float abs_beta = fabs(body_slip_angle_s(vel, e.yaw));
@@ -2146,7 +2147,9 @@ inline float env_potential_gpu(thread const GpuEnvState& e, constant GpuTowerDat
                 float best_d = 1e9f;
                 float best_any = 1e9f;
                 int up_r = tw.floors[fl].up_ramp;
-                if (up_r >= 0) {
+                int dn_r = tw.floors[fl].down_ramp;
+                bool prefer_down = (cfg.descent_reward != 0u) && (dn_r >= 0);
+                if (!prefer_down && up_r >= 0) {
                     constant GpuRamp& r = tw.ramps[up_r];
                     float d = length(float2(0.5f * (r.min_x + r.max_x) - e.pos_x, r.low_y - e.pos_y));
                     best_any = min(best_any, d);
@@ -2154,12 +2157,11 @@ inline float env_potential_gpu(thread const GpuEnvState& e, constant GpuTowerDat
                         best_d = min(best_d, d);
                     }
                 }
-                int dn_r = tw.floors[fl].down_ramp;
                 if (dn_r >= 0) {
                     constant GpuRamp& r = tw.ramps[dn_r];
                     float d = length(float2(0.5f * (r.min_x + r.max_x) - e.pos_x, r.high_y - e.pos_y));
                     best_any = min(best_any, d);
-                    if (r.lower_floor >= 0 && r.lower_floor < 7 && (e.ep_visited_mask & (1u << uint(r.lower_floor))) == 0u) {
+                    if (prefer_down || (r.lower_floor >= 0 && r.lower_floor < 7 && (e.ep_visited_mask & (1u << uint(r.lower_floor))) == 0u)) {
                         best_d = min(best_d, d);
                     }
                 }
@@ -2328,7 +2330,8 @@ inline void reset_env_state_gpu(thread GpuEnvState& e, int lv, bool skidpad_stag
             int up_r = fl.up_ramp, dn_r = fl.down_ramp;
             bool asc = true;
             int ridx = up_r;
-            if (up_r < 0 || (dn_r >= 0 && sim_rng_u01(s0, s1) < 0.45f)) { ridx = dn_r; asc = false; }
+            float dn_prob = (cfg.descent_curriculum != 0u) ? 0.85f : 0.45f;
+            if (up_r < 0 || (dn_r >= 0 && sim_rng_u01(s0, s1) < dn_prob)) { ridx = dn_r; asc = false; }
             if (ridx >= 0) {
                 constant GpuRamp& r = tw.ramps[ridx];
                 float portal_y = asc ? r.low_y : r.high_y;
@@ -2374,13 +2377,15 @@ inline void reset_env_state_gpu(thread GpuEnvState& e, int lv, bool skidpad_stag
                 }
             }
         }
-        if (tower_drill && e.recovery_steps == 0 && sim_rng_u01(s0, s1) < 0.25f)
+        float rec_prob = (cfg.descent_curriculum != 0u) ? 1.0f : 0.25f;
+        if (tower_drill && e.recovery_steps == 0 && sim_rng_u01(s0, s1) < rec_prob)
             e.recovery_steps = -1;
         e.sc_last_floor = fl_idx;
         e.ep_visited_mask = 1u << uint(clamp(fl_idx, 0, 7));
         spawn_floor_pickups_gpu(e, fl_idx, float2(e.pos_x, e.pos_y), tw);
+        float free_gate_prob = (cfg.descent_curriculum != 0u) ? 0.30f : 0.75f;
         if (cfg.use_curriculum != 0u && su >= 0.70f && su < 0.95f && e.pk_total > 0) {
-            if (sim_rng_u01(s0, s1) < 0.75f) {
+            if (sim_rng_u01(s0, s1) < free_gate_prob) {
                 e.pk_collected_mask = (1u << uint(e.pk_total)) - 1u;
                 e.pk_collected = e.pk_total;
                 e.pk_flags |= 1u | 16u;
@@ -3199,7 +3204,7 @@ kernel void gpu_step_envs(device GpuEnvState* envs          [[buffer(0)]],
     ppo_act[step_idx] = ga;
 
     // 2. action_to_controller + AiInputShaper::apply + ControllerAdapter
-    float phi_before = env_potential_gpu(e, tw);
+    float phi_before = env_potential_gpu(e, tw, cfg);
 
     int raw_lx = quant_signed(precise::tanh(ga.z[0]));
     int raw_rt = quant_trigger(sigmoid_s(ga.z[1]));
@@ -3505,14 +3510,17 @@ kernel void gpu_step_envs(device GpuEnvState* envs          [[buffer(0)]],
         float hth = cfg.mass * ccs * 0.55f;
         if (combo_crash) {
             crashed = true;
-            // Make hard impacts clearly worse than stalling (-10) and grabbing one pickup (+12..+20).
-            step_reward -= (prev_combo / 50.0f) + 18.0f;
+            float crash_pen = (cfg.descent_reward != 0u) ? 36.0f : 18.0f;
+            step_reward -= (prev_combo / 50.0f) + crash_pen;
             break;
         }
         if (max_imp > 50.0f) step_reward -= 0.60f * min(max_imp / max(hth, 1.0f), 1.0f);
-        step_reward += (now_pts - prev_pts) / 50.0f;
-        if ((e.pk_flags & 4u) != 0u) step_reward += (e.pk_flags & 32u) != 0u ? 48.0f : 8.0f;
-        if (went_up_bank) step_reward -= 24.0f;
+        float score_div = (cfg.descent_reward != 0u) ? 250.0f : 50.0f;
+        step_reward += (now_pts - prev_pts) / score_div;
+        float dn_bank_bon = (cfg.descent_reward != 0u) ? 96.0f : 48.0f;
+        float up_bank_pen = (cfg.descent_reward != 0u) ? 36.0f : 24.0f;
+        if ((e.pk_flags & 4u) != 0u) step_reward += (e.pk_flags & 32u) != 0u ? dn_bank_bon : 8.0f;
+        if (went_up_bank) step_reward -= up_bank_pen;
         if ((e.pk_flags & 2u) != 0u) {
             step_reward += ((e.sc_flags & 1) != 0) ? 2.5f : 1.5f;
             if ((e.pk_flags & 1u) != 0u) step_reward += 6.0f;
@@ -3582,7 +3590,10 @@ kernel void gpu_step_envs(device GpuEnvState* envs          [[buffer(0)]],
             if (terminated) step_reward -= 10.0f;
         }
     }
-    float phi_after = terminated ? 0.0f : env_potential_gpu(e, tw);
+    if (!crashed && cfg.descent_reward != 0u && speed < 1.0f && !drifting && e.step_count > 30) {
+        step_reward -= 0.04f;
+    }
+    float phi_after = terminated ? 0.0f : env_potential_gpu(e, tw, cfg);
     step_reward += cfg.gamma * phi_after - phi_before;
     bool truncated = !terminated && (e.step_count >= cfg.max_steps);
 

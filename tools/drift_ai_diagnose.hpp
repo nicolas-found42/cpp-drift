@@ -859,7 +859,8 @@ inline int run_diagnose(const Options& opt, const PolicyWeights* weights_opt) {
                     const double cy = std::cos(pre_crash_sim.state().yaw);
                     const double sy = std::sin(pre_crash_sim.state().yaw);
                     std::ostringstream cr;
-                    cr << opt.model_name << ',' << j.seed << ',' << j.floor_idx << ',' << floor_code(lv) << ','
+                    cr << opt.model_name << ',' << j.seed << ',' << j.floor_idx << ','
+                       << floor_code(level_for_floor_index(pre_crash_sim.state().floor_index)) << ','
                        << std::fixed << std::setprecision(3) << crash_t << ','
                        << hit.kind << ',' << hit.index << ',' << hit.side << ',' << int(hit.in_fov) << ','
                        << std::setprecision(2) << hit.rel_angle_deg << ',' << std::setprecision(3) << hit.screen_u << ','
