@@ -97,9 +97,10 @@ A timeout saves the outgoing tower index with the state used to predict the
 terminal value. The simulator uploads all geometry at initialization.
 
 The first tower uses the requested seed. Tower i uses the seed plus
-`i * 0x9e3779b97f4a7c15` modulo 2⁶⁴. The checkpoint score, curriculum feedback,
-terminal map and demo track the first tower. Use separate benchmark seeds to
-test generalization. Increasing the layout count spreads samples more widely
+`i * 0x9e3779b97f4a7c15` modulo 2⁶⁴. The curriculum feedback, terminal map and demo track the first tower.
+For randomized training the selector uses three other towers starting at
+index 64 and skips reserved acceptance seeds. The evaluation log separates
+the selection metric from the first tower's seven course results. Increasing the layout count spreads samples more widely
 and reduces samples per tower. It does not multiply the number of decisions.
 Multiple layouts require at least one car per tower and cannot be combined
 with the flat skidpad mode or classic geometry.
@@ -114,8 +115,9 @@ warm start moves between checks. Use `--lr` and `--lr-max` to tune it.
 The first update establishes the reference score. The trainer then evaluates
 every five updates by default, including during the ten-update critic warmup.
 Each checkpoint runs all seven courses. A higher score resets patience. Four
-consecutive checks without improvement after warmup end the run. The existing
-score accounts for activity, impacts and driving smoothness. A later improvement
+consecutive checks without improvement after warmup end the run. The score also considers time stationary, recovery success, drift time,
+premature ramp entries and banked descents. The [driver acceptance check](../README.md#checkpoints-and-driver-acceptance)
+uses a separate roof-to-B2 test. A later improvement
 can be missed. Use a fixed schedule to investigate late learning.
 
 The output binary holds the highest-scoring checkpoint. Its `.last` sibling

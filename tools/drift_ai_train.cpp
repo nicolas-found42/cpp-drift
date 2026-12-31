@@ -18,7 +18,7 @@
 //   - Shared AI-only 30 Hz human-input shaper (asymmetric steering slew/EMA, exclusive pedals,
 //     handbrake dwell) applied identically in rollouts, deterministic eval and demo traces
 //   - CAPS temporal action-smoothness regularization (Mysore et al., ICRA 2021)
-//   - Stratified 50/20/25/5 mixed-scenario curriculum + Prioritized Level Replay (Jiang et al. 2021)
+//   - Stratified 33/12/25/25/5 mixed-scenario curriculum + Prioritized Level Replay (Jiang et al. 2021)
 //   - Dual-layer JSONL telemetry stream (--log-jsonl) for real-time motorsport pit-wall TUI
 //
 // Zero SDL, zero audio, zero GPU dependencies; strictly legal 30 Hz 16-bit gamepad control.
@@ -63,6 +63,8 @@
 #endif
 
 #include "drift/drift_ai.hpp"
+#include "drift_ai_validation.hpp"
+#include "drift_ai_curriculum.hpp"
 #ifdef DRIFT_HAS_METAL_TRAIN
 #include "drift_ai_metal.hpp"
 #endif
@@ -80,6 +82,7 @@ struct Config {
     unsigned ane_every{};
     bool efficient{};
     bool sprint{};
+    bool verify_descent{};
     unsigned layouts{1};
     bool metal_only{};
     bool eval_every_explicit{};
@@ -1998,7 +2001,7 @@ ControllerInput action_to_controller(const SampledAction& a, int& shift_cooldown
 }
 
 // ---------------------------------------------------------------------------------------------
-// Parallel Vector Environment with Stratified 50/20/25/5 Mixed-Scenario Curriculum & PLR
+// Parallel Vector Environment with Stratified 33/12/25/25/5 Mixed-Scenario Curriculum & PLR
 // ---------------------------------------------------------------------------------------------
 struct DriftEnv {
     Level level{Level::TokyoB2};
@@ -2022,6 +2025,8 @@ struct DriftEnv {
     bool trans_synced{false};
     int step_count{0};
     int stall_steps{0};
+    curriculum::Recovery recovery{};
+    curriculum::Progress progress{};
     int clutch_hold_steps{0};
     int hb_hold_steps{0};
     int cruise_steps{0};
@@ -2124,6 +2129,8 @@ struct DriftEnv {
 
     void reset_with_level(Level lv, bool skidpad_stage = false) {
         level = lv;
+        recovery = {};
+        progress = {};
         start_level_idx = static_cast<int>(lv);
         const VehicleParams vp = apply_driver_setup(VehicleParams{}, setup);
 
@@ -2170,7 +2177,28 @@ struct DriftEnv {
         constexpr double rolling_cut = 0.70;
         constexpr double ramp_cut = 0.95;
 
-        if (scenario_u < standing_cut) {
+        const bool tower_drill = use_curriculum && base_g.connected_tower;
+        if (tower_drill && scenario_u < 0.12 && !base_g.obstacles.empty()) {
+            sim = Simulation(vp, base_g);
+            for (int attempt = 0; attempt < 12; ++attempt) {
+                const auto& obstacle = base_g.obstacles[rng.next_u64() % base_g.obstacles.size()];
+                const auto face = static_cast<unsigned>(rng.next_u64() & 3u);
+                OBB box = curriculum::drill_box(obstacle.box, vp, face, 0.2 + rng.uniform01() * 0.6);
+                const Vec2 forward = heading_vec(box.angle);
+                const Vec2 pos = box.center - forward * vp.box_center_x;
+                // Validate both the pose and a two-metre reversing corridor.
+                box.center -= forward;
+                box.half.x += 1.0;
+                if (std::abs(box.center.x) + box.half.x + box.half.y >= kRampInnerEdgeX ||
+                    !is_clear(base_g, box)) continue;
+                CarState st = make_rest_state(vp, pos, box.angle);
+                st.floor_index = base_g.floor_index;
+                st.pos_z = base_g.base_z;
+                sim.set_state(st);
+                recovery.start(pos);
+                break;
+            }
+        } else if (scenario_u < standing_cut) {
             if (allow_jitter && (jitter_pos > 0.0 || jitter_yaw > 0.0)) {
                 Garage g = base_g;
                 for (int attempt = 0; attempt < 8; ++attempt) {
@@ -2301,6 +2329,8 @@ struct DriftEnv {
             }
         }
 
+        if (tower_drill && recovery.remaining == 0 && rng.uniform01() < 0.25)
+            recovery.remaining = -1;
         // Randomize per-episode floor pickup locations so the policy generalizes to arbitrary seeds.
         sim.set_pickup_seed(rng.next_u64());
         if (use_curriculum && scenario_u >= rolling_cut && scenario_u < ramp_cut &&
@@ -2312,6 +2342,7 @@ struct DriftEnv {
                 cleared[i].collected = true;
             }
             sim.set_pickups(std::span<const FloorPickup>(cleared.data(), cur_pks.size()));
+            progress.assisted = true;
         }
 
         adapter.reset();
@@ -2395,6 +2426,8 @@ struct DriftEnv {
                 ramp_entered = true;
                 entered_ramp_ep = true;
             }
+            const bool fresh_descent = st.floor_index < prev_fl &&
+                (ep_visited_mask & (1u << static_cast<unsigned>(st.floor_index))) == 0u;
             if (st.floor_index != prev_fl) {
                 floor_changed = true;
                 ep_visited_mask |= static_cast<std::uint8_t>(
@@ -2426,9 +2459,7 @@ struct DriftEnv {
             if (sc.pickup_collected_this_tick) {
                 step_reward += sc.drifting ? 2.5 : 1.5;
             }
-            if (sc.gate_banked_this_tick) {
-                step_reward += 8.0;
-            }
+            step_reward += progress.reward(sc, st.floor_index != prev_fl, fresh_descent);
             if (sc.early_ramp_penalty) {
                 step_reward -= 18.0;
             }
@@ -2463,7 +2494,7 @@ struct DriftEnv {
         if (!crashed && stall_steps > 12) {
             step_reward -= 0.05;
         }
-        if (stalled) step_reward -= 10.0;
+        if (stalled && recovery.remaining <= 0) step_reward -= 10.0;
 
         // Prevent handbrake parking ("bank & e-brake stop" exploit at 0 km/h) while keeping
         // brief drift-initiation handbrake taps (<= 0.50 s at speed >= 5 m/s) completely free.
@@ -2497,7 +2528,8 @@ struct DriftEnv {
             cruise_steps = 0;
         }
 
-        const bool terminated = crashed || stalled;
+        const bool terminated = recovery.terminate(sim.state(), crashed, stalled, sim.score().drifting,
+                                                   sim.score().scraping, step_reward);
         const double phi_after = terminated ? 0.0 : potential(sim);
         step_reward += gamma * phi_after - phi_before;
 
@@ -2583,7 +2615,8 @@ bool read_weights_bin(const std::string& path, PolicyWeights& w) {
     if (!in) return false;
     in.read(reinterpret_cast<char*>(w.data.data()),
             static_cast<std::streamsize>(w.data.size() * sizeof(float)));
-    return static_cast<bool>(in);
+    return in && in.peek() == std::char_traits<char>::eof() &&
+           std::all_of(w.data.begin(), w.data.end(), [](float v) { return std::isfinite(v); });
 }
 
 const char* camera_enum_lit(CameraMode m) noexcept {
@@ -2615,6 +2648,10 @@ const char* engine_enum_lit(EngineMap e) noexcept {
 
 bool write_weights_cpp(const std::string& path, const PolicyWeights& w, const DriverSetup& setup,
                        const std::string& comment) {
+    if (validation::is_bundled_driver(path) && !validation::verify_descent(w, setup)) {
+        std::fprintf(stderr, "Refusing to replace the bundled driver after a failed descent test.\n");
+        return false;
+    }
     std::ofstream out(path);
     if (!out) return false;
     out << "#include \"drift/drift_ai.hpp\"\n\n";
@@ -2649,6 +2686,18 @@ bool write_weights_cpp(const std::string& path, const PolicyWeights& w, const Dr
 }
 
 // ---------------------------------------------------------------------------------------------
+std::vector<std::uint64_t> validation_seeds(const Config& cfg) {
+    std::vector<std::uint64_t> seeds;
+    if (!cfg.no_eval && !cfg.classic_layout && cfg.mode != TrainMode::Skidpad &&
+        !cfg.es_polish && !cfg.sym_distill) {
+        for (unsigned index = 64; seeds.size() < validation::kSelectionTowers; ++index) {
+            const auto seed = validation::layout_seed(cfg.seed, index);
+            if (!validation::reserved(seed)) seeds.push_back(seed);
+        }
+    }
+    return seeds;
+}
+
 // Dual-Layer JSONL Pit-Wall Telemetry Export (for tools/drift_ai_tui.py)
 // ---------------------------------------------------------------------------------------------
 void write_jsonl_meta(std::ofstream& out, const Config& cfg, int n_threads,
@@ -2662,6 +2711,10 @@ void write_jsonl_meta(std::ofstream& out, const Config& cfg, int n_threads,
         << "\",\"engine\":\"" << engine_map_name(cfg.setup.engine_map)
         << "\",\"trans\":\"" << (cfg.setup.manual_transmission ? "MANUAL" : "AUTO") << "\"}"
         << ",\"layouts\":" << cfg.layouts << ",\"seed\":" << cfg.seed
+        << ",\"validation_seeds\":[";
+    const auto seeds = validation_seeds(cfg);
+    for (std::size_t i = 0; i < seeds.size(); ++i) out << (i ? "," : "") << seeds[i];
+    out << "]"
         << ",\"sprint\":" << (cfg.sprint ? "true" : "false")
         << ",\"updates\":" << cfg.updates << ",\"envs\":" << cfg.envs
         << ",\"horizon\":" << cfg.horizon << ",\"threads\":" << n_threads
@@ -3107,6 +3160,8 @@ bool parse_args(int argc, char** argv, Config& cfg) {
             cfg.sym_distill = true;
         } else if (a == "--es-polish") {
             cfg.es_polish = true;
+        } else if (a == "--verify-descent") {
+            cfg.verify_descent = true;
         } else if (a == "--self-test") {
             cfg.self_test = true;
         } else if (a == "--es-gens") {
@@ -3130,7 +3185,7 @@ bool parse_args(int argc, char** argv, Config& cfg) {
                 "  [--jitter-pos M] [--jitter-yaw RAD] [--init-log-std F] [--critic-warmup N]\n"
                 "  [--allow-shift|--no-shift] [--symmetry|--no-symmetry] [--no-curriculum] [--no-plr]\n"
                 "  [--es-polish] [--es-gens N] [--es-pop N] [--self-test] [--seed N]\n"
-                "  [--init-bin PATH] [--init-pretrained] [--out-bin PATH] [--out-cpp PATH]\n"
+                "  [--verify-descent] [--init-bin PATH] [--init-pretrained] [--out-bin PATH] [--out-cpp PATH]\n"
                 "  [--log-jsonl PATH]\n");
             return false;
         } else {
@@ -3150,6 +3205,38 @@ int drift_main(int argc, char** argv) {
 #endif
     Config cfg{};
     if (!parse_args(argc, argv, cfg)) return 1;
+    if (validation::is_bundled_driver(cfg.out_bin)) {
+        std::fprintf(stderr, "The bundled driver is C++ source, use --out-cpp.\n");
+        return 1;
+    }
+    if (cfg.verify_descent) {
+        if (cfg.init_pretrained != cfg.init_bin.empty() || cfg.no_eval || cfg.self_test ||
+            !cfg.out_cpp.empty() || !cfg.out_bin.empty()) {
+            std::fprintf(stderr, "--verify-descent requires exactly one input and no training outputs\n");
+            return 1;
+        }
+        if (cfg.init_pretrained)
+            return validation::verify_descent(pretrained_drift_policy(), pretrained_drift_setup()) ? 0 : 2;
+        auto candidate = std::make_unique<PolicyWeights>();
+        if (!read_weights_bin(cfg.init_bin, *candidate)) {
+            std::fprintf(stderr, "Invalid checkpoint for --verify-descent\n");
+            return 1;
+        }
+        return validation::verify_descent(*candidate, cfg.setup) ? 0 : 2;
+    }
+    if (!cfg.classic_layout && validation::is_bundled_driver(cfg.out_cpp)) {
+        for (unsigned i = 0; i < cfg.layouts; ++i) {
+            if (validation::reserved(validation::layout_seed(cfg.seed, i))) {
+                std::fprintf(stderr, "Cannot promote a driver trained on an acceptance tower.\n");
+                return 1;
+            }
+        }
+    }
+    if (validation::is_bundled_driver(cfg.log_jsonl) ||
+        (cfg.no_eval && validation::is_bundled_driver(cfg.out_cpp))) {
+        std::fprintf(stderr, "Bundled driver replacement requires evaluation and --out-cpp\n");
+        return 1;
+    }
     if (cfg.no_eval && (cfg.es_polish || cfg.sym_distill)) {
         std::fprintf(stderr, "--no-eval is only supported for PPO/FastSAC benchmarking\n");
         return 1;
@@ -3328,7 +3415,7 @@ int drift_main(int argc, char** argv) {
         camera_mode_name(cfg.setup.camera_mode), diff_name(cfg.setup.diff_type),
         engine_map_name(cfg.setup.engine_map),
         cfg.setup.manual_transmission ? "MANUAL" : (cfg.allow_shift ? "AUTO+LB/RB" : "AUTO"),
-        cfg.symmetry_aug ? "2x" : "off", cfg.curriculum ? "50/20/25/5" : "standing",
+        cfg.symmetry_aug ? "2x" : "off", cfg.curriculum ? "33/12/25/25/5" : "standing",
         cfg.plr ? "on" : "off", static_cast<unsigned long long>(cfg.seed));
 
     ActorModel actor{};
@@ -3450,13 +3537,49 @@ int drift_main(int argc, char** argv) {
             }
         });
     };
+    // Keep per-course telemetry and PLR on the primary tower. Rank candidates on
+    // exactly the same unseen layouts each time, with ordinary game resets.
+    std::vector<Garage> validation_garages;
+    for (const auto seed : validation_seeds(cfg)) {
+        const auto tower = make_run_tower(seed);
+        std::printf("Checkpoint validation seed=%llu\n", static_cast<unsigned long long>(seed));
+        for (std::size_t lv = 0; lv < (cfg.mode == TrainMode::Tokyo ? 1u : n_levels); ++lv)
+            validation_garages.push_back(make_garage(static_cast<Level>(lv), tower));
+    }
+    auto rank_policy = [&](const PolicyWeights& w, const std::array<AiEvalMetrics, 7>& primary,
+                           int threads) {
+        validation::Score score;
+        if (validation_garages.empty()) {
+            score.add(primary[0]);
+            if (cfg.mode != TrainMode::Skidpad && cfg.mode != TrainMode::Tokyo)
+                for (std::size_t i = 1; i < n_levels; ++i) score.add(primary[i]);
+        } else {
+            std::vector<AiEvalMetrics> rows(validation_garages.size());
+            pool.parallel_chunks_n(rows.size(), threads, [&](int, std::size_t b, std::size_t e) {
+                for (std::size_t i = b; i < e; ++i)
+                    rows[i] = evaluate_policy_headless(w, validation_garages[i], cfg.eval_seconds,
+                                                       VehicleParams{}, cfg.setup);
+            });
+            for (const auto& m : rows) score.add(m);
+        }
+        return score;
+    };
     auto log_courses = [&](const PolicyWeights& w, int step_idx, int total_idx,
                             double wall_s, const char* phase_name,
-                            const std::array<AiEvalMetrics, 7>& out_metrics, int best_step = 0) {
+                            const std::array<AiEvalMetrics, 7>& out_metrics, int best_step = 0,
+                            const validation::Score* rank = nullptr) {
         if (jsonl_out.is_open()) {
             jsonl_out << "{\"type\":\"eval\",\"phase\":\"" << phase_name
                       << "\",\"step\":" << step_idx << ",\"total\":" << total_idx
                       << ",\"wall_s\":" << wall_s << ",\"eval_s\":" << cfg.eval_seconds;
+            if (rank && rank->count > 0) {
+                jsonl_out << ",\"validation\":{\"starts\":" << rank->count
+                          << ",\"metric\":" << rank->metric() << ",\"banks\":" << rank->banks
+                          << ",\"descents\":" << rank->descents << ",\"early\":" << rank->early
+                          << ",\"stationary\":" << rank->stationary / rank->count
+                          << ",\"recoveries\":" << rank->recoveries
+                          << ",\"attempts\":" << rank->attempts << "}";
+            }
             if (best_step > 0) {
                 jsonl_out << ",\"best_step\":" << best_step << ",\"stopped_early\":"
                           << (step_idx < total_idx ? "true" : "false");
@@ -3466,14 +3589,16 @@ int drift_main(int argc, char** argv) {
                 const auto& m = out_metrics[lv];
                 const Level l = static_cast<Level>(lv);
                 if (lv > 0) jsonl_out << ",";
-                char cbuf[520];
+                char cbuf[768];
                 std::snprintf(
                     cbuf, sizeof(cbuf),
                     "{\"idx\":%zu,\"code\":\"%s\",\"name\":\"%s\",\"score\":%.0f,\"pts_s\":%.1f,"
                     "\"mult\":%.1f,\"drift\":%.1f,\"clip\":%.1f,\"circ\":%.1f,\"zz\":%.1f,\"flips\":%d,"
                     "\"kmh\":%.1f,\"beta\":%.1f,\"cells\":%d,\"flrs\":%d,\"fchg\":%d,\"links\":%d,"
                     "\"imp\":%d,\"gear\":%d,\"jitr\":%.3f,\"raw_jitr\":%.3f,"
-                    "\"th_rms\":%.3f,\"br_rms\":%.3f,\"th_rev\":%.2f,\"hb_tog\":%.2f,\"ped_ovl\":%.4f}",
+                    "\"th_rms\":%.3f,\"br_rms\":%.3f,\"th_rev\":%.2f,\"hb_tog\":%.2f,\"ped_ovl\":%.4f,"
+                    "\"pickups\":%d,\"banks\":%d,\"descents\":%d,\"early\":%d,\"stationary\":%.4f,"
+                    "\"attempts\":%d,\"recoveries\":%d}",
                     lv, floor_code(l), level_name(l), m.total_score, m.points_per_second,
                     m.max_multiplier, m.drift_fraction * 100.0, m.clip_fraction * 100.0,
                     m.circle_fraction * 100.0, m.zigzag_fraction * 100.0, m.rapid_flips,
@@ -3481,7 +3606,9 @@ int drift_main(int argc, char** argv) {
                     m.floor_changes, m.links, m.impacts, m.max_gear, m.steer_rms_dt,
                     m.raw_steer_rms_dt, m.throttle_rms_dt, m.brake_rms_dt,
                     m.throttle_reversals_per_s, m.handbrake_toggles_per_s,
-                    m.throttle_brake_overlap_fraction);
+                    m.throttle_brake_overlap_fraction, m.pickups_collected, m.floors_cleared,
+                    m.banked_descents, m.early_ramp_entries, m.stationary_fraction,
+                    m.recovery_attempts, m.recoveries);
                 jsonl_out << cbuf;
             }
             jsonl_out << "],\"demo_trace\":";
@@ -3927,7 +4054,7 @@ int drift_main(int argc, char** argv) {
             }
             scfg.seed = cfg.seed;
             if (cfg.layouts > 1) {
-                std::printf("Training across %u layouts, evaluating on seed %llu\n", cfg.layouts,
+                std::printf("Training across %u layouts, reporting on seed %llu\n", cfg.layouts,
                             static_cast<unsigned long long>(cfg.seed));
             }
             if (!gpu.init_gpu_sim(scfg)) {
@@ -3960,22 +4087,6 @@ int drift_main(int argc, char** argv) {
             }
             std::fflush(stdout);
 
-            // Clean ratio-penalized eval selector (penalizes dead parking < 14 km/h so a
-            // parked 0-impact car never beats an active multi-floor drifter).
-            auto clean_score = [](const AiEvalMetrics& m) noexcept {
-                const double base =
-                    m.points_per_second + 35.0 * static_cast<double>(std::max(0, m.floors_visited - 1));
-                if (m.points_per_second < 1.0) {
-                    return m.points_per_second - 2.0 * static_cast<double>(m.impacts);
-                }
-                const double speed_kmh = m.mean_speed_ms * 3.6;
-                const double activity = std::clamp(speed_kmh / 14.0, 0.25, 1.0);
-                const double penalty_div =
-                    1.0 + 0.55 * static_cast<double>(m.impacts) + 1.5 * m.circle_fraction +
-                    4.0 * m.zigzag_fraction + 0.40 * static_cast<double>(m.rapid_flips);
-                return (base * activity) / penalty_div - 6.0 * m.steer_rms_dt;
-            };
-
             // Only sprints block for validation and can safely dedicate the idle
             // rollout pool to it. Keep background checks on a single CPU worker.
             int completed_updates = cfg.updates;
@@ -3993,6 +4104,7 @@ int drift_main(int argc, char** argv) {
 
                 std::unique_ptr<PolicyWeights> best_w{std::make_unique<PolicyWeights>()};
                 double best_metric{-1e18};
+                validation::Score best_rank{};
                 int best_step{};
                 int stale{};
                 int skipped{};
@@ -4027,28 +4139,18 @@ int drift_main(int argc, char** argv) {
                     }
                     std::array<AiEvalMetrics, 7> em{};
                     evaluate_courses(*w_snap, em, cfg.sprint ? n_threads : 1);
-                    double metric = 0.0;
+                    const auto rank = rank_policy(*w_snap, em, cfg.sprint ? n_threads : 1);
+                    const double metric = rank.metric();
                     double all7_pps = 0.0;
                     int all7_imp = 0;
-                    if (cfg.mode == TrainMode::Tokyo || cfg.mode == TrainMode::Skidpad) {
-                        metric = clean_score(em[0]);
-                        all7_pps = em[0].points_per_second;
-                        all7_imp = em[0].impacts;
-                    } else {
-                        double min_cs = 1e18;
-                        for (std::size_t lv = 0; lv < n_levels; ++lv) {
-                            const double cs = clean_score(em[lv]);
-                            metric += cs;
-                            min_cs = std::min(min_cs, cs);
-                            all7_pps += em[lv].points_per_second;
-                            all7_imp += em[lv].impacts;
-                        }
-                        metric = 0.75 * (metric / static_cast<double>(n_levels)) + 0.25 * min_cs;
-                        all7_pps /= static_cast<double>(n_levels);
+                    for (const auto& m : em) {
+                        all7_pps += m.points_per_second;
+                        all7_imp += m.impacts;
                     }
+                    all7_pps /= static_cast<double>(n_levels);
                     if (jsonl_out.is_open()) {
                         std::lock_guard<std::mutex> jlk(jsonl_mu);
-                        log_courses(*w_snap, step_i, cfg.updates, wall_s, tag.c_str(), em);
+                        log_courses(*w_snap, step_i, cfg.updates, wall_s, tag.c_str(), em, 0, &rank);
                     }
                     double best_show = 0.0;
                     {
@@ -4061,6 +4163,7 @@ int drift_main(int argc, char** argv) {
                         aeval.has_eval = true;
                         if (metric > aeval.best_metric) {
                             aeval.best_metric = metric;
+                            aeval.best_rank = rank;
                             aeval.best_step = step_i;
                             aeval.best_courses = em;
                             aeval.stale = 0;
@@ -4376,6 +4479,7 @@ int drift_main(int argc, char** argv) {
                             "\"w_norm\":[1.0,1.0,1.0],\"sig\":[%.3f,%.3f,%.3f],"
                             "\"ret_mean\":%.2f,\"ret_std\":%.2f,\"ret_q\":[%.2f,%.2f,%.2f,%.2f],\"ret_p99\":%.2f,"
                             "\"act_mean\":[%.3f,%.3f,%.3f,%.3f],\"steer_rms\":%.3f,"
+                            "\"continued\":%d,\"escaped\":%d,"
                             "\"crashes\":%d,\"ramps\":%d,\"fchg\":%d,\"zz_flips\":%d,"
                             "\"zz_frac\":%.4f,\"circ_frac\":%.4f,\"drift_frac\":%.3f,"
                             "\"mean_kmh\":%.1f,\"mean_beta\":%.1f,"
@@ -4386,7 +4490,7 @@ int drift_main(int argc, char** argv) {
                             std::exp(actor.log_std[0]), std::exp(actor.log_std[1]), std::exp(actor.log_std[2]),
                             rm, rs, rm - 1.28 * rs, rm, rm + 1.28 * rs, rm + 2.33 * rs, rm + 2.33 * rs,
                             gres.act_mean[0], gres.act_mean[1], gres.act_mean[2], gres.act_mean[3],
-                            gres.steer_rms, gres.crashes, gres.ramps, gres.floor_changes, gres.zz_flips,
+                            gres.steer_rms, gres.continued, gres.escaped, gres.crashes, gres.ramps, gres.floor_changes, gres.zz_flips,
                             gres.zz_frac, gres.circ_frac, gres.drift_frac, gres.mean_kmh, gres.mean_beta,
                             plr_probs[0], plr_probs[1], plr_probs[2], plr_probs[3],
                             plr_probs[4], plr_probs[5], plr_probs[6]);
@@ -5410,7 +5514,8 @@ int drift_main(int argc, char** argv) {
                 if (jsonl_out.is_open()) {
                     const double wall =
                         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                    log_courses(final_best, completed_updates, cfg.updates, wall, "final", aeval.best_courses, aeval.best_step);
+                    log_courses(final_best, completed_updates, cfg.updates, wall, "final", aeval.best_courses,
+                                aeval.best_step, &aeval.best_rank);
                 }
             }
             return save_outputs(final_best) ? 0 : 1;
@@ -5584,6 +5689,8 @@ int drift_main(int argc, char** argv) {
     std::vector<double> t_steer_sq(static_cast<std::size_t>(n_threads), 0.0);
 
     PolicyWeights best_weights = actor.w;
+    validation::Score best_rank{};
+    int best_eval_step = 0;
     double best_eval_metric = -1e18;
     FastRng shuffle_rng(cfg.seed ^ 0xfeedfacecafebeefULL);
     const auto t0 = std::chrono::steady_clock::now();
@@ -6365,40 +6472,17 @@ int drift_main(int argc, char** argv) {
             (upd == skidpad_upds || (upd + 1) % cfg.eval_every == 0 || upd + 1 == cfg.updates)) {
             const PolicyWeights folded = actor.w;
             std::array<AiEvalMetrics, 7> em{};
-            eval_all_courses_and_log(folded, upd + 1, cfg.updates, wall, "ppo", em);
-
-            // Ratio-penalized score so a parked 0 km/h policy (0 pts, 0 imp) can NEVER beat a real
-            // drifting policy, while clean 0-impact drifting still strongly dominates crashed runs.
-            auto clean_score = [](const AiEvalMetrics& m) noexcept {
-                const double base =
-                    m.points_per_second + 35.0 * static_cast<double>(std::max(0, m.floors_visited - 1));
-                if (m.points_per_second < 1.0) {
-                    return m.points_per_second - 2.0 * static_cast<double>(m.impacts);
-                }
-                const double penalty_div =
-                    1.0 + 0.55 * static_cast<double>(m.impacts) + 1.5 * m.circle_fraction +
-                    4.0 * m.zigzag_fraction + 0.40 * static_cast<double>(m.rapid_flips);
-                return base / penalty_div - 6.0 * m.steer_rms_dt;
-            };
-            double metric = 0.0;
+            evaluate_courses(folded, em, n_threads);
+            const auto rank = rank_policy(folded, em, n_threads);
+            log_courses(folded, upd + 1, cfg.updates, wall, "ppo", em, 0, &rank);
+            const double metric = rank.metric();
             double all7_pps = 0.0;
             int all7_imp = 0;
-            if (cfg.mode == TrainMode::Tokyo || cfg.mode == TrainMode::Skidpad) {
-                metric = clean_score(em[0]);
-                all7_pps = em[0].points_per_second;
-                all7_imp = em[0].impacts;
-            } else {
-                double min_cs = 1e18;
-                for (std::size_t lv = 0; lv < n_levels; ++lv) {
-                    const double cs = clean_score(em[lv]);
-                    metric += cs;
-                    min_cs = std::min(min_cs, cs);
-                    all7_pps += em[lv].points_per_second;
-                    all7_imp += em[lv].impacts;
-                }
-                metric = 0.75 * (metric / static_cast<double>(n_levels)) + 0.25 * min_cs;
-                all7_pps /= static_cast<double>(n_levels);
+            for (const auto& m : em) {
+                all7_pps += m.points_per_second;
+                all7_imp += m.impacts;
             }
+            all7_pps /= static_cast<double>(n_levels);
             for (std::size_t lv = 0; lv < n_levels; ++lv) {
                 last_eval_pps[lv] = em[lv].points_per_second;
                 last_eval_imp[lv] = em[lv].impacts;
@@ -6407,6 +6491,8 @@ int drift_main(int argc, char** argv) {
             last_eval_valid = true;
             if (metric > best_eval_metric) {
                 best_eval_metric = metric;
+                best_eval_step = upd + 1;
+                best_rank = rank;
                 best_weights = folded;
                 if (!cfg.out_bin.empty()) write_weights_bin(cfg.out_bin, best_weights);
             }
@@ -6432,7 +6518,8 @@ int drift_main(int argc, char** argv) {
             const double wall =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             std::array<AiEvalMetrics, 7> final_em{};
-            eval_all_courses_and_log(best_weights, cfg.updates, cfg.updates, wall, "final", final_em);
+            evaluate_courses(best_weights, final_em, n_threads);
+            log_courses(best_weights, cfg.updates, cfg.updates, wall, "final", final_em, best_eval_step, &best_rank);
         }
     }
     return save_outputs(best_weights) ? 0 : 1;

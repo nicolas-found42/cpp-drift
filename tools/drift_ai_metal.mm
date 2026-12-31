@@ -6,6 +6,8 @@
 #import <Metal/Metal.h>
 
 #include "drift_ai_metal.hpp"
+#include "drift_ai_curriculum.hpp"
+#include "drift_ai_validation.hpp"
 #include "drift_ai_ane.hpp"
 #include "drift_ai_metal_sim.hpp"
 
@@ -4702,7 +4704,7 @@ bool MetalTrainer::ane_enabled() const {
 
 static auto rollout_tower(const GpuSimInitConfig& cfg, unsigned index) {
     // Spread training layouts across the seed space. Reserve adjacent seeds for evaluation.
-    return index == 0 ? cfg.tower : make_run_tower(cfg.seed + index * 0x9e3779b97f4a7c15ULL);
+    return index == 0 ? cfg.tower : make_run_tower(validation::layout_seed(cfg.seed, index));
 }
 
 bool MetalTrainer::init_gpu_sim(const GpuSimInitConfig& sim_cfg) {
@@ -5295,6 +5297,8 @@ GpuSimPpoResult MetalTrainer::run_gpu_sim_ppo_update(const GpuPpoConfig& cfg, bo
         const double inv_ts = 1.0 / static_cast<double>(total_steps);
         const double st_steps = static_cast<double>(
             std::max<std::uint32_t>(1u, n_envs * (horizon > 1u ? horizon - 1u : 1u)));
+        res.continued = static_cast<int>(st[14]);
+        res.escaped = static_cast<int>(st[15]);
         res.crashes = static_cast<int>(std::lround(static_cast<double>(st[0])));
         res.ramps = static_cast<int>(std::lround(static_cast<double>(st[1])));
         res.floor_changes = static_cast<int>(std::lround(static_cast<double>(st[2])));
@@ -5521,6 +5525,12 @@ bool MetalTrainer::run_sim_parity_test() {
         constexpr float kCtrlDt = static_cast<float>(kAiControlSubsteps * Simulation::kDt);
         std::array<std::uint8_t, kEnvs> cpu_ep_vis{};
         std::array<int, kEnvs> cpu_stall{};
+        std::array<curriculum::Progress, kEnvs> progress{};
+        std::array<curriculum::Recovery, kEnvs> recovery{};
+        // The pillar impact must preserve this rollout, including its bootstrap.
+        recovery[3].remaining = -1;
+        gpu_envs[3].recovery_steps = -1;
+        bool saw_continuation = false;
         std::array<int, kEnvs> cpu_hb_hold{};
         std::array<int, kEnvs> cpu_cl_hold{};
         std::array<int, kEnvs> cpu_cruise{};
@@ -5769,6 +5779,8 @@ bool MetalTrainer::run_sim_parity_test() {
                     cpu_sims[eu].step(ti);
                     const DriftScore& sc = cpu_sims[eu].score();
                     const CarState& st = cpu_sims[eu].state();
+                    const bool fresh = st.floor_index < prev_fl &&
+                        (cpu_ep_vis[eu] & (1u << static_cast<unsigned>(st.floor_index))) == 0u;
                     if (st.floor_index != prev_fl) {
                         cpu_ep_vis[eu] |= static_cast<std::uint8_t>(1u << static_cast<unsigned>(std::clamp(st.floor_index, 0, 7)));
                     }
@@ -5782,7 +5794,7 @@ bool MetalTrainer::run_sim_parity_test() {
                     if (imp > 50.0) step_r -= 0.25 * std::min(imp / std::max(hth, 1.0), 1.0);
                     step_r += ((sc.total + sc.combo) - prev_pts) / 50.0;
                     if (sc.pickup_collected_this_tick) step_r += sc.drifting ? 2.5 : 1.5;
-                    if (sc.gate_banked_this_tick) step_r += 8.0;
+                    step_r += progress[eu].reward(sc, st.floor_index != prev_fl, fresh);
                     if (sc.early_ramp_penalty) step_r -= 18.0;
                     if (sc.rapid_flips > prev_flips) {
                         const int df = sc.rapid_flips - prev_flips;
@@ -5806,7 +5818,7 @@ bool MetalTrainer::run_sim_parity_test() {
                 }
                 const bool stalled = !crashed && (cpu_stall[eu] >= 45);
                 if (!crashed && cpu_stall[eu] > 12) step_r -= 0.05;
-                if (stalled) step_r -= 10.0;
+                if (stalled && recovery[eu].remaining <= 0) step_r -= 10.0;
                 if (cpu_pads[eu].button_a) {
                     ++cpu_hb_hold[eu];
                     if (cpu_hb_hold[eu] > 15 || spd < 5.0) step_r -= 0.10;
@@ -5819,7 +5831,8 @@ bool MetalTrainer::run_sim_parity_test() {
                     ++cpu_cruise[eu];
                     if (cpu_cruise[eu] > 75) step_r -= 0.025;
                 } else cpu_cruise[eu] = 0;
-                const bool term = crashed || stalled;
+                const bool term = recovery[eu].terminate(cpu_sims[eu].state(), crashed, stalled, dr,
+                                                         cpu_sims[eu].score().scraping, step_r);
                 const double phi_after = term ? 0.0 : cpu_potential(cpu_sims[eu], cpu_ep_vis[eu]);
                 step_r += static_cast<double>(scfg.gamma) * phi_after - phi_before;
                 cpu_rew[eu] = step_r;
@@ -5914,16 +5927,19 @@ bool MetalTrainer::run_sim_parity_test() {
                 }
                 if (e == 2 && ge.ramp_index >= 0) saw_ramp_gpu = true;
                 if (e == 3 && ge.last_impact > 500.0f) saw_impact_gpu = true;
+                if (ge.recovery_steps != recovery[eu].remaining) return false;
+                if (e == 3 && ge.recovery_steps == 120) saw_continuation = true;
             }
         }
 
-        const bool ok = perm_ok && saw_ramp_gpu && saw_impact_gpu &&
+        const bool ok = perm_ok && saw_ramp_gpu && saw_impact_gpu && saw_continuation &&
                         (max_obs_err < 5e-3) && (max_priv_err < 5e-3) && (max_rew_err < 5e-3) &&
                         (max_pos_err < 1e-3) && (max_vel_err < 5e-3) && (max_yaw_err < 1e-3);
         std::printf(
             "Metal 4 GPU Sim parity (2 layouts, 4 scenarios x 32 steps / 256 ticks): "
-            "feistel=%s ramp=%s impact=%s | max_err=[pos=%.2em vel=%.2em/s yaw=%.2erad obs=%.2e priv=%.2e rew=%.2e] -> %s\n",
+            "feistel=%s ramp=%s impact=%s recovery=%s | max_err=[pos=%.2em vel=%.2em/s yaw=%.2erad obs=%.2e priv=%.2e rew=%.2e] -> %s\n",
             perm_ok ? "ok" : "FAIL", saw_ramp_gpu ? "ok" : "FAIL", saw_impact_gpu ? "ok" : "FAIL",
+            saw_continuation ? "ok" : "FAIL",
             max_pos_err, max_vel_err, max_yaw_err, max_obs_err, max_priv_err, max_rew_err,
             ok ? "PASS" : "FAIL");
         return ok;

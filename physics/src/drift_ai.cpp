@@ -1314,7 +1314,12 @@ ControllerInput AiInputShaper::apply(const ControllerInput& raw) noexcept {
 ControllerInput decode_controller_action(std::span<const float, kAiActDim> logits,
                                          int& shift_cooldown, int& cam_cooldown) noexcept {
     ControllerInput pad{};
-    pad.left_stick_x = quantize_signed_axis(std::tanh(logits[0]));
+    // A one-ULP tanhf difference can move a stick by one count at the
+    // rounding boundary and feed back into every subsequent camera frame.
+    const auto stick = [](float x) {
+        return quantize_signed_axis(static_cast<float>(std::tanh(static_cast<double>(x))));
+    };
+    pad.left_stick_x = stick(logits[0]);
     pad.right_trigger = quantize_trigger_axis(sigmoid_f(logits[1]));
     pad.left_trigger = quantize_trigger_axis(sigmoid_f(logits[2]));
     pad.button_a = logits[3] > 0.0f;
@@ -1330,8 +1335,8 @@ ControllerInput decode_controller_action(std::span<const float, kAiActDim> logit
         shift_cooldown = 7;
     }
 
-    pad.right_stick_x = quantize_signed_axis(std::tanh(logits[7]));
-    pad.right_stick_y = quantize_signed_axis(std::tanh(logits[8]));
+    pad.right_stick_x = stick(logits[7]);
+    pad.right_stick_y = stick(logits[8]);
 
     if (cam_cooldown > 0) {
         --cam_cooldown;
@@ -1436,6 +1441,11 @@ AiEvalMetrics evaluate_policy_headless(const PolicyWeights& weights, const Garag
     double min_y = sim.state().pos.y, max_y = sim.state().pos.y;
     std::uint32_t floor_mask = 1u << static_cast<unsigned>(std::clamp(sim.state().floor_index, 0, 15));
     int prev_floor = sim.state().floor_index;
+    int stationary_ticks = 0;
+    unsigned consecutive_slow = 0;
+    bool recovering = false;
+    Vec2 recovery_start{};
+    AiDescentProgress descent(prev_floor);
     std::unordered_set<std::int64_t> cells;
     cells.reserve(256);
 
@@ -1492,6 +1502,9 @@ AiEvalMetrics evaluate_policy_headless(const PolicyWeights& weights, const Garag
         max_x = std::max(max_x, st.pos.x);
         min_y = std::min(min_y, st.pos.y);
         max_y = std::max(max_y, st.pos.y);
+        if (spd < 1.0) ++stationary_ticks;
+        consecutive_slow = spd < 1.0 ? consecutive_slow + 1 : 0;
+        descent.observe(prev_floor, st.floor_index, sc);
         if (st.floor_index != prev_floor) {
             ++m.floor_changes;
             prev_floor = st.floor_index;
@@ -1514,11 +1527,18 @@ AiEvalMetrics evaluate_policy_headless(const PolicyWeights& weights, const Garag
         if (sc.circling) ++circle_ticks;
         if (sc.zigzagging) ++zigzag_ticks;
         if (sc.scraping) ++scrape_ticks;
-        if (sc.combo_lost_to_impact) {
-            ++m.impacts;
-        } else if (prev_combo == 0.0 && sim.last_impact_impulse() > 0.0 &&
-                   sim.last_impact_impulse() > configured.mass * sim.garage().combo_crash_speed * 0.5) {
-            ++m.impacts;
+        const bool hit = sc.combo_lost_to_impact ||
+                         (prev_combo == 0.0 && sim.last_impact_impulse() >
+                             configured.mass * sim.garage().combo_crash_speed * 0.5);
+        if (hit) ++m.impacts;
+        if (!recovering && (hit || consecutive_slow >= 2 * Simulation::kHz)) {
+            recovering = true;
+            recovery_start = st.pos;
+            ++m.recovery_attempts;
+        } else if (recovering && !hit && !sc.scraping && st.gear > 0 && spd >= 4.5 &&
+                   length(st.pos - recovery_start) >= 4.0) {
+            ++m.recoveries;
+            recovering = false;
         }
         m.banked_score = sc.total;
     }
@@ -1539,6 +1559,9 @@ AiEvalMetrics evaluate_policy_headless(const PolicyWeights& weights, const Garag
     m.pickups_collected = final_sc.total_pickups_collected;
     m.floors_cleared = final_sc.floors_cleared;
     m.early_ramp_entries = final_sc.early_ramp_entries;
+    m.stationary_fraction = static_cast<double>(stationary_ticks) / static_cast<double>(total_ticks);
+    m.banked_descents = std::popcount(descent.mask);
+    m.completed_descent = descent.complete;
     m.mean_speed_ms = speed_sum / static_cast<double>(total_ticks);
     m.mean_beta_deg = (drift_ticks > 0) ? (drift_beta_sum / static_cast<double>(drift_ticks)) : 0.0;
     const double sample_denom =

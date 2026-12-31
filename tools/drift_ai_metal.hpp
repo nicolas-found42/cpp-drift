@@ -136,6 +136,7 @@ struct GpuSimInitConfig {
 struct GpuSimPpoResult {
     bool failed{};
     unsigned ane_batches{};
+    int continued{}, escaped{};
     GpuPpoStats ppo{};
     double ev{0.0};
     double ret_mean{0.0};

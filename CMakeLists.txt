@@ -84,6 +84,7 @@ if(DRIFT_BUILD_TESTS)
         tests/test_camera.cpp
         tests/test_audio.cpp
         tests/test_cli.cpp
+        tests/test_training.cpp
         tests/test_drift_ai.cpp)
     add_executable(drift_tests
         tests/test_main.cpp
@@ -96,6 +97,7 @@ if(DRIFT_BUILD_TESTS)
         game/cli.cpp)
     target_include_directories(drift_tests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/tools
         ${CMAKE_CURRENT_SOURCE_DIR}/game)
     target_link_libraries(drift_tests PRIVATE drift_physics)
     drift_strict(drift_tests)

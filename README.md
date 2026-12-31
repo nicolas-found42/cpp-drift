@@ -144,11 +144,57 @@ build/release/drift_ai_train --efficient --init-pretrained --seed 2027 --updates
 The [efficient PPO preset](docs/neural-engine-research.md) uses the Neural Engine for
 one in four actor batches when supported. Use `--efficient --metal-only` for maximum
 measured throughput or omit both flags to keep the original two-epoch schedule.
-By default, training and evaluation share one tower. With `--layouts 16`, the
-same batch trains on 16 towers, rotating cars between them at episode resets.
-Checkpoints still use the first tower. Use `--classic-layout` on its own to
-reproduce the fixed training geometry.
-The [wall generation notes](docs/training-wall-research.md) cover route and collision checks.
+
+### Recovery and floor progression
+
+With `--layouts 16`, the Metal simulator trains on 16 towers and rotates cars
+between them at reset. The [wall generation notes](docs/training-wall-research.md)
+cover route and collision checks. The default randomized curriculum allocates
+12% of starts to recovering near pillars, barriers and diagonal link walls.
+The car starts at rest facing the obstacle with room to reverse. If no safe
+pose is available it uses the normal start. A quarter of other tower episodes
+get up to four seconds to recover from their first crash or stall. Another
+crash ends that attempt. `--no-curriculum` disables both kinds of practice.
+
+A clean escape requires four metres of displacement, forward gear, speed
+of at least 4.5 m/s and no scraping. Resuming a drift increases the bonus.
+Finishing the pickup set earns six extra reward units. A clean bank into
+a new lower floor earns 32 instead of eight, followed by 12 for the first
+pickup there. Assisted ramp drills and repeat visits cannot earn that chain.
+These are trainer rewards. The points shown in the game are unchanged.
+
+### Checkpoints and driver acceptance
+
+The primary tower still supplies the dashboard and level sampling feedback.
+For seeded PPO and FastSAC runs the trainer selects checkpoints on three
+separate towers, normally seven starts each. Ranking combines 75% mean and
+25% weakest start. It rewards drifting and banked descents and penalizes
+inactivity, unresolved recoveries, early ramps, impacts and rough driving.
+Tokyo-only runs use one start per tower. Classic and skidpad modes keep their
+fixed layouts. `--no-eval` skips selection. JSONL records the validation seeds
+and each checkpoint's results separately from the primary course scores.
+
+Run the release check on the saved candidate with the same camera, gearbox,
+engine and differential options used for training.
+
+```sh
+build/release/drift_ai_train --verify-descent --init-bin build/trial.bin
+build/release/drift_ai_train --verify-descent --init-pretrained
+build/release/drift_ai_bench --seed 94001 --seconds 60 --weights build/trial.bin --csv
+```
+
+The benchmark reports per-course pickup, gate, recovery and inactivity
+metrics for any seed using the bundled car setup. Omit `--weights` to compare
+the shipped driver.
+
+Each descent test starts on the roof with no pickup credit. The driver must bank
+all six gates in order down to B2, with no premature ramp entry, on seeds
+93001, 93002 and 93003 within 180 simulated seconds per tower. Reserve these
+seeds for acceptance. Exit code 0 means pass, 2 means a failed drive and 1
+means invalid input. The trainer and recovery tool check this before writing
+`drift_ai_weights.cpp` via `--out-cpp`. Use a different filename for experiments.
+Check an external candidate's training history separately since raw weight
+files contain no seed metadata.
 
 ## Verification and tools
 

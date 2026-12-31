@@ -54,6 +54,7 @@
 #endif
 
 #include "drift/drift_ai.hpp"
+#include "drift_ai_validation.hpp"
 
 namespace {
 
@@ -1238,6 +1239,10 @@ std::string format_weight_cpp(float v) {
 
 bool write_weights_cpp(const std::string& path, const PolicyWeights& w, const DriverSetup& setup,
                        const std::string& comment) {
+    if (validation::is_bundled_driver(path) && !validation::verify_descent(w, setup)) {
+        std::fprintf(stderr, "Refusing to replace the bundled driver after a failed descent test.\n");
+        return false;
+    }
     std::ofstream out(path);
     if (!out) return false;
     out << "#include \"drift/drift_ai.hpp\"\n\n";
@@ -1839,6 +1844,10 @@ bool guard_conditions_pass(const PolicyWeights& w, const std::vector<StartCondit
 int drift_main(int argc, char** argv) {
     Config cfg{};
     if (!parse_args(argc, argv, cfg)) return 1;
+    if (validation::is_bundled_driver(cfg.out_bin) || validation::is_bundled_driver(cfg.checkpoint)) {
+        std::fprintf(stderr, "The bundled driver is C++ source, use --out-cpp.\n");
+        return 1;
+    }
     if (cfg.self_test) return run_self_test() ? 0 : 1;
 
     const auto start_time = Clock::now();

@@ -10,8 +10,8 @@ the mesh, car collisions, observation rays and pickup placement. They count as l
 barriers. Only the original pillars give clip bonuses.
 
 Game reset and course selection roll a new layout. Ramp crossings keep the current
-one. Training uses a single tower per invocation, shared by all environments and
-evaluation. Vary the seed between invocations to test other layouts. The classic
+one. Metal training can share a batch across up to 64 towers. Seeded checkpoint
+selection uses three additional towers with ordinary starts. The classic
 tower remains available to repeat existing benchmarks and via `--classic-layout`.
 The trainer writes each segment as `[x1,y1,x2,y2]` under `floors[].links` in JSONL
 metadata. Older logs have no links and render as before.

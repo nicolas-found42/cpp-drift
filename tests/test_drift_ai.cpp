@@ -473,6 +473,19 @@ TEST_CASE(ai, frustum_covers_obstacles_and_walls_beyond_stack_cache) {
     }
 }
 
+TEST_CASE(ai, stick_decode_rounds_consistently_at_half_count) {
+    // tanhf can round one ULP high on glibc at this 16-bit controller boundary.
+    std::array<float, kAiActDim> logits{};
+    logits[0] = logits[7] = 0x1.177decp-5f;
+    logits[8] = -logits[7];
+    int shift = 0;
+    int camera = 0;
+    const ControllerInput pad = decode_controller_action(logits, shift, camera);
+    CHECK(pad.left_stick_x == 1117);
+    CHECK(pad.right_stick_x == 1117);
+    CHECK(pad.right_stick_y == -1117);
+}
+
 TEST_CASE(ai, pretrained_policy_racks_up_drift_points_with_zero_impacts_on_tokyo_b2) {
     // Legal setup (no stability_assist), genuine Simulation::reset(), strict player camera view.
     const VehicleParams vp{};

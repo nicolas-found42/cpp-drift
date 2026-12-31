@@ -302,8 +302,9 @@ struct alignas(16) GpuEnvState {
     std::uint32_t pk_seed;
     std::uint32_t pk_visit_nonce;
     std::int32_t sc_early_ramps;
-    std::uint32_t pk_flags;  // bit0=gate_open, bit1=pickup_tick, bit2=gate_bank_tick, bit3=early_ramp_tick
-    std::uint32_t pad_tail0, pad_tail1, pad_tail2;
+    std::uint32_t pk_flags;  // bit0=gate_open, bit1=pickup_tick, bit2=gate_bank_tick, bit3=early_ramp_tick, bit4=assisted, bit5=follow-through
+    std::int32_t recovery_steps;
+    float recovery_x, recovery_y;
 };
 
 struct alignas(16) GpuTrailRing {
@@ -331,7 +332,7 @@ static_assert(sizeof(GpuTireParams) == 64);
 static_assert(sizeof(GpuSimConfig) == 672);
 static_assert(offsetof(GpuSimConfig, pad_end3) + 4 == sizeof(GpuSimConfig));
 static_assert(sizeof(GpuEnvState) == 736);
-static_assert(offsetof(GpuEnvState, pad_tail2) + 4 == sizeof(GpuEnvState));
+static_assert(offsetof(GpuEnvState, recovery_y) + 4 == sizeof(GpuEnvState));
 static_assert(sizeof(GpuTrailRing) == 384);
 static_assert(sizeof(GpuStepRuntime) == 32);
 
@@ -542,7 +543,8 @@ struct GpuEnvState {
     uint pk_visit_nonce;
     int sc_early_ramps;
     uint pk_flags;
-    uint pad_tail0, pad_tail1, pad_tail2;
+    int recovery_steps;
+    float recovery_x, recovery_y;
 };
 
 struct GpuTrailRing {
@@ -2228,6 +2230,8 @@ inline void reset_env_state_gpu(thread GpuEnvState& e, int lv, bool skidpad_stag
     e.hb_hold_steps = 0; e.cruise_steps = 0; e.start_level_idx = lv; e.entered_ramp_ep = 0;
     e.prev_shaped_steer = 0.0f;
     e.pk_collected_mask = 0u; e.pk_total = 0; e.pk_collected = 0; e.sc_floors_cleared = 0;
+    e.recovery_steps = 0;
+    e.recovery_x = 0.0f; e.recovery_y = 0.0f;
     e.pk_seed = sim_rng_u32(s0, s1); e.pk_visit_nonce = 0u; e.sc_early_ramps = 0; e.pk_flags = 0u;
     for (int i = 0; i < 4; ++i) { e.pk_x[i] = 0.0f; e.pk_y[i] = 0.0f; }
 
@@ -2265,7 +2269,28 @@ inline void reset_env_state_gpu(thread GpuEnvState& e, int lv, bool skidpad_stag
         e.pos_x = fl.spawn_x; e.pos_y = fl.spawn_y; e.yaw = wrap_angle(fl.spawn_yaw);
 
         float su = (cfg.use_curriculum != 0u) ? sim_rng_u01(s0, s1) : 0.0f;
-        if (su < 0.45f) {
+        bool tower_drill = cfg.use_curriculum != 0u && (fl.flags & 1u) != 0u;
+        if (tower_drill && su < 0.12f && fl.n_obs > 0u) {
+            // Match curriculum::drill_box, including two metres of backing space.
+            for (int att = 0; att < 12; ++att) {
+                uint oi = sim_rng_u32(s0, s1) % fl.n_obs;
+                constant GpuObstacle& o = tw.obstacles[uint(fl_idx) * kGpuMaxObsPerFloor + oi];
+                uint face = sim_rng_u32(s0, s1) & 3u;
+                float gap = 0.2f + 0.6f * sim_rng_u01(s0, s1);
+                float yaw = wrap_angle(o.angle + float(face) * (kPi * 0.5f));
+                float2 fwd = float2(cos(yaw), sin(yaw));
+                float extent = (face & 1u) != 0u ? o.hy : o.hx;
+                float2 pos = float2(o.cx, o.cy) - fwd * (extent + cfg.half_length + gap + cfg.box_center_x);
+                GpuObb box = make_car_obb(pos, yaw, cfg);
+                box.center -= fwd;
+                box.half_ext.x += 1.0f;
+                if (fabs(box.center.x) + box.half_ext.x + box.half_ext.y >= kRampInnerEdgeX ||
+                    probe_contact_gpu(box, fl_idx, -1, true, tw).hit) continue;
+                e.pos_x = pos.x; e.pos_y = pos.y; e.yaw = yaw;
+                e.recovery_steps = 120; e.recovery_x = pos.x; e.recovery_y = pos.y;
+                break;
+            }
+        } else if (su < 0.45f) {
             if (cfg.allow_jitter != 0u && (cfg.jitter_pos > 0.0f || cfg.jitter_yaw > 0.0f)) {
                 for (int att = 0; att < 8; ++att) {
                     float px = fl.spawn_x + (sim_rng_u01(s0, s1) * 2.0f - 1.0f) * cfg.jitter_pos;
@@ -2349,6 +2374,8 @@ inline void reset_env_state_gpu(thread GpuEnvState& e, int lv, bool skidpad_stag
                 }
             }
         }
+        if (tower_drill && e.recovery_steps == 0 && sim_rng_u01(s0, s1) < 0.25f)
+            e.recovery_steps = -1;
         e.sc_last_floor = fl_idx;
         e.ep_visited_mask = 1u << uint(clamp(fl_idx, 0, 7));
         spawn_floor_pickups_gpu(e, fl_idx, float2(e.pos_x, e.pos_y), tw);
@@ -2356,7 +2383,7 @@ inline void reset_env_state_gpu(thread GpuEnvState& e, int lv, bool skidpad_stag
             if (sim_rng_u01(s0, s1) < 0.75f) {
                 e.pk_collected_mask = (1u << uint(e.pk_total)) - 1u;
                 e.pk_collected = e.pk_total;
-                e.pk_flags |= 1u;
+                e.pk_flags |= 1u | 16u;
                 e.sc_drift_time = 6.0f;
                 e.sc_multiplier = 2.5f;
                 e.sc_combo = 2400.0f;
@@ -3464,6 +3491,11 @@ kernel void gpu_step_envs(device GpuEnvState* envs          [[buffer(0)]],
         // DriftEnv per-substep reward
         if (prev_rmp < 0 && e.ramp_index >= 0) { ramp_entered = true; e.entered_ramp_ep = 1; }
         if (e.floor_index != prev_fl) {
+            // A free ramp drill or a back-and-forth bank cannot earn the descent chain.
+            bool earned = (e.pk_flags & (4u | 16u)) == 4u && e.floor_index < prev_fl &&
+                          (e.ep_visited_mask & (1u << uint(e.floor_index))) == 0u;
+            e.pk_flags &= ~(16u | 32u);
+            if (earned) e.pk_flags |= 32u;
             floor_changed = true;
             e.ep_visited_mask |= (1u << uint(clamp(e.floor_index, 0, 7)));
         }
@@ -3478,8 +3510,13 @@ kernel void gpu_step_envs(device GpuEnvState* envs          [[buffer(0)]],
         }
         if (max_imp > 50.0f) step_reward -= 0.25f * min(max_imp / max(hth, 1.0f), 1.0f);
         step_reward += (now_pts - prev_pts) / 50.0f;
-        if ((e.pk_flags & 2u) != 0u) step_reward += ((e.sc_flags & 1) != 0) ? 2.5f : 1.5f;
-        if ((e.pk_flags & 4u) != 0u) step_reward += 8.0f;
+        if ((e.pk_flags & 4u) != 0u) step_reward += (e.pk_flags & 32u) != 0u ? 32.0f : 8.0f;
+        if ((e.pk_flags & 2u) != 0u) {
+            step_reward += ((e.sc_flags & 1) != 0) ? 2.5f : 1.5f;
+            if ((e.pk_flags & 1u) != 0u) step_reward += 6.0f;
+            if ((e.pk_flags & 32u) != 0u) step_reward += 12.0f;
+            e.pk_flags &= ~32u;
+        }
         if ((e.pk_flags & 8u) != 0u) step_reward -= 18.0f;
         if (e.sc_rapid_flips > prev_flips) {
             int df = e.sc_rapid_flips - prev_flips;
@@ -3507,7 +3544,7 @@ kernel void gpu_step_envs(device GpuEnvState* envs          [[buffer(0)]],
     }
     bool stalled = !crashed && (e.stall_steps >= 45);
     if (!crashed && e.stall_steps > 12) step_reward -= 0.05f;
-    if (stalled) step_reward -= 10.0f;
+    if (stalled && e.recovery_steps <= 0) step_reward -= 10.0f;
 
     if (hb) {
         e.hb_hold_steps += 1;
@@ -3522,7 +3559,27 @@ kernel void gpu_step_envs(device GpuEnvState* envs          [[buffer(0)]],
         if (e.cruise_steps > 75) step_reward -= 0.025f;
     } else e.cruise_steps = 0;
 
+    // Match curriculum::Recovery. Keep the physical state, action history and
+    // PPO bootstrap intact during the single bounded recovery window.
     bool terminated = crashed || stalled;
+    bool continued = e.recovery_steps < 0 && terminated;
+    bool escaped = false;
+    if (continued) {
+        e.recovery_steps = 120;
+        e.recovery_x = e.pos_x; e.recovery_y = e.pos_y;
+        terminated = false;
+    } else if (e.recovery_steps > 0 && !crashed) {
+        float2 delta = float2(e.pos_x - e.recovery_x, e.pos_y - e.recovery_y);
+        escaped = (e.sc_flags & 4) == 0 && e.gear > 0 && speed >= 4.5f && dot(delta, delta) >= 16.0f;
+        if (escaped) {
+            step_reward += drifting ? 3.0f : 1.5f;
+            e.recovery_steps = 0;
+            terminated = false;
+        } else {
+            terminated = --e.recovery_steps == 0;
+            if (terminated) step_reward -= 10.0f;
+        }
+    }
     float phi_after = terminated ? 0.0f : env_potential_gpu(e, tw);
     step_reward += cfg.gamma * phi_after - phi_before;
     bool truncated = !terminated && (e.step_count >= cfg.max_steps);
@@ -3561,7 +3618,11 @@ kernel void gpu_step_envs(device GpuEnvState* envs          [[buffer(0)]],
     float st_ath = simd_sum(sigmoid_s(ga.z[1]));
     float st_abr = simd_sum(sigmoid_s(ga.z[2]));
     float st_ahb = simd_sum(hb ? 1.0f : 0.0f);
+    float st_cont = simd_sum(continued ? 1.0f : 0.0f);
+    float st_escape = simd_sum(escaped ? 1.0f : 0.0f);
     if (simd_is_first()) {
+        if (st_cont != 0.0f) atomic_fetch_add_explicit(&roll_stats[14], st_cont, memory_order_relaxed);
+        if (st_escape != 0.0f) atomic_fetch_add_explicit(&roll_stats[15], st_escape, memory_order_relaxed);
         if (st_cr != 0.0f) atomic_fetch_add_explicit(&roll_stats[0], st_cr, memory_order_relaxed);
         if (st_rmp != 0.0f) atomic_fetch_add_explicit(&roll_stats[1], st_rmp, memory_order_relaxed);
         if (st_fl != 0.0f) atomic_fetch_add_explicit(&roll_stats[2], st_fl, memory_order_relaxed);

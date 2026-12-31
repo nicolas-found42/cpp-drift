@@ -458,7 +458,8 @@ int main(int argc, char** argv) {
         std::printf("policy,course,seconds,score,points_per_s,max_mult,drift_pct,clip_pct,"
                     "circle_pct,zigzag_pct,rapid_flips,mean_kmh,mean_beta_deg,cells,span_m,"
                     "floors,links,impacts,shifts,max_gear,jitr,raw_jitr,th_rms,br_rms,th_rev,hb_tog,"
-                    "ped_ovl\n");
+                    "ped_ovl,pickups,banks,banked_descents,early_ramps,stationary_pct,"
+                    "recovery_attempts,recoveries,completed_descent\n");
     } else {
         const double infer_us = measure_inference_us(policy, setup);
         std::printf("RX-7 Drift AI Headless Benchmark (%.0fs, 30 Hz player-camera gamepad [%s, %s, %s, %s], %zu params, "
@@ -506,7 +507,8 @@ int main(int argc, char** argv) {
         total_cleared += m.floors_cleared;
         total_early += m.early_ramp_entries;
         if (csv) {
-            std::printf("trained,%s,%.1f,%.1f,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%.1f,%.1f,%d,%.1f,%d,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%.2f,%.2f,%.4f\n",
+            std::printf("trained,%s,%.1f,%.1f,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%.1f,%.1f,%d,%.1f,%d,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%.2f,%.2f,%.4f,"
+                        "%d,%d,%d,%d,%.2f,%d,%d,%d\n",
                         level_name(lv), seconds, m.total_score, m.points_per_second,
                         m.max_multiplier, m.drift_fraction * 100.0, m.clip_fraction * 100.0,
                         m.circle_fraction * 100.0, m.zigzag_fraction * 100.0, m.rapid_flips,
@@ -514,7 +516,9 @@ int main(int argc, char** argv) {
                         m.floors_visited, m.links, m.impacts, m.shifts, m.max_gear,
                         m.steer_rms_dt, m.raw_steer_rms_dt, m.throttle_rms_dt, m.brake_rms_dt,
                         m.throttle_reversals_per_s, m.handbrake_toggles_per_s,
-                        m.throttle_brake_overlap_fraction);
+                        m.throttle_brake_overlap_fraction, m.pickups_collected, m.floors_cleared,
+                        m.banked_descents, m.early_ramp_entries, m.stationary_fraction * 100.0,
+                        m.recovery_attempts, m.recoveries, static_cast<int>(m.completed_descent));
         } else {
             std::printf("%-14s %8.0f %7.1f %4.1fx %4.0f%% %4.0f%% %4.0f%% %4.0f%% %5d %6.1f %5.1f° %5d %4d %4d %4d %4d %5.3f\n",
                         level_name(lv), m.total_score, m.points_per_second, m.max_multiplier,
@@ -551,7 +555,9 @@ int main(int argc, char** argv) {
             base_pps += m.points_per_second;
             base_imp += m.impacts;
             if (csv) {
-                std::printf("baseline,%s,%.1f,%.1f,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%.1f,%.1f,%d,%.1f,%d,%d,%d,%d,%d\n",
+                // The scripted baseline does not sample controller or progression metrics.
+                std::printf("baseline,%s,%.1f,%.1f,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%.1f,%.1f,%d,%.1f,%d,%d,%d,%d,%d"
+                            ",,,,,,,,,,,,,,,\n",
                             level_name(lv), seconds, m.total_score, m.points_per_second,
                             m.max_multiplier, m.drift_fraction * 100.0, m.clip_fraction * 100.0,
                             m.circle_fraction * 100.0, m.zigzag_fraction * 100.0, m.rapid_flips,

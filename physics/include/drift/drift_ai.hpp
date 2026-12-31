@@ -281,6 +281,24 @@ private:
     int cam_cooldown_{0};
 };
 
+/// Tracks the first uninterrupted roof-to-B2 chain separately from incidental
+/// level changes. A completed run stays successful after reaching the bottom.
+struct AiDescentProgress {
+    explicit AiDescentProgress(int start) noexcept : clean(start == ParkingTower::kFloorCount - 1) {}
+    void observe(int from, int to, const DriftScore& score) noexcept {
+        if (score.early_ramp_penalty) clean = false;
+        if (from == to) return;
+        const bool down = score.gate_banked_this_tick && from > 0 && from < ParkingTower::kFloorCount &&
+                          to == from - 1;
+        if (down) mask |= 1u << static_cast<unsigned>(from);
+        clean = clean && down;
+        if (clean && to == 0) complete = true;
+    }
+    unsigned mask{};
+    bool clean;
+    bool complete{};
+};
+
 /// Summary statistics from a headless evaluation episode.
 struct AiEvalMetrics {
     double total_score{0.0};        ///< banked total + live combo at end of episode
@@ -294,6 +312,11 @@ struct AiEvalMetrics {
     double circle_fraction{0.0};    ///< fraction of ticks flagged as circling / donutting
     double zigzag_fraction{0.0};    ///< fraction of ticks flagged as straight-line zig-zagging
     double scrape_fraction{0.0};    ///< fraction of ticks in wall/obstacle contact
+    double stationary_fraction{0.0};         ///< fraction below 1 m/s
+    int recovery_attempts{0};                ///< impacts or sustained stops after launch
+    int recoveries{0};                       ///< escaped by 4 m and resumed forward driving
+    int banked_descents{0};                  ///< distinct downward gates banked
+    bool completed_descent{false};           ///< roof to B2 through every gate in order
     double mean_speed_ms{0.0};
     double mean_beta_deg{0.0};               ///< mean |beta| while drifting
     double steer_rms_dt{0.0};                ///< RMS 30 Hz shaped steering delta (lower = smoother)
