@@ -48,6 +48,7 @@
 
 #include "drift/descent.hpp"
 #include "drift/drift_ai.hpp"
+#include "drift_ai_diagnose.hpp"
 #include "drift_ai_validation.hpp"
 
 namespace {
@@ -137,6 +138,13 @@ struct Config {
     double eval_seconds{180.0};
     bool eval_all_floors{false};
     bool verify_descent{false};
+    // Diagnose options
+    std::string out_dir{};
+    std::string model_name{"model"};
+    bool diagnose_teacher{false};
+    bool counterfactual_crashes{false};
+    int cf_budget{600};
+    int trace_limit{0};
 };
 
 int resolve_threads(int req) {
@@ -1402,6 +1410,34 @@ int cmd_eval(const Config& cfg) {
     return 0;
 }
 
+int cmd_diagnose(const Config& cfg) {
+    diagnose::Options opt{};
+    opt.out_dir = cfg.out_dir;
+    opt.model_name = cfg.model_name;
+    opt.seed_base = cfg.val_seed_base;
+    opt.n_towers = cfg.val_towers;
+    opt.seconds = cfg.eval_seconds;
+    opt.all_floors = cfg.eval_all_floors;
+    opt.teacher = cfg.diagnose_teacher;
+    opt.counterfactual_crashes = cfg.counterfactual_crashes;
+    opt.cf_budget = cfg.cf_budget;
+    opt.trace_limit = cfg.trace_limit;
+    opt.threads = cfg.threads;
+    if (opt.teacher) {
+        return diagnose::run_diagnose(opt, nullptr);
+    }
+    auto policy_ptr = std::make_unique<PolicyWeights>();
+    if (!cfg.init_bin.empty()) {
+        if (!read_weights_bin(cfg.init_bin, *policy_ptr)) {
+            std::fprintf(stderr, "Failed to read %s\n", cfg.init_bin.c_str());
+            return 2;
+        }
+    } else {
+        *policy_ptr = pretrained_drift_policy();
+    }
+    return diagnose::run_diagnose(opt, policy_ptr.get());
+}
+
 // ---------------------------------------------------------------------------------------------
 // --self-test: parity checks for oracle replay, symmetry, dataset I/O, and backprop gradients
 // ---------------------------------------------------------------------------------------------
@@ -1519,7 +1555,24 @@ int cmd_self_test() {
         return fail("is_bundled_driver guard failed");
     }
 
-    std::printf("PASS: drift_ai_imitate self-test (oracle parity, floor planner, symmetry, grad check, guard)\n");
+    // 7. Diagnostic helper checks (steering alignment, window summary, obstacle classification).
+    if (diagnose::steer_alignment(-0.5f, -0.4f, 0.5f) != 1 ||
+        diagnose::steer_alignment(0.5f, -0.4f, 0.5f) != -1 ||
+        diagnose::steer_alignment(0.0f, -0.4f, 0.5f) != 0) {
+        return fail("diagnose::steer_alignment sign check failed");
+    }
+    {
+        std::vector<diagnose::FrameRec> wf(3);
+        wf[0].t = 1.0; wf[0].sh_gas = 0.8f; wf[0].sh_br = 0.2f; wf[0].min_obs_m = 3.0;
+        wf[1].t = 1.5; wf[1].sh_gas = 0.6f; wf[1].sh_br = 0.0f; wf[1].min_obs_m = 1.5;
+        wf[2].t = 1.8; wf[2].sh_gas = 0.4f; wf[2].sh_br = 0.6f; wf[2].min_obs_m = 0.5;
+        const auto ws = diagnose::summarize_window(wf, 2.0, 0.6);
+        if (std::abs(ws.min_clr_m - 0.5) > 1e-6 || std::abs(ws.overlap_pct - 50.0) > 1e-4) {
+            return fail("diagnose::summarize_window failed");
+        }
+    }
+
+    std::printf("PASS: drift_ai_imitate self-test (oracle parity, floor planner, symmetry, grad check, guard, diagnose)\n");
     return 0;
 }
 
@@ -1538,6 +1591,13 @@ bool parse_args(int argc, char** argv, Config& cfg) {
         else if (a == "--train") cfg.mode = "train";
         else if (a == "--dagger") cfg.mode = "dagger";
         else if (a == "--eval") cfg.mode = "eval";
+        else if (a == "--diagnose") cfg.mode = "diagnose";
+        else if (a == "--diagnose-teacher") { cfg.mode = "diagnose"; cfg.diagnose_teacher = true; }
+        else if (a == "--out-dir") { const char* v = need(i, "--out-dir"); if (!v) return false; cfg.out_dir = v; }
+        else if (a == "--model-name") { const char* v = need(i, "--model-name"); if (!v) return false; cfg.model_name = v; }
+        else if (a == "--trace-limit") { const char* v = need(i, "--trace-limit"); if (!v) return false; cfg.trace_limit = std::atoi(v); }
+        else if (a == "--counterfactual-crashes") cfg.counterfactual_crashes = true;
+        else if (a == "--cf-budget") { const char* v = need(i, "--cf-budget"); if (!v) return false; cfg.cf_budget = std::atoi(v); }
         else if (a == "--data") { const char* v = need(i, "--data"); if (!v) return false; cfg.data_paths.emplace_back(v); }
         else if (a == "--out-data") { const char* v = need(i, "--out-data"); if (!v) return false; cfg.out_data = v; }
         else if (a == "--init-bin") { const char* v = need(i, "--init-bin"); if (!v) return false; cfg.init_bin = v; }
@@ -1610,5 +1670,6 @@ int main(int argc, char** argv) {
     if (cfg.mode == "train") return cmd_train(cfg);
     if (cfg.mode == "dagger") return cmd_dagger(cfg);
     if (cfg.mode == "eval") return cmd_eval(cfg);
+    if (cfg.mode == "diagnose") return cmd_diagnose(cfg);
     return 2;
 }
