@@ -225,7 +225,7 @@ struct alignas(16) GpuSimConfig {
     float gamma;
     float gae_lambda;
     float plr_probs[7];
-    std::uint32_t layout_count, descent_reward, descent_curriculum, pad_end3;
+    std::uint32_t layout_count, descent_reward, descent_curriculum, drift_style;
 };
 
 struct alignas(16) GpuEnvState {
@@ -330,7 +330,7 @@ static_assert(sizeof(GpuRamp) == 48);
 static_assert(sizeof(GpuFloorMeta) == 80);
 static_assert(sizeof(GpuTireParams) == 64);
 static_assert(sizeof(GpuSimConfig) == 672);
-static_assert(offsetof(GpuSimConfig, pad_end3) + 4 == sizeof(GpuSimConfig));
+static_assert(offsetof(GpuSimConfig, drift_style) + 4 == sizeof(GpuSimConfig));
 static_assert(sizeof(GpuEnvState) == 736);
 static_assert(offsetof(GpuEnvState, recovery_y) + 4 == sizeof(GpuEnvState));
 static_assert(sizeof(GpuTrailRing) == 384);
@@ -474,7 +474,7 @@ struct GpuSimConfig {
     int max_steps;
     float jitter_pos, jitter_yaw, gamma, gae_lambda;
     float plr_probs[7];
-    uint layout_count, descent_reward, descent_curriculum, pad_end3;
+    uint layout_count, descent_reward, descent_curriculum, drift_style;
 };
 
 struct GpuEnvState {
@@ -3314,6 +3314,7 @@ kernel void gpu_step_envs(device GpuEnvState* envs          [[buffer(0)]],
 
     for (int sub = 0; sub < 8; ++sub) {
         float prev_combo = e.sc_combo;
+        float prev_mult = e.sc_multiplier;
         float prev_pts = e.sc_total + prev_combo;
         int prev_rmp = e.ramp_index;
         int prev_fl = e.floor_index;
@@ -3518,11 +3519,19 @@ kernel void gpu_step_envs(device GpuEnvState* envs          [[buffer(0)]],
         float score_div = (cfg.descent_reward != 0u) ? 250.0f : 50.0f;
         step_reward += (now_pts - prev_pts) / score_div;
         float dn_bank_bon = (cfg.descent_reward != 0u) ? 96.0f : 48.0f;
+        if (cfg.drift_style != 0u) {
+            float ms = clamp((prev_mult - 1.0f) * 0.5f, 0.0f, 1.0f);
+            dn_bank_bon = 24.0f + 72.0f * ms;
+        }
         float up_bank_pen = (cfg.descent_reward != 0u) ? 36.0f : 24.0f;
         if ((e.pk_flags & 4u) != 0u) step_reward += (e.pk_flags & 32u) != 0u ? dn_bank_bon : 8.0f;
         if (went_up_bank) step_reward -= up_bank_pen;
         if ((e.pk_flags & 2u) != 0u) {
-            step_reward += ((e.sc_flags & 1) != 0) ? 2.5f : 1.5f;
+            if (cfg.drift_style != 0u) {
+                step_reward += ((e.sc_flags & 1) != 0) ? 6.0f : 0.5f;
+            } else {
+                step_reward += ((e.sc_flags & 1) != 0) ? 2.5f : 1.5f;
+            }
             if ((e.pk_flags & 1u) != 0u) step_reward += 6.0f;
             if ((e.pk_flags & 32u) != 0u) step_reward += 12.0f;
             e.pk_flags &= ~32u;
@@ -3592,6 +3601,10 @@ kernel void gpu_step_envs(device GpuEnvState* envs          [[buffer(0)]],
     }
     if (!crashed && cfg.descent_reward != 0u && speed < 1.0f && !drifting && e.step_count > 30) {
         step_reward -= 0.04f;
+    }
+    if (!crashed && cfg.drift_style != 0u && drifting && speed >= 5.0f && (e.sc_flags & (4 | 8 | 16)) == 0) {
+        float ab_deg = fabs(body_slip_angle_s(float2(e.vel_x, e.vel_y), e.yaw)) * (180.0f / kPi);
+        if (ab_deg >= 15.0f && ab_deg <= 60.0f) step_reward += 0.06f;
     }
     float phi_after = terminated ? 0.0f : env_potential_gpu(e, tw, cfg);
     step_reward += cfg.gamma * phi_after - phi_before;

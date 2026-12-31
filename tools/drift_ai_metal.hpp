@@ -128,6 +128,7 @@ struct GpuSimInitConfig {
     bool skidpad_stage{false};
     bool descent_reward{false};
     bool descent_curriculum{false};
+    bool drift_style{false};
     float jitter_pos{2.0f};
     float jitter_yaw{0.30f};
     float gamma{0.996f};
